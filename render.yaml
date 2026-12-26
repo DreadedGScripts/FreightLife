@@ -1,0 +1,18 @@
+# FreightLife on Render — one web service: built client + multiplayer
+# actions API (standalone/server.mjs). State is in-memory; no env vars
+# required (PORT is provided by Render).
+services:
+  - type: web
+    name: freightlife
+    runtime: node
+    plan: free
+    buildCommand: >-
+      npm install -g bun &&
+      bun install --cwd standalone &&
+      ln -sfn standalone/node_modules node_modules &&
+      bun standalone/build.mjs
+    startCommand: node standalone/server.mjs
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production

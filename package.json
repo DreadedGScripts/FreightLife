@@ -1,0 +1,22 @@
+{
+  "name": "freightlife",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "FreightLife by DG-Scripts — team cross-dock forklift game",
+  "scripts": {
+    "build": "bun standalone/build.mjs",
+    "start": "node standalone/server.mjs"
+  },
+  "dependencies": {
+    "@tanstack/react-query": "5.100.10",
+    "react": "19.2.5",
+    "react-dom": "19.2.5",
+    "three": "^0.180.0"
+  },
+  "devDependencies": {
+    "bun-plugin-tailwind": "^0.1.2",
+    "tailwindcss": "4.1.13",
+    "tailwindcss-safe-area": "1.3.0"
+  }
+}

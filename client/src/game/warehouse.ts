@@ -1,0 +1,2677 @@
+// The cross-dock terminal: dock doors + backed-in dry vans on the north
+// wall, staging lanes on the south, DWS scanner mid-floor, racking,
+// office, safety signage — the standard LTL freight center layout.
+import * as THREE from "three";
+import {
+  MAT, ball, box, buildHead, canvasTex, cyl, hash01, hose, mat,
+  mergeStaticMeshes, rbox, rodBetween, rr, rnd, pick, signTexture,
+  woodMaterial, type CharacterLook,
+} from "./builders";
+
+export const HALL = { halfW: 42, north: -26, south: 26, height: 9 };
+// Sized so the dock lift works inside with real headroom: mast top
+// (~3.35m) and a load raised to deck height clear the roof and header.
+export const TRAILER = { width: 3.1, height: 3.6, depth: 16, deckY: 1.55 };
+// E-track rail pairs down both walls (metres in from the rear opening)
+// and the height slots decking bars clip into.
+export const RAIL_ZOFF = [1.6, 3.4, 5.2, 7.0, 8.8, 10.6, 12.4, 14.2];
+export const DECK_SLOTS = [0.95, 1.25, 1.55, 1.85];
+
+export interface DoorDef {
+  x: number; num: number; open: boolean;
+  side: "north" | "south";
+}
+// Cross-dock layout (David): INBOUND on the north 20s side, OUTBOUND
+// loading into the OTHER side's doors — south 40s (43/45/47, Door 45
+// centre). Freight breaks north, crosses the dock, loads south.
+export const DOORS: DoorDef[] = [
+  { x: -30, num: 21, open: true, side: "north" },
+  { x: -18, num: 22, open: true, side: "north" },
+  { x: -6, num: 23, open: true, side: "north" },
+  { x: 6, num: 24, open: true, side: "north" },
+  { x: 18, num: 25, open: true, side: "north" },
+  { x: 30, num: 26, open: true, side: "north" },
+  { x: -12, num: 43, open: true, side: "south" },
+  { x: 0, num: 45, open: true, side: "south" },
+  { x: 12, num: 47, open: true, side: "south" },
+];
+/** Wall z for a door; outward direction (+1 south, -1 north). */
+export const doorWallZ = (d: DoorDef) =>
+  d.side === "south" ? HALL.south : HALL.north;
+export const doorDir = (d: DoorDef) => (d.side === "south" ? 1 : -1);
+/** z of a point `out` metres into the trailer / `into` metres into
+ *  the hall from the door wall. */
+export const doorTrailerZ = (d: DoorDef, out: number) =>
+  doorWallZ(d) + doorDir(d) * out;
+export const doorHallZ = (d: DoorDef, into: number) =>
+  doorWallZ(d) - doorDir(d) * into;
+export const TRAP_DOOR = 23;
+export const INBOUND_DOORS = [21, 25]; // spotted loaded; unload + sort
+export const SCANNER = { x: 0, z: 6 };
+export const REWORK = { x: -36.5, z: 19 };
+export const HAZMAT_PAD = { x: -36.5, z: -15 }; // spill containment pad, NW corner
+export const PARK_SPOT = { x: 36.5, z: 19 };
+
+// Drive-down ramp on the west wall to the customer will-call yard.
+export const RAMP = { zMin: 6, zMax: 14, xTop: -42, xBot: -52, yardY: -1.15 };
+export const YARD = { xMin: -67, xMax: -52, zMin: -3, zMax: 23 };
+export const CUSTOMER_SPOT = { x: -56, z: 10 };
+export const SAFE_ZONE = { x: -51.6, z: 17.2 };
+
+// Whole terminal site, scaled for a semi + 53' van (~24m rig): deep
+// aprons both long sides and wide turning room at both building ends.
+// North wall z=-26 to fence -96 (yard row at -80 leaves a ~37m clear
+// lane in front of the door trailers); south wall 26 to fence 84;
+// building ends x=-42/70 to fences -92/122 (east row at x=108).
+export const SITE = {
+  fenceN: -96, fenceS: 84, fenceW: -92, fenceE: 122,
+  northRowZ: -80,
+  northRowX: [-40, -25, -10, 5, 20, 35],
+  eastRowX: 108,
+  eastRowZ: [-40, 0, 40],
+};
+
+// Manager Chantelle's center dock stand: raised control point mid-dock,
+// marked pedestrian-safe, solid to trucks. She slips out to the ramp
+// smoke spot on a regular cycle.
+export const DOCK_STAND = { x: 0, z: -9, platformY: 0.18 };
+export const CHANTELLE_HOME = { x: 0, z: -9.55 };
+export const SMOKE_SPOT = { x: -46.5, z: 4.6 };
+export const CHANTELLE_PATH: Array<[number, number]> = [
+  [0, -9.55], [1.9, -7.2], [-2.5, -4.5], [-9, -1], [-18, 1.5],
+  [-27, 3.5], [-35, 5.2], [-40.5, 6.9], [-44.5, 6.9], [-46.5, 4.6],
+];
+
+/**
+ * Floor height at a point: dock level inside, the ramp slope between the
+ * west wall and the yard, yard level everywhere else outside. Beside the
+ * ramp (z outside its width) the ground stays at yard level — the ramp
+ * is a solid wedge, not a heightfield smeared across the whole west side.
+ */
+export function groundY(x: number, z?: number): number {
+  // office block + employee parking (SW corner pocket) sit at dock
+  // level; the south apron between them is yard level like the rest
+  if (z !== undefined &&
+      ((z > 25.5 && z < 38.5 && x > -42.5 && x < -27) ||
+       (z > 59 && z < 77 && x > -81.5 && x < -42.5))) return 0;
+  if (z === undefined) {
+    // ramp slope helper (called with x only for the wedge profile)
+    if (x >= RAMP.xTop) return 0;
+    if (x <= RAMP.xBot) return RAMP.yardY;
+    return RAMP.yardY * ((RAMP.xTop - x) / (RAMP.xTop - RAMP.xBot));
+  }
+  // open dock floor
+  if (x >= -HALL.halfW && x <= HALL.halfW && z >= HALL.north && z <= HALL.south) {
+    return 0;
+  }
+  // inside a backed-in trailer at a playable door (either side)
+  if (DOORS.some((d) => Math.abs(x - d.x) <= TRAILER.width / 2 &&
+      (z - doorWallZ(d)) * doorDir(d) >= 0 &&
+      (z - doorWallZ(d)) * doorDir(d) <= TRAILER.depth)) {
+    return 0;
+  }
+  // ramp slope between dock and customer yard
+  if (x < RAMP.xTop && x > RAMP.xBot && z >= RAMP.zMin && z <= RAMP.zMax) {
+    return RAMP.yardY * ((RAMP.xTop - x) / (RAMP.xTop - RAMP.xBot));
+  }
+  return RAMP.yardY; // yard / apron everywhere else
+}
+
+export interface Collider { minX: number; maxX: number; minZ: number; maxZ: number }
+export interface DoorRig {
+  def: DoorDef;
+  roleSigns: { inbound: THREE.Object3D; outbound: THREE.Object3D; trap: THREE.Object3D };
+  lockLight: THREE.Mesh;
+  chocks: THREE.Group;
+  deckBars: THREE.Group; // children named bar0..bar3, revealed as installed
+  deckBoard: THREE.Group; // plywood deck panel laid over the bars
+  boardStack: { x: number; z: number }; // where loose deck boards are stacked
+  barRack: { x: number; z: number }; // rack of spare decking bars by the door
+  interiorLight: THREE.PointLight;
+}
+export interface WarehouseRig {
+  group: THREE.Group;
+  doors: DoorRig[];
+  colliders: Collider[];
+  fans: THREE.Group[];
+  scannerLasers: THREE.Group;
+  scannerScreen: THREE.Mesh;
+  officeDoors: THREE.Group[]; // swinging office doors (dock + parking)
+}
+
+function concreteFloor(): THREE.CanvasTexture {
+  return canvasTex(1024, 1024, (g, w, h) => {
+    g.fillStyle = "#686a6e";
+    g.fillRect(0, 0, w, h);
+    for (let i = 0; i < 9000; i++) {
+      const v = 105 + Math.floor(rnd() * 55);
+      g.fillStyle = `rgba(${v},${v},${v + 4},0.5)`;
+      g.fillRect(rnd() * w, rnd() * h, 2.5, 2.5);
+    }
+    // stains + tire arcs
+    for (let i = 0; i < 26; i++) {
+      const x = rnd() * w, y = rnd() * h, r = rr(30, 150);
+      const grad = g.createRadialGradient(x, y, 4, x, y, r);
+      grad.addColorStop(0, "rgba(38,38,40,0.20)");
+      grad.addColorStop(1, "rgba(38,38,40,0)");
+      g.fillStyle = grad;
+      g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.fill();
+    }
+    g.strokeStyle = "rgba(30,30,32,0.16)";
+    for (let i = 0; i < 8; i++) {
+      g.lineWidth = rr(4, 8);
+      g.beginPath();
+      g.arc(rnd() * w, rnd() * h, rr(90, 320), rnd() * 6, rnd() * 2 + 0.4);
+      g.stroke();
+    }
+    // cracks wandering across slabs
+    for (let i = 0; i < 14; i++) {
+      g.strokeStyle = `rgba(40,41,44,${0.25 + hash01(i) * 0.3})`;
+      g.lineWidth = 1 + hash01(i + 20) * 1.6;
+      g.beginPath();
+      let x = hash01(i + 40) * w, y = hash01(i + 60) * h;
+      g.moveTo(x, y);
+      for (let k = 0; k < 6; k++) {
+        x += (hash01(i * 7 + k) - 0.5) * 130;
+        y += (hash01(i * 9 + k) - 0.5) * 130;
+        g.lineTo(x, y);
+      }
+      g.stroke();
+    }
+    // expansion joints
+    g.strokeStyle = "rgba(52,53,56,0.85)";
+    g.lineWidth = 4;
+    g.beginPath();
+    g.moveTo(0, 2); g.lineTo(w, 2);
+    g.moveTo(2, 0); g.lineTo(2, h);
+    g.stroke();
+  }, [10, 7]);
+}
+
+function corrugated(base: string, stripe: string): THREE.CanvasTexture {
+  return canvasTex(512, 512, (g, w, h) => {
+    g.fillStyle = base;
+    g.fillRect(0, 0, w, h);
+    for (let x = 0; x < w; x += 32) {
+      const grad = g.createLinearGradient(x, 0, x + 32, 0);
+      grad.addColorStop(0, "rgba(0,0,0,0.28)");
+      grad.addColorStop(0.5, "rgba(255,255,255,0.13)");
+      grad.addColorStop(1, "rgba(0,0,0,0.28)");
+      g.fillStyle = grad;
+      g.fillRect(x, 0, 32, h);
+    }
+    g.fillStyle = stripe;
+    g.fillRect(0, h - 130, w, 26);
+    g.fillStyle = "rgba(0,0,0,0.22)";
+    g.fillRect(0, h - 104, w, 104);
+    for (let i = 0; i < 500; i++) {
+      g.fillStyle = `rgba(40,38,36,${rnd() * 0.16})`;
+      g.fillRect(rnd() * w, h - rnd() * 130, rr(2, 9), rr(2, 5));
+    }
+  }, [16, 1]);
+}
+
+const rollupCache = new Map<number, THREE.CanvasTexture>();
+function rollupDoorTex(num: number): THREE.CanvasTexture {
+  const cached = rollupCache.get(num);
+  if (cached) return cached;
+  const tex = makeRollupDoorTex(num);
+  rollupCache.set(num, tex);
+  return tex;
+}
+function makeRollupDoorTex(num: number): THREE.CanvasTexture {
+  return canvasTex(512, 512, (g, w, h) => {
+    g.fillStyle = "#9aa0a6";
+    g.fillRect(0, 0, w, h);
+    for (let y = 0; y < h; y += 46) {
+      const grad = g.createLinearGradient(0, y, 0, y + 46);
+      grad.addColorStop(0, "rgba(255,255,255,0.20)");
+      grad.addColorStop(0.75, "rgba(0,0,0,0.05)");
+      grad.addColorStop(1, "rgba(0,0,0,0.38)");
+      g.fillStyle = grad;
+      g.fillRect(0, y, w, 46);
+    }
+    g.fillStyle = "rgba(30,30,34,0.75)";
+    for (let i = 0; i < 4; i++) g.fillRect(52 + i * 112, 92, 84, 44); // windows
+    g.fillStyle = "#23262b";
+    g.font = "900 120px Arial";
+    g.textAlign = "center";
+    g.fillText(String(num), w / 2, 330);
+    g.fillStyle = "#f5c518";
+    g.fillRect(0, h - 42, w, 42);
+    g.fillStyle = "#17181a";
+    for (let x = -40; x < w; x += 64) {
+      g.beginPath();
+      g.moveTo(x, h); g.lineTo(x + 32, h - 42); g.lineTo(x + 64, h - 42); g.lineTo(x + 32, h);
+      g.fill();
+    }
+  });
+}
+
+function trailerSideTex(): THREE.CanvasTexture {
+  return canvasTex(1024, 256, (g, w, h) => {
+    g.fillStyle = "#eceae6";
+    g.fillRect(0, 0, w, h);
+    g.fillStyle = "rgba(0,0,0,0.10)";
+    for (let x = 0; x < w; x += 64) g.fillRect(x, 0, 3, h);
+    g.fillStyle = "#4d148c";
+    g.font = "900 104px Arial";
+    g.textAlign = "center";
+    g.fillText("FREIGHT", w / 2 - 96, 138);
+    g.fillStyle = "#ff6200";
+    g.fillText("LINE", w / 2 + 252, 138);
+    g.fillStyle = "#4d148c";
+    g.fillRect(60, 168, w - 120, 12);
+    g.fillStyle = "#555a61";
+    g.font = "700 34px Arial";
+    g.fillText("LTL  •  TRUCKLOAD  •  EXPEDITED", w / 2, 222);
+    // rivet rows along every post + top/bottom rails
+    g.fillStyle = "rgba(90,94,100,0.8)";
+    for (let x = 32; x < w; x += 64) {
+      for (let y = 14; y < h - 30; y += 26) {
+        g.beginPath(); g.arc(x, y, 2.6, 0, Math.PI * 2); g.fill();
+      }
+    }
+    g.fillStyle = "#3c4046";
+    g.fillRect(0, 0, w, 12);
+    g.fillRect(0, h - 34, w, 10);
+    // red/white conspicuity tape low on the skirt
+    for (let x = 0; x < w; x += 64) {
+      g.fillStyle = (x / 64) % 2 ? "#c0272d" : "#f2f0ea";
+      g.fillRect(x, h - 22, 64, 12);
+    }
+    g.fillStyle = "rgba(60,58,55,0.35)";
+    for (let i = 0; i < 160; i++) g.fillRect(rnd() * w, h - rnd() * 46, rr(3, 16), rr(2, 6));
+  });
+}
+
+function sign(
+  lines: string[], bg: string, fg: string, w: number, h: number, accent?: string,
+): THREE.Mesh {
+  const m = new THREE.Mesh(
+    new THREE.PlaneGeometry(w, h),
+    new THREE.MeshStandardMaterial({ map: signTexture(lines, bg, fg, accent), roughness: 0.65 }),
+  );
+  m.receiveShadow = true;
+  return m;
+}
+
+function floorLine(
+  group: THREE.Group, x: number, z: number, w: number, d: number, color: number,
+) {
+  const m = box(w, 0.012, d, new THREE.MeshStandardMaterial({
+    color, roughness: 0.85,
+  }), x, 0.008, z);
+  m.castShadow = false;
+  group.add(m);
+}
+
+function laneBox(
+  group: THREE.Group, cx: number, cz: number, w: number, d: number, color: number,
+) {
+  floorLine(group, cx, cz - d / 2, w, 0.12, color);
+  floorLine(group, cx, cz + d / 2, w, 0.12, color);
+  floorLine(group, cx - w / 2, cz, 0.12, d, color);
+  floorLine(group, cx + w / 2, cz, 0.12, d, color);
+}
+
+function bollard(group: THREE.Group, x: number, z: number) {
+  group.add(cyl(0.09, 0.09, 0.95, new THREE.MeshStandardMaterial({
+    color: 0xf5c518, roughness: 0.5, metalness: 0.3,
+  }), x, 0.475, z, 14));
+}
+
+/**
+ * Chantelle's center dock stand: raised platform, desk with monitor /
+ * keyboard / paperwork / radio, chair, railings and a marked
+ * pedestrian-safe zone. Solid to trucks via the collider list.
+ */
+function buildDockStand(group: THREE.Group, colliders: Collider[]) {
+  const { x: cx, z: cz, platformY } = DOCK_STAND;
+  const stand = new THREE.Group();
+  stand.position.set(cx, 0, cz);
+  // marked safe zone on the concrete
+  const zoneMat = mat(0x1e6b46, 0.85);
+  const zoneLine = (w: number, d: number, x: number, z: number) => {
+    const m = box(w, 0.014, d, zoneMat, x, 0.01, z);
+    m.castShadow = false;
+    stand.add(m);
+  };
+  zoneLine(5.6, 0.16, 0, -2.3);
+  zoneLine(5.6, 0.16, 0, 2.3);
+  zoneLine(0.16, 4.75, -2.8, 0);
+  zoneLine(0.16, 4.75, 2.8, 0);
+  for (const [bx, bz] of [[-2.8, -2.3], [2.8, -2.3], [-2.8, 2.3], [2.8, 2.3]] as const) {
+    bollard(stand, bx, bz);
+  }
+  // raised platform with hazard-striped edge + steps on the east side
+  stand.add(rbox(3.7, platformY, 2.9, mat(0x3c4046, 0.7, 0.4), 0, platformY / 2, 0, 0.03));
+  const edgeMat = new THREE.MeshStandardMaterial({
+    map: canvasTex(256, 32, (g, w, h) => {
+      g.fillStyle = "#f5c518"; g.fillRect(0, 0, w, h);
+      g.fillStyle = "#17181a";
+      for (let x = -h; x < w + h; x += 42) {
+        g.beginPath();
+        g.moveTo(x, h); g.lineTo(x + 21, 0); g.lineTo(x + 42, 0); g.lineTo(x + 21, h);
+        g.fill();
+      }
+    }, [4, 1]),
+    roughness: 0.7,
+  });
+  stand.add(box(3.72, 0.07, 0.03, edgeMat, 0, platformY - 0.035, 1.46));
+  stand.add(box(3.72, 0.07, 0.03, edgeMat, 0, platformY - 0.035, -1.46));
+  for (let i = 0; i < 2; i++) {
+    stand.add(box(0.55, 0.06, 0.9, MAT.darkSteel, 2.05 + i * 0.28, platformY - 0.06 - i * 0.09, 0.7));
+  }
+  // railings on the north + west edges (open where she steps down east)
+  const railMat = MAT.yellowPaint;
+  for (const [rx, rz] of [[-1.78, -1.38], [-0.6, -1.38], [0.6, -1.38], [1.78, -1.38],
+    [-1.78, -0.4], [-1.78, 0.6], [-1.78, 1.38]] as const) {
+    stand.add(cyl(0.032, 0.032, 0.95, railMat, rx, platformY + 0.475, rz, 10));
+    stand.add(cyl(0.07, 0.08, 0.03, MAT.darkSteel, rx, platformY + 0.015, rz, 12));
+  }
+  for (const ry of [platformY + 0.95, platformY + 0.55]) {
+    const north = cyl(0.028, 0.028, 3.56, railMat, 0, ry, -1.38, 10);
+    north.rotation.z = Math.PI / 2;
+    stand.add(north);
+    const west = cyl(0.028, 0.028, 2.76, railMat, -1.78, ry, 0, 10);
+    west.rotation.x = Math.PI / 2;
+    stand.add(west);
+  }
+  // desk: top, modesty panel, drawers, cable tray
+  const deskY = platformY + 0.78;
+  stand.add(rbox(2.5, 0.06, 0.85, woodMaterial(0xe8dcc4), 0, deskY, 0.28, 0.02));
+  stand.add(box(2.34, 0.62, 0.05, MAT.darkSteel, 0, deskY - 0.36, 0.62));
+  for (const s of [-1, 1]) {
+    stand.add(rbox(0.52, 0.68, 0.74, mat(0x2b2e33, 0.6, 0.4), s * 0.94, deskY - 0.4, 0.28, 0.025));
+    for (let i = 0; i < 3; i++) {
+      stand.add(box(0.44, 0.015, 0.02, MAT.chrome, s * 0.94, deskY - 0.2 - i * 0.2, -0.1));
+      stand.add(box(0.2, 0.03, 0.03, MAT.chrome, s * 0.94, deskY - 0.27 - i * 0.2, -0.11));
+    }
+  }
+  const deskSign = sign(["DOCK CONTROL", "CHANTELLE — SHIFT MANAGER"],
+    "#4d148c", "#ffffff", 2.1, 0.5, "#ff6200");
+  deskSign.position.set(0, deskY - 0.34, 0.66);
+  stand.add(deskSign);
+  // monitor with live-looking dock board, keyboard, mouse
+  const screenTex = canvasTex(512, 320, (g, w, h) => {
+    g.fillStyle = "#10141c";
+    g.fillRect(0, 0, w, h);
+    g.fillStyle = "#4d148c";
+    g.fillRect(0, 0, w, 52);
+    g.fillStyle = "#ffffff";
+    g.font = "900 30px Arial";
+    g.fillText("FREIGHTLIFE — DOOR BOARD", 18, 37);
+    const rows: Array<[string, string, string]> = [
+      ["DOOR 21", "INBOUND", "#ff6200"], ["DOOR 23", "TRAP", "#ffb020"],
+      ["DOOR 25", "INBOUND", "#ff6200"], ["DOOR 43", "LOADING", "#37e08b"],
+      ["DOOR 45", "LOADING", "#37e08b"], ["DOOR 47", "LOADING", "#37e08b"],
+    ];
+    rows.forEach(([door, state, color], i) => {
+      const y = 92 + i * 37;
+      g.fillStyle = "#1c222e";
+      g.fillRect(14, y - 26, w - 28, 32);
+      g.fillStyle = "#e8e6e0";
+      g.font = "800 24px Arial";
+      g.fillText(door, 26, y);
+      g.fillStyle = color;
+      g.fillText(state, 210, y);
+      g.fillStyle = "#3a4356";
+      g.fillRect(370, y - 16, 110, 12);
+      g.fillStyle = color;
+      g.fillRect(370, y - 16, 30 + (i * 37) % 75, 12);
+    });
+  });
+  stand.add(rbox(0.86, 0.54, 0.045, MAT.blackPlastic, -0.35, deskY + 0.42, 0.42, 0.015));
+  const screen = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.8, 0.48),
+    new THREE.MeshStandardMaterial({
+      map: screenTex, emissive: 0xffffff, emissiveMap: screenTex,
+      emissiveIntensity: 0.7, roughness: 0.35,
+    }),
+  );
+  screen.position.set(-0.35, deskY + 0.42, 0.395);
+  screen.rotation.y = Math.PI;
+  stand.add(screen);
+  stand.add(box(0.09, 0.3, 0.06, MAT.darkSteel, -0.35, deskY + 0.12, 0.46));
+  stand.add(box(0.34, 0.03, 0.24, MAT.darkSteel, -0.35, deskY + 0.045, 0.44));
+  const kb = rbox(0.62, 0.03, 0.22, MAT.blackPlastic, -0.35, deskY + 0.045, 0.08, 0.01);
+  kb.rotation.x = 0.06;
+  stand.add(kb);
+  for (let r = 0; r < 4; r++) {
+    for (let c = 0; c < 12; c++) {
+      stand.add(box(0.04, 0.012, 0.04, mat(0x343945, 0.7),
+        -0.62 + c * 0.05, deskY + 0.065, 0.015 + r * 0.05));
+    }
+  }
+  stand.add(ball(0.045, MAT.blackPlastic, 0.12, deskY + 0.055, 0.1, 0.8, 0.55, 1.15));
+  // paperwork stack, clipboard, radio + charger, mug, phone, desk lamp
+  for (let i = 0; i < 5; i++) {
+    const sheet = box(0.32, 0.006, 0.44, MAT.whitePaint, 0.62, deskY + 0.04 + i * 0.007, 0.3);
+    sheet.rotation.y = (hash01(i) - 0.5) * 0.22;
+    stand.add(sheet);
+  }
+  const clip = box(0.3, 0.015, 0.42, MAT.woodDark, 0.98, deskY + 0.045, 0.05);
+  clip.rotation.y = -0.3;
+  stand.add(clip);
+  stand.add(box(0.26, 0.008, 0.36, MAT.whitePaint, 0.98, deskY + 0.058, 0.05));
+  stand.add(rbox(0.09, 0.2, 0.055, MAT.blackPlastic, -0.95, deskY + 0.13, 0.42, 0.015));
+  stand.add(cyl(0.008, 0.012, 0.22, MAT.blackPlastic, -0.98, deskY + 0.32, 0.42, 8));
+  stand.add(ball(0.018, MAT.redLamp, -0.92, deskY + 0.21, 0.39));
+  stand.add(rbox(0.16, 0.05, 0.12, MAT.darkSteel, -0.95, deskY + 0.055, 0.42, 0.01));
+  const mug = cyl(0.045, 0.04, 0.11, mat(0x4d148c, 0.45), 0.3, deskY + 0.085, 0.42, 16);
+  stand.add(mug);
+  const mugHandle = new THREE.Mesh(new THREE.TorusGeometry(0.032, 0.009, 8, 16), mat(0x4d148c, 0.45));
+  mugHandle.position.set(0.35, deskY + 0.085, 0.42);
+  stand.add(mugHandle);
+  stand.add(rbox(0.09, 0.02, 0.18, MAT.blackPlastic, 0.48, deskY + 0.04, 0.02, 0.008));
+  stand.add(rodBetween(
+    new THREE.Vector3(1.12, deskY + 0.03, 0.52),
+    new THREE.Vector3(0.92, deskY + 0.52, 0.4), 0.016, MAT.darkSteel,
+  ));
+  const lampShade = cyl(0.035, 0.09, 0.13, MAT.darkSteel, 0.9, deskY + 0.56, 0.38, 16);
+  lampShade.rotation.z = 0.5;
+  stand.add(lampShade);
+  stand.add(ball(0.035, MAT.headlamp, 0.87, deskY + 0.52, 0.38));
+  // office chair behind the desk
+  const chair = new THREE.Group();
+  chair.position.set(0.15, platformY, -0.62);
+  chair.rotation.y = Math.PI + 0.25;
+  chair.add(rbox(0.52, 0.09, 0.5, MAT.seatVinyl, 0, 0.5, 0, 0.04));
+  const chairBack = rbox(0.5, 0.62, 0.09, MAT.seatVinyl, 0, 0.92, 0.27, 0.04);
+  chairBack.rotation.x = 0.12;
+  chair.add(chairBack);
+  chair.add(cyl(0.035, 0.035, 0.42, MAT.chrome, 0, 0.26, 0, 12));
+  for (let i = 0; i < 5; i++) {
+    const a = (i / 5) * Math.PI * 2;
+    chair.add(rodBetween(
+      new THREE.Vector3(0, 0.08, 0),
+      new THREE.Vector3(Math.cos(a) * 0.3, 0.05, Math.sin(a) * 0.3),
+      0.02, MAT.darkSteel,
+    ));
+    chair.add(ball(0.04, MAT.rubber, Math.cos(a) * 0.32, 0.04, Math.sin(a) * 0.32));
+  }
+  for (const s of [-1, 1]) {
+    chair.add(box(0.05, 0.2, 0.05, MAT.darkSteel, s * 0.3, 0.62, 0.05));
+    chair.add(rbox(0.08, 0.04, 0.34, MAT.seatVinyl, s * 0.3, 0.74, 0.02, 0.015));
+  }
+  stand.add(chair);
+  // trash can, spare vest on a hook, whiteboard on the railing
+  stand.add(cyl(0.17, 0.14, 0.42, MAT.steel, -1.45, platformY + 0.21, 0.95, 16));
+  stand.add(ball(0.06, MAT.whitePaint, -1.3, platformY + 0.05, 1.15));
+  const board = sign(["CUTOFF 6:00", "SCAN EVERYTHING"], "#f5f3ec", "#23262b", 1.15, 0.62);
+  board.position.set(-1.72, platformY + 0.85, -0.2);
+  board.rotation.y = Math.PI / 2;
+  stand.add(board);
+  group.add(stand);
+  colliders.push({
+    minX: cx - 1.9, maxX: cx + 1.9, minZ: cz - 1.5, maxZ: cz + 1.5,
+  });
+}
+
+export function buildWarehouse(): WarehouseRig {
+  const group = new THREE.Group();
+  const colliders: Collider[] = [];
+  const fans: THREE.Group[] = [];
+  const doors: DoorRig[] = [];
+
+  // ---- floor
+  const floor = new THREE.Mesh(
+    new THREE.PlaneGeometry(HALL.halfW * 2, HALL.south - HALL.north),
+    new THREE.MeshStandardMaterial({ map: concreteFloor(), roughness: 0.72, metalness: 0.05 }),
+  );
+  floor.rotation.x = -Math.PI / 2;
+  floor.position.set(0, 0, 0);
+  floor.receiveShadow = true;
+  group.add(floor);
+
+  // ---- walls
+  const northWallMat = new THREE.MeshStandardMaterial({
+    map: corrugated("#b9bcc0", "#4d148c"), roughness: 0.7, metalness: 0.35,
+  });
+  const southWallMat = new THREE.MeshStandardMaterial({
+    map: corrugated("#b4b7bb", "#ff6200"), roughness: 0.7, metalness: 0.35,
+  });
+  // north wall segments between door openings (3.0m wide each)
+  const openings = DOORS.filter((d) => d.side === "north").map((d) => [d.x - 1.75, d.x + 1.75] as const).sort((a, b) => a[0] - b[0]);
+  let cursor = -HALL.halfW;
+  const segments: Array<[number, number]> = [];
+  for (const [a, b] of openings) {
+    if (a > cursor) segments.push([cursor, a]);
+    cursor = Math.max(cursor, b);
+  }
+  if (cursor < HALL.halfW) segments.push([cursor, HALL.halfW]);
+  for (const [a, b] of segments) {
+    const w = b - a;
+    const seg = box(w, HALL.height, 0.3, northWallMat, (a + b) / 2, HALL.height / 2, HALL.north);
+    group.add(seg);
+    colliders.push({ minX: a, maxX: b, minZ: HALL.north - 0.4, maxZ: HALL.north + 0.4 });
+  }
+  // header above doors
+  group.add(box(HALL.halfW * 2, HALL.height - 4.1, 0.3, northWallMat,
+    0, 4.1 + (HALL.height - 4.1) / 2, HALL.north));
+  // south + side walls (west wall has the ramp doorway cut into it).
+  // The walk-in office sits against the southwest stretch of the south
+  // wall (its own north wall has the door + dock windows); the hall
+  // wall runs above the office roof and east of it.
+  // south wall segments between the outbound door openings (43-46),
+  // header above them; office stretch keeps its raised wall
+  const southOpenings = DOORS.filter((d) => d.side === "south")
+    .map((d) => [d.x - 1.75, d.x + 1.75] as const).sort((a, b) => a[0] - b[0]);
+  let sCursor = -28;
+  const sSegments: Array<[number, number]> = [];
+  for (const [a, b] of southOpenings) {
+    if (a > sCursor) sSegments.push([sCursor, a]);
+    sCursor = Math.max(sCursor, b);
+  }
+  if (sCursor < HALL.halfW) sSegments.push([sCursor, HALL.halfW]);
+  for (const [a, b] of sSegments) {
+    const w = b - a;
+    group.add(box(w, HALL.height, 0.3, southWallMat,
+      (a + b) / 2, HALL.height / 2, HALL.south));
+    colliders.push({ minX: a, maxX: b, minZ: HALL.south - 0.4, maxZ: HALL.south + 0.4 });
+  }
+  group.add(box(70, HALL.height - 4.1, 0.3, southWallMat,
+    7, 4.1 + (HALL.height - 4.1) / 2, HALL.south));
+  group.add(box(14, HALL.height - 3.6, 0.3, southWallMat,
+    -35, 3.6 + (HALL.height - 3.6) / 2, HALL.south));
+  group.add(box(0.3, HALL.height, 52, southWallMat, HALL.halfW, HALL.height / 2, 0));
+  const rampOpeningH = 4.4;
+  const westSegs: Array<[number, number]> = [
+    [-26, RAMP.zMin], [RAMP.zMax, 26],
+  ];
+  for (const [a, b] of westSegs) {
+    group.add(box(0.3, HALL.height, b - a, southWallMat,
+      -HALL.halfW, HALL.height / 2, (a + b) / 2));
+  }
+  group.add(box(0.3, HALL.height - rampOpeningH, RAMP.zMax - RAMP.zMin, southWallMat,
+    -HALL.halfW, rampOpeningH + (HALL.height - rampOpeningH) / 2,
+    (RAMP.zMin + RAMP.zMax) / 2));
+  // rolled-up overhead door above the ramp opening + frame
+  const rampDoor = box(0.24, 0.9, RAMP.zMax - RAMP.zMin, MAT.steel,
+    -HALL.halfW + 0.25, rampOpeningH - 0.2, (RAMP.zMin + RAMP.zMax) / 2);
+  group.add(rampDoor);
+  for (const zz of [RAMP.zMin, RAMP.zMax]) {
+    group.add(box(0.4, rampOpeningH, 0.4, MAT.darkSteel, -HALL.halfW, rampOpeningH / 2, zz));
+    bollard(group, -HALL.halfW + 0.9, zz + (zz === RAMP.zMin ? 0.7 : -0.7));
+  }
+  const rampSign = sign(["CUSTOMER PICKUP", "RAMP — SLOW"], "#4d148c", "#ffffff", 4.6, 1.0, "#ff6200");
+  rampSign.position.set(-HALL.halfW + 0.3, rampOpeningH + 0.85, (RAMP.zMin + RAMP.zMax) / 2);
+  rampSign.rotation.y = Math.PI / 2;
+  group.add(rampSign);
+
+  // ---- ramp down to the customer yard: a solid concrete wedge.
+  // Slab top surface runs from dock level at the wall (xTop, y=0) down
+  // to yard level (xBot, yardY) — the same line groundY() reports, so
+  // wheels, forks and feet ride the visible surface with no clipping.
+  const rampLen = Math.hypot(RAMP.xTop - RAMP.xBot, RAMP.yardY);
+  const rampAngle = Math.atan2(-RAMP.yardY, RAMP.xTop - RAMP.xBot);
+  const rampMidX = (RAMP.xTop + RAMP.xBot) / 2;
+  const rampMidZ = (RAMP.zMin + RAMP.zMax) / 2;
+  const concrete = new THREE.MeshStandardMaterial({ color: 0x5c5f63, roughness: 0.92 });
+  const concreteDark = new THREE.MeshStandardMaterial({ color: 0x494c50, roughness: 0.95 });
+  const rampSlab = box(rampLen, 0.22, RAMP.zMax - RAMP.zMin, concrete,
+    rampMidX, RAMP.yardY / 2 - 0.11, rampMidZ);
+  rampSlab.rotation.z = rampAngle; // east (dock) end up, west (yard) end down
+  rampSlab.receiveShadow = true;
+  group.add(rampSlab);
+  // solid cheek walls closing the sides of the wedge down to the yard
+  for (const zz of [RAMP.zMin - 0.15, RAMP.zMax - 0.15]) {
+    const shape = new THREE.Shape();
+    shape.moveTo(RAMP.xTop, 0);
+    shape.lineTo(RAMP.xBot, RAMP.yardY);
+    shape.lineTo(RAMP.xBot, RAMP.yardY - 0.25);
+    shape.lineTo(RAMP.xTop, RAMP.yardY - 0.25);
+    shape.closePath();
+    const cheek = new THREE.Mesh(
+      new THREE.ExtrudeGeometry(shape, { depth: 0.3, bevelEnabled: false }),
+      concreteDark,
+    );
+    cheek.position.z = zz;
+    cheek.receiveShadow = true;
+    group.add(cheek);
+  }
+  // transition plates where the slope meets dock floor and yard pad
+  group.add(box(0.9, 0.04, RAMP.zMax - RAMP.zMin, MAT.steel,
+    RAMP.xTop + 0.3, 0.02, rampMidZ));
+  group.add(box(0.9, 0.04, RAMP.zMax - RAMP.zMin, MAT.steel,
+    RAMP.xBot - 0.3, RAMP.yardY + 0.02, rampMidZ));
+  // traction strips across the slope + painted edge lines along it
+  for (let i = 0; i < 8; i++) {
+    const t = (i + 0.5) / 8;
+    const sx = RAMP.xTop + (RAMP.xBot - RAMP.xTop) * t;
+    const strip = box(0.34, 0.025, RAMP.zMax - RAMP.zMin - 0.7, MAT.darkSteel,
+      sx, groundY(sx) + 0.012, rampMidZ);
+    strip.rotation.z = rampAngle;
+    group.add(strip);
+  }
+  for (const zz of [RAMP.zMin + 0.62, RAMP.zMax - 0.62]) {
+    const line = box(rampLen, 0.02, 0.14,
+      new THREE.MeshStandardMaterial({ color: 0xf5c518, roughness: 0.8 }),
+      rampMidX, RAMP.yardY / 2 + 0.012, zz);
+    line.rotation.z = rampAngle;
+    group.add(line);
+  }
+  // raised curbs along both edges — you feel these before the rails
+  for (const zz of [RAMP.zMin + 0.16, RAMP.zMax - 0.16]) {
+    const curb = box(rampLen, 0.2, 0.24, MAT.yellowPaint,
+      rampMidX, RAMP.yardY / 2 + 0.08, zz);
+    curb.rotation.z = rampAngle;
+    group.add(curb);
+  }
+  // guard rails down both sides, following the slope
+  for (const zz of [RAMP.zMin + 0.16, RAMP.zMax - 0.16]) {
+    for (let i = 0; i <= 5; i++) {
+      const t = i / 5;
+      const px = RAMP.xTop + (RAMP.xBot - RAMP.xTop) * t;
+      group.add(cyl(0.045, 0.045, 0.95, MAT.yellowPaint, px, groundY(px) + 0.55, zz, 10));
+    }
+    for (const h of [1.0, 0.55]) {
+      const rail = cyl(0.04, 0.04, rampLen, MAT.yellowPaint,
+        rampMidX, RAMP.yardY / 2 + h, zz, 10);
+      rail.rotation.z = Math.PI / 2 + rampAngle;
+      group.add(rail);
+    }
+  }
+  const yardPad = box(27, 0.12, 56,
+    new THREE.MeshStandardMaterial({ color: 0x4c4f52, roughness: 0.95 }),
+    -55.5, RAMP.yardY - 0.06, 0);
+  group.add(yardPad);
+  // customer parking box + safe-zone box painted on the yard
+  const paintLine = (w: number, d: number, x: number, z: number, color: number) => {
+    const m = box(w, 0.015, d, new THREE.MeshStandardMaterial({ color, roughness: 0.8 }),
+      x, RAMP.yardY + 0.01, z);
+    m.castShadow = false;
+    group.add(m);
+  };
+  paintLine(3.4, 0.16, CUSTOMER_SPOT.x, CUSTOMER_SPOT.z - 4.6, 0xffffff);
+  paintLine(3.4, 0.16, CUSTOMER_SPOT.x, CUSTOMER_SPOT.z + 4.6, 0xffffff);
+  paintLine(0.16, 9.4, CUSTOMER_SPOT.x - 1.7, CUSTOMER_SPOT.z, 0xffffff);
+  paintLine(0.16, 9.4, CUSTOMER_SPOT.x + 1.7, CUSTOMER_SPOT.z, 0xffffff);
+  paintLine(2.6, 0.16, SAFE_ZONE.x, SAFE_ZONE.z - 1.3, 0x2ecc71);
+  paintLine(2.6, 0.16, SAFE_ZONE.x, SAFE_ZONE.z + 1.3, 0x2ecc71);
+  paintLine(0.16, 2.7, SAFE_ZONE.x - 1.3, SAFE_ZONE.z, 0x2ecc71);
+  paintLine(0.16, 2.7, SAFE_ZONE.x + 1.3, SAFE_ZONE.z, 0x2ecc71);
+  const safeSign = sign(["CUSTOMERS", "WAIT HERE"], "#1e6b46", "#ffffff", 1.7, 0.95);
+  safeSign.position.set(SAFE_ZONE.x + 1.7, RAMP.yardY + 1.5, SAFE_ZONE.z);
+  safeSign.rotation.y = Math.PI / 2;
+  group.add(safeSign);
+  group.add(cyl(0.04, 0.04, 1.5, MAT.steel, SAFE_ZONE.x + 1.7, RAMP.yardY + 0.75, SAFE_ZONE.z, 8));
+  const willCallSign = sign(["WILL CALL", "CUSTOMER PICKUP"], "#ff6200", "#ffffff", 3.6, 1.1);
+  willCallSign.position.set(-HALL.halfW - 0.3, 3.4, (RAMP.zMin + RAMP.zMax) / 2);
+  willCallSign.rotation.y = -Math.PI / 2;
+  group.add(willCallSign);
+  // yard floodlights
+  for (const [lx, lz] of [[-52, 2], [-52, 20], [-64, 10]] as const) {
+    group.add(cyl(0.07, 0.09, 6.2, MAT.darkSteel, lx, RAMP.yardY + 3.1, lz, 10));
+    group.add(box(0.7, 0.22, 0.3, MAT.headlamp, lx, RAMP.yardY + 6.25, lz));
+  }
+  // high windows south
+  const winMat = new THREE.MeshStandardMaterial({
+    color: 0x2c3e50, emissive: 0x8fb6d9, emissiveIntensity: 0.55, roughness: 0.2, metalness: 0.4,
+  });
+  for (let i = 0; i < 10; i++) {
+    group.add(box(5.4, 1.6, 0.06, winMat, -37.8 + i * 8.4, 7.2, HALL.south - 0.18));
+  }
+
+  // Wall girts + pilasters so the corrugated walls read as structure.
+  // Girts sit ABOVE door height (never across a door opening) and
+  // pilasters land between doors on both long walls.
+  for (const wz of [HALL.north + 0.22, HALL.south - 0.22]) {
+    const south = wz > 0;
+    for (const gy of [4.6, 7.0]) {
+      // south girts run east of the office only — never across its door
+      group.add(box(south ? 70 : HALL.halfW * 2, 0.16, 0.1, MAT.steel,
+        south ? 7 : 0, gy, wz));
+    }
+    // north pilasters between playable doors; south between south doors
+    const px0 = south ? -21 : -33;
+    for (let x = px0; x <= 39; x += 6) {
+      group.add(box(0.24, HALL.height, 0.14, MAT.steel, x, HALL.height / 2, wz));
+    }
+  }
+  // end-wall girts + pilasters (east/west), clear of the ramp opening
+  for (const wx of [-HALL.halfW + 0.22, HALL.halfW - 0.22]) {
+    for (const gy of [4.6, 7.0]) {
+      group.add(box(0.1, 0.16, 52, MAT.steel, wx, gy, 0));
+    }
+    for (let z = -24; z <= 24; z += 8) {
+      if (wx < 0 && z > 2 && z < 18) continue; // ramp doorway
+      group.add(box(0.14, HALL.height, 0.24, MAT.steel, wx, HALL.height / 2, z));
+    }
+  }
+
+  // ---- trusses, high-bay lights, ceiling fans (the light-gray roof
+  // deck itself is built with the terminal site, spanning the whole
+  // long building)
+  const trussMat = MAT.darkSteel;
+  for (let x = -39; x <= 39; x += 7.8) {
+    group.add(box(0.22, 0.22, 52, trussMat, x, 8.55, 0));
+    group.add(box(0.18, 0.18, 52, trussMat, x, 7.75, 0));
+    for (let z = -24; z <= 24; z += 6) {
+      group.add(box(0.1, 0.8, 0.1, trussMat, x, 8.15, z));
+      const diag = rodBetween(
+        new THREE.Vector3(x, 7.8, z),
+        new THREE.Vector3(x, 8.5, z + 3),
+        0.045, trussMat,
+      );
+      group.add(diag);
+    }
+  }
+  const lampMat = new THREE.MeshStandardMaterial({
+    color: 0xfff6dd, emissive: 0xffedb8, emissiveIntensity: 2.6, roughness: 0.3,
+  });
+  for (let x = -36; x <= 36; x += 12) {
+    for (const z of [-16, 0, 16]) {
+      group.add(cyl(0.03, 0.03, 1.1, MAT.darkSteel, x, 8.0, z, 8));
+      group.add(cyl(0.34, 0.46, 0.3, MAT.steel, x, 7.4, z, 20));
+      const bulb = cyl(0.3, 0.3, 0.05, lampMat, x, 7.24, z, 20);
+      bulb.castShadow = false;
+      group.add(bulb);
+    }
+  }
+  for (const fx of [-24, 0, 24]) {
+    const fan = new THREE.Group();
+    fan.position.set(fx, 7.0, -6);
+    fan.add(cyl(0.05, 0.05, 0.62, MAT.darkSteel, 0, 0.46, 0, 8));
+    fan.add(cyl(0.32, 0.32, 0.34, MAT.steel, 0, 0, 0, 18));
+    for (let i = 0; i < 6; i++) {
+      const blade = box(2.5, 0.03, 0.34, MAT.steel, 1.55, 0, 0);
+      const holder = new THREE.Group();
+      holder.rotation.y = (i / 6) * Math.PI * 2;
+      blade.rotation.x = 0.18;
+      holder.add(blade);
+      fan.add(holder);
+    }
+    group.add(fan);
+    fans.push(fan);
+  }
+
+  // ---- columns with yellow bases + bollards
+  const colMat = new THREE.MeshStandardMaterial({
+    color: 0x6b7076, roughness: 0.5, metalness: 0.7,
+  });
+  for (const cx of [-28, -14, 14, 28]) {
+    for (const cz of [-12, 12]) {
+      group.add(box(0.42, HALL.height, 0.42, colMat, cx, HALL.height / 2, cz));
+      group.add(box(0.5, 1.1, 0.5, new THREE.MeshStandardMaterial({
+        color: 0xf5c518, roughness: 0.55,
+      }), cx, 0.55, cz));
+      colliders.push({ minX: cx - 0.35, maxX: cx + 0.35, minZ: cz - 0.35, maxZ: cz + 0.35 });
+      bollard(group, cx + 0.75, cz + 0.75);
+      bollard(group, cx - 0.75, cz - 0.75);
+    }
+  }
+
+  // ---- dock doors + trailers
+  const trailerSide = new THREE.MeshStandardMaterial({
+    map: trailerSideTex(), roughness: 0.55, metalness: 0.25,
+  });
+  const trailerInner = new THREE.MeshStandardMaterial({
+    color: 0xd8d5cd, roughness: 0.75, metalness: 0.2, side: THREE.DoubleSide,
+  });
+  const trailerFloorMat = new THREE.MeshStandardMaterial({
+    map: canvasTex(256, 512, (g, w, h) => {
+      g.fillStyle = "#8f7350";
+      g.fillRect(0, 0, w, h);
+      for (let x = 0; x < w; x += 36) {
+        g.fillStyle = `rgba(60,42,22,${0.25 + rnd() * 0.3})`;
+        g.fillRect(x, 0, 3, h);
+        g.fillStyle = "rgba(255,240,210,0.10)";
+        g.fillRect(x + 4, 0, 8, h);
+      }
+      for (let i = 0; i < 60; i++) {
+        g.fillStyle = `rgba(40,32,24,${rnd() * 0.35})`;
+        g.fillRect(rnd() * w, rnd() * h, rr(4, 30), rr(3, 10));
+      }
+    }, [1, 3]),
+    roughness: 0.9,
+  });
+
+  const etrackMat = new THREE.MeshStandardMaterial({
+    map: canvasTex(64, 512, (g, w, h) => {
+      g.fillStyle = "#9aa1a8";
+      g.fillRect(0, 0, w, h);
+      g.fillStyle = "#23262b";
+      for (let y = 14; y < h - 20; y += 42) {
+        g.beginPath();
+        g.roundRect(w / 2 - 11, y, 22, 26, 9);
+        g.fill();
+      }
+      g.fillStyle = "rgba(255,255,255,0.35)";
+      g.fillRect(4, 0, 5, h);
+    }, [1, 3]),
+    roughness: 0.4, metalness: 0.8,
+  });
+
+  for (const def of DOORS) {
+    const wz = doorWallZ(def);
+    const dir = doorDir(def); // outward: -1 north, +1 south
+    const faceRot = dir > 0 ? Math.PI : 0; // signs face into the hall
+    // door frame + number sign + bumpers + dock plate
+    group.add(box(3.9, 0.35, 0.42, MAT.darkSteel, def.x, 4.0, (wz - dir * 0.05)));
+    for (const s of [-1, 1]) {
+      group.add(box(0.32, 4.05, 0.42, MAT.darkSteel, def.x + s * 1.88, 2.0, (wz - dir * 0.05)));
+      group.add(box(0.34, 0.55, 0.24, MAT.rubber, def.x + s * 1.35, 0.35, (wz + dir * 0.28)));
+      bollard(group, def.x + s * 2.15, (wz - dir * 1.15));
+    }
+    const numSign = sign([`DOOR ${def.num}`], "#4d148c", "#ffffff", 3.6, 1.0, "#ff6200");
+    numSign.position.set(def.x, 4.78, (wz - dir * 0.34));
+    numSign.rotation.y = faceRot;
+    group.add(numSign);
+    // role signs for every door — assignments are randomized each
+    // shift, engine toggles which sign shows
+    const inSign = sign(["INBOUND", "UNLOAD + SORT"], "#ff6200", "#ffffff", 4.4, 1.05);
+    inSign.position.set(def.x, 5.55, (wz - dir * 0.34));
+    inSign.rotation.y = faceRot;
+    group.add(inSign);
+    const outSign = sign(["OUTBOUND", "LOAD HERE"], "#23262b", "#ffb020", 4.4, 1.05);
+    outSign.position.set(def.x, 5.5, (wz - dir * 0.34));
+    outSign.rotation.y = faceRot;
+    group.add(outSign);
+    const trapSign = sign(["TRAP TRAILER", "LOCAL P&D — UNLOAD + SORT"],
+      "#7a1fa2", "#ffffff", 4.4, 1.05);
+    trapSign.position.set(def.x, 5.55, (wz - dir * 0.34));
+    trapSign.rotation.y = faceRot;
+    group.add(trapSign);
+    const roleSigns = { inbound: inSign, outbound: outSign, trap: trapSign };
+    inSign.visible = def.side === "north" && INBOUND_DOORS.includes(def.num);
+    trapSign.visible = def.num === TRAP_DOOR;
+    outSign.visible = def.side === "south";
+    const plate = box(3.2, 0.05, 1.1, MAT.steel, def.x, 0.045, (wz - dir * 0.45));
+    plate.rotation.x = -dir * 0.045;
+    group.add(plate);
+    // door tracks + rollers, bumper bolts, dock-plate ribs and hinge
+    for (const s of [-1, 1]) {
+      group.add(box(0.09, 4.1, 0.14, MAT.darkSteel, def.x + s * 1.72, 2.05, (wz - dir * 0.18)));
+      for (const ry of [0.5, 1.7, 2.9, 3.9]) {
+        const roller = cyl(0.055, 0.055, 0.05, MAT.steel, def.x + s * 1.72, ry, (wz - dir * 0.27), 12);
+        roller.rotation.x = Math.PI / 2;
+        group.add(roller);
+      }
+      for (const by of [0.32, 0.68]) {
+        group.add(cyl(0.028, 0.028, 0.04, MAT.chrome, def.x + s * 1.35, by - 0.15, (wz + dir * 0.42), 8));
+      }
+    }
+    for (let i = 0; i < 9; i++) {
+      group.add(box(0.06, 0.025, 1.02, MAT.darkSteel,
+        def.x - 1.4 + i * 0.35, 0.082, (wz - dir * 0.45)));
+    }
+    const hinge = cyl(0.035, 0.035, 3.1, MAT.darkSteel, def.x, 0.07, (wz - dir * 0.02), 12);
+    hinge.rotation.z = Math.PI / 2;
+    group.add(hinge);
+    // dock seal pads flush with the trailer sides + top seal
+    for (const s of [-1, 1]) {
+      group.add(box(0.36, 3.8, 0.3, MAT.blackPlastic, def.x + s * 1.78, 1.95, (wz + dir * 0.08)));
+    }
+    group.add(box(3.9, 0.42, 0.3, MAT.blackPlastic, def.x, 3.92, (wz + dir * 0.08)));
+
+    // dock lock unit + status light (red until engaged)
+    const lockUnit = box(0.34, 0.85, 0.24, MAT.yellowPaint, def.x + 2.15, 0.85, (wz - dir * 0.35));
+    group.add(lockUnit);
+    const lockLight = cyl(0.075, 0.075, 0.07, MAT.redLamp.clone(), def.x + 2.15, 1.42, (wz - dir * 0.35), 14);
+    group.add(lockLight);
+    const lockSign = sign(["DOCK", "LOCK"], "#17181a", "#f5c518", 0.52, 0.34);
+    lockSign.position.set(def.x + 2.15, 0.85, (wz - dir * 0.48));
+    lockSign.rotation.y = faceRot;
+    group.add(lockSign);
+    colliders.push({
+      minX: def.x + 1.95, maxX: def.x + 2.35,
+      minZ: Math.min(wz - dir * 0.15, wz - dir * 0.6),
+      maxZ: Math.max(wz - dir * 0.15, wz - dir * 0.6),
+    });
+
+    const chocks = new THREE.Group();
+    for (const s of [-1, 1]) {
+      const chock = box(0.34, 0.24, 0.4, new THREE.MeshStandardMaterial({
+        color: 0xf5c518, roughness: 0.7,
+      }), def.x + s * 1.9, 0.12, (wz - dir * 0.75));
+      chock.rotation.x = 0.5;
+      chocks.add(chock);
+    }
+    chocks.visible = false;
+    group.add(chocks);
+
+    const deckBars = new THREE.Group();
+    deckBars.visible = false;
+    group.add(deckBars);
+
+    // plywood deck panel (hidden until a dockhand lays it on the bars):
+    // covers the rear load zone of the trailer at deck height
+    const deckBoard = new THREE.Group();
+    const plyMat = new THREE.MeshStandardMaterial({
+      map: canvasTex(256, 256, (g, w, h) => {
+        g.fillStyle = "#c8a468";
+        g.fillRect(0, 0, w, h);
+        for (let i = 0; i < 46; i++) {
+          g.strokeStyle = `rgba(120,84,40,${0.12 + rnd() * 0.2})`;
+          g.lineWidth = 1 + rnd() * 2;
+          g.beginPath();
+          const y = rnd() * h;
+          g.moveTo(0, y);
+          g.bezierCurveTo(w * 0.3, y + rr(-6, 6), w * 0.7, y + rr(-6, 6), w, y);
+          g.stroke();
+        }
+        g.strokeStyle = "rgba(70,48,20,0.85)";
+        g.lineWidth = 7;
+        g.strokeRect(4, 4, w - 8, h - 8);
+        g.fillStyle = "rgba(77,20,140,0.9)";
+        g.font = "900 34px Arial";
+        g.textAlign = "center";
+        g.fillText("DECK BOARD", w / 2, h / 2);
+      }),
+      roughness: 0.85,
+    });
+    const panel = box(2.85, 0.05, 3.9, plyMat, def.x, TRAILER.deckY + 0.07, (wz + dir * 3.4));
+    deckBoard.add(panel);
+    for (const s of [-1, 1]) {
+      deckBoard.add(box(0.08, 0.09, 3.9, MAT.woodDark,
+        def.x + s * 1.36, TRAILER.deckY + 0.02, (wz + dir * 3.4)));
+    }
+    for (const bz of [1.6, 3.4, 5.2]) {
+      deckBoard.add(box(2.8, 0.035, 0.12, MAT.woodDark,
+        def.x, TRAILER.deckY + 0.028, (wz + dir * bz)));
+    }
+    deckBoard.visible = false;
+    group.add(deckBoard);
+
+    // decking supplies staged right at the door: board stack on the west
+    // side, a rack of spare decking bars on the east side
+    const boardStack = { x: def.x - 2.6, z: (wz - dir * 1.6) };
+    const barRack = { x: def.x + 3.35, z: (wz - dir * 1.65) };
+    if (def.open) {
+      const stack = new THREE.Group();
+      for (let i = 0; i < 4; i++) {
+        const b = box(1.15, 0.045, 2.3, plyMat, 0, 0.12 + i * 0.055, 0);
+        b.rotation.y = rr(-0.03, 0.03);
+        stack.add(b);
+      }
+      for (const sx of [-0.45, 0.45]) {
+        stack.add(box(0.09, 0.09, 2.2, MAT.woodDark, sx, 0.045, 0));
+      }
+      stack.position.set(boardStack.x, 0, boardStack.z);
+      stack.rotation.y = 0.12;
+      group.add(stack);
+      const stackSign = sign(["DECK", "BOARDS"], "#17181a", "#ffb020", 0.62, 0.42);
+      stackSign.position.set(boardStack.x, 1.05, boardStack.z - dir * 0.4);
+      stackSign.rotation.y = faceRot;
+    group.add(stackSign);
+      group.add(cyl(0.03, 0.03, 1.05, MAT.steel, boardStack.x, 0.52, boardStack.z - dir * 0.42, 8));
+      colliders.push({
+        minX: boardStack.x - 0.75, maxX: boardStack.x + 0.75,
+        minZ: boardStack.z - 1.25, maxZ: boardStack.z + 1.25,
+      });
+      // rack of spare decking support bars: A-frame ends, bars stacked
+      // lengthwise (they're ~2.4m, trailer-width) ready to grab
+      const rack = new THREE.Group();
+      const barMat = new THREE.MeshStandardMaterial({
+        color: 0xc7ccd1, roughness: 0.35, metalness: 0.85,
+      });
+      for (const ez of [-1.05, 1.05]) {
+        for (const sx of [-0.32, 0.32]) {
+          const leg = box(0.07, 1.0, 0.07, MAT.darkSteel, sx, 0.5, ez);
+          leg.rotation.z = sx > 0 ? 0.18 : -0.18;
+          rack.add(leg);
+        }
+        rack.add(box(0.85, 0.07, 0.07, MAT.darkSteel, 0, 0.28, ez));
+        rack.add(box(0.7, 0.07, 0.07, MAT.darkSteel, 0, 0.92, ez));
+      }
+      for (let i = 0; i < 6; i++) {
+        const bx = (i % 2 === 0 ? -0.17 : 0.17) + rr(-0.02, 0.02);
+        const by = 0.36 + Math.floor(i / 2) * 0.17;
+        rack.add(box(0.1, 0.13, 2.42, barMat, bx, by, rr(-0.04, 0.04)));
+        for (const ez of [-1.16, 1.16]) {
+          rack.add(box(0.16, 0.2, 0.12, MAT.darkSteel, bx, by, ez));
+        }
+      }
+      // orange ratchet straps coiled on the rack end, ready to grab
+      const strapMat = new THREE.MeshStandardMaterial({
+        color: 0xff6200, roughness: 0.85,
+      });
+      for (let i = 0; i < 3; i++) {
+        const coil = new THREE.Mesh(
+          new THREE.TorusGeometry(0.17, 0.045, 10, 22), strapMat,
+        );
+        coil.position.set(0.52, 0.72 - i * 0.05, -0.7 + i * 0.55);
+        coil.rotation.y = Math.PI / 2;
+        rack.add(coil);
+        rack.add(box(0.09, 0.14, 0.12, MAT.darkSteel, 0.52, 0.5, -0.7 + i * 0.55));
+      }
+      rack.position.set(barRack.x, 0, barRack.z);
+      group.add(rack);
+      const rackSign = sign(["DECK BARS", "+ STRAPS"], "#17181a", "#ffb020", 0.78, 0.42);
+      rackSign.position.set(barRack.x, 1.35, barRack.z - dir * 0.55);
+      rackSign.rotation.y = faceRot;
+    group.add(rackSign);
+      group.add(cyl(0.03, 0.03, 1.35, MAT.steel, barRack.x, 0.67, barRack.z - dir * 0.57, 8));
+      colliders.push({
+        minX: barRack.x - 0.55, maxX: barRack.x + 0.55,
+        minZ: barRack.z - 1.3, maxZ: barRack.z + 1.3,
+      });
+    }
+
+    const interiorLight = new THREE.PointLight(0xfff2d8, 0, 11, 1.4);
+    interiorLight.visible = false;
+    interiorLight.position.set(def.x, 2.55, (wz + dir * 5));
+    group.add(interiorLight);
+
+    if (!def.open) {
+      const door = new THREE.Mesh(
+        new THREE.BoxGeometry(3.5, 4.0, 0.1),
+        new THREE.MeshStandardMaterial({ map: rollupDoorTex(def.num), roughness: 0.6, metalness: 0.4 }),
+      );
+      door.position.set(def.x, 2.0, wz);
+      door.receiveShadow = true;
+      group.add(door);
+      colliders.push({
+        minX: def.x - 1.55, maxX: def.x + 1.55,
+        minZ: wz - 0.4, maxZ: wz + 0.4,
+      });
+      doors.push({ def, roleSigns, lockLight, chocks, deckBars, deckBoard, boardStack, barRack, interiorLight });
+      continue;
+    }
+
+    // ---- open trailer: interior box extending north
+    const tz = wz + dir * (TRAILER.depth / 2);
+    const tFloor = box(TRAILER.width, 0.09, TRAILER.depth, trailerFloorMat, def.x, 0.045, tz);
+    group.add(tFloor);
+    for (const s of [-1, 1]) {
+      const wall = box(0.06, TRAILER.height, TRAILER.depth, trailerInner,
+        def.x + s * (TRAILER.width / 2), TRAILER.height / 2 + 0.09, tz);
+      group.add(wall);
+      // exterior skin with livery (seen at glancing angles)
+      const skin = new THREE.Mesh(
+        new THREE.PlaneGeometry(TRAILER.depth, TRAILER.height),
+        trailerSide,
+      );
+      skin.position.set(def.x + s * (TRAILER.width / 2 + 0.05), TRAILER.height / 2 + 0.09, tz);
+      skin.rotation.y = s * Math.PI / 2;
+      group.add(skin);
+      // slotted E-track rails: decking bars clip into these posts
+      for (const off of RAIL_ZOFF) {
+        const post = box(0.09, TRAILER.height - 0.1, 0.16, etrackMat,
+          def.x + s * (TRAILER.width / 2 - 0.07), TRAILER.height / 2 + 0.04,
+          (wz + dir * off));
+        group.add(post);
+        for (const h of DECK_SLOTS) {
+          group.add(box(0.06, 0.07, 0.2, MAT.darkSteel,
+            def.x + s * (TRAILER.width / 2 - 0.13), h, (wz + dir * off)));
+        }
+      }
+      group.add(box(0.05, 0.14, TRAILER.depth - 1.2, MAT.steel,
+        def.x + s * (TRAILER.width / 2 - 0.05), 2.35, tz));
+      // scuff liner
+      group.add(box(0.04, 0.5, TRAILER.depth, MAT.woodDark,
+        def.x + s * (TRAILER.width / 2 - 0.04), 0.34, tz));
+    }
+    const tRoof = box(TRAILER.width + 0.12, 0.07, TRAILER.depth, trailerInner,
+      def.x, TRAILER.height + 0.12, tz);
+    group.add(tRoof);
+    // roof bows, wall ribs between E-track posts, floor wear strips
+    for (let i = 0; i < 9; i++) {
+      const bz = wz + dir * (1.2 + i * 1.75);
+      group.add(box(TRAILER.width - 0.1, 0.09, 0.09, MAT.steel,
+        def.x, TRAILER.height - 0.02, bz));
+      for (const s of [-1, 1]) {
+        group.add(box(0.045, TRAILER.height - 0.15, 0.07, MAT.steel,
+          def.x + s * (TRAILER.width / 2 - 0.035), TRAILER.height / 2 + 0.06, bz));
+      }
+    }
+    for (const fx of [-0.85, 0, 0.85]) {
+      group.add(box(0.34, 0.015, TRAILER.depth - 0.6, MAT.darkSteel,
+        def.x + fx, 0.1, tz));
+    }
+    // swing doors folded flat against the outside walls: hinges + lock rods
+    for (const s of [-1, 1]) {
+      const doorPanel = box(0.05, TRAILER.height - 0.15, 1.5, trailerInner,
+        def.x + s * (TRAILER.width / 2 + 0.14), TRAILER.height / 2 + 0.05, (wz + dir * 0.85));
+      group.add(doorPanel);
+      for (const hy of [0.5, 1.6, 2.7, 3.4]) {
+        group.add(box(0.09, 0.16, 0.07, MAT.darkSteel,
+          def.x + s * (TRAILER.width / 2 + 0.1), hy, (wz + dir * 0.14)));
+      }
+      group.add(cyl(0.022, 0.022, TRAILER.height - 0.4, MAT.chrome,
+        def.x + s * (TRAILER.width / 2 + 0.19), TRAILER.height / 2, (wz + dir * 1.45), 10));
+      group.add(box(0.06, 0.3, 0.05, MAT.darkSteel,
+        def.x + s * (TRAILER.width / 2 + 0.2), 1.25, (wz + dir * 1.45)));
+      // mudflap + reflector + landing gear leg hinted under the nose end
+      group.add(box(0.5, 0.62, 0.04, MAT.rubber,
+        def.x + s * 1.05, 0.32, (wz + dir * 3.4)));
+      group.add(box(0.16, 0.08, 0.03, MAT.amberBeacon,
+        def.x + s * (TRAILER.width / 2 + 0.06), 0.55, (wz + dir * 0.4)));
+    }
+    const nose = box(TRAILER.width, TRAILER.height, 0.08, trailerInner,
+      def.x, TRAILER.height / 2 + 0.09, (wz + dir * TRAILER.depth));
+    group.add(nose);
+    // rear frame + lights + mudflaps hint
+    group.add(box(TRAILER.width + 0.16, 0.22, 0.1, MAT.steel, def.x, TRAILER.height + 0.05, (wz + dir * 0.05)));
+    for (const s of [-1, 1]) {
+      group.add(box(0.14, TRAILER.height, 0.1, MAT.steel,
+        def.x + s * (TRAILER.width / 2 + 0.04), TRAILER.height / 2, (wz + dir * 0.05)));
+      group.add(box(0.16, 0.16, 0.05, MAT.redLamp, def.x + s * 1.42, 0.42, (wz - dir * 0.02)));
+    }
+    // decking support bars (hidden until a dockhand installs them):
+    // crossbars on the logistic posts, three under the deck-board zone
+    const barZ = [1.6, 3.4, 5.2, 7.0, 8.8, 10.6];
+    barZ.forEach((off, i) => {
+      const bz = (wz + dir * off);
+      const barGroup = new THREE.Group();
+      barGroup.name = `bar${i}`;
+      const bar = box(TRAILER.width - 0.1, 0.09, 0.14, new THREE.MeshStandardMaterial({
+        color: 0xc7ccd1, roughness: 0.35, metalness: 0.85,
+      }), def.x, TRAILER.deckY, bz);
+      barGroup.add(bar);
+      for (const s of [-1, 1]) {
+        barGroup.add(box(0.09, 0.2, 0.2, MAT.darkSteel,
+          def.x + s * (TRAILER.width / 2 - 0.1), TRAILER.deckY, bz));
+      }
+      barGroup.visible = false;
+      deckBars.add(barGroup);
+    });
+    const strip = box(0.18, 0.04, TRAILER.depth - 1.5, new THREE.MeshStandardMaterial({
+      color: 0xfff6dd, emissive: 0xffeec4, emissiveIntensity: 2.4, roughness: 0.4,
+    }), def.x, TRAILER.height - 0.06, tz);
+    group.add(strip);
+    doors.push({ def, roleSigns, lockLight, chocks, deckBars, deckBoard, boardStack, barRack, interiorLight });
+  }
+
+  // ---- staging lanes (south-center, open floor) + lane numbers on posts.
+  // Lanes sit between the travel aisle and the pedestrian walkway,
+  // clear of the rework zone (west) and forklift parking (east).
+  for (let i = 0; i < 7; i++) {
+    const lx = -28.8 + i * 9.6;
+    laneBox(group, lx, 17.6, 8.2, 6.4, 0xf5c518);
+    const laneSign = sign([`LANE ${i + 1}`], "#23262b", "#f5c518", 2.4, 0.7);
+    laneSign.position.set(lx, 3.1, 21.1);
+    laneSign.rotation.y = Math.PI;
+    group.add(laneSign);
+    for (const px of [lx - 0.75, lx + 0.75]) {
+      group.add(cyl(0.035, 0.035, 3.1, MAT.steel, px, 1.55, 21.13, 8));
+    }
+  }
+  // main travel aisle lines
+  floorLine(group, 0, 13.6, 80, 0.14, 0xffffff);
+  floorLine(group, 0, -19.5, 80, 0.14, 0xffffff);
+  for (const def of DOORS) {
+    const lz = doorHallZ(def, 3.5);
+    floorLine(group, def.x - 2.3, lz, 0.12, 6.5, 0xf5c518);
+    floorLine(group, def.x + 2.3, lz, 0.12, 6.5, 0xf5c518);
+  }
+  // pedestrian walkway (green) along south + crosswalk at scanner
+  floorLine(group, 0, 24.6, 82, 1.7, 0x1e6b46);
+  for (let i = 0; i < 6; i++) {
+    floorLine(group, SCANNER.x - 2.2 + i * 0.9, 12.4, 0.5, 2.6, 0xffffff);
+  }
+  // rework zone + park spot
+  laneBox(group, REWORK.x, REWORK.z, 5.6, 6.4, 0xc0272d);
+  // hazmat spill containment pad: bermed, diamond-placarded
+  laneBox(group, HAZMAT_PAD.x, HAZMAT_PAD.z, 5.6, 5.6, 0xf5c518);
+  const bermMat = new THREE.MeshStandardMaterial({ color: 0xf5c518, roughness: 0.8 });
+  for (const [bx, bz, bw, bd] of [
+    [HAZMAT_PAD.x, HAZMAT_PAD.z - 2.7, 5.6, 0.28],
+    [HAZMAT_PAD.x, HAZMAT_PAD.z + 2.7, 5.6, 0.28],
+    [HAZMAT_PAD.x - 2.7, HAZMAT_PAD.z, 0.28, 5.6],
+    [HAZMAT_PAD.x + 2.7, HAZMAT_PAD.z, 0.28, 5.6],
+  ] as const) {
+    group.add(box(bw, 0.22, bd, bermMat, bx, 0.11, bz));
+  }
+  const hzSign = sign(["HAZMAT", "CONTAINMENT"], "#17181a", "#f5c518", 2.8, 1.1);
+  hzSign.position.set(HAZMAT_PAD.x, 2.4, HAZMAT_PAD.z + 3.3);
+  group.add(hzSign);
+  group.add(cyl(0.04, 0.04, 2.2, MAT.steel, HAZMAT_PAD.x, 1.1, HAZMAT_PAD.z + 3.32, 8));
+  colliders.push({
+    minX: HAZMAT_PAD.x - 2.9, maxX: HAZMAT_PAD.x + 2.9,
+    minZ: HAZMAT_PAD.z - 2.9, maxZ: HAZMAT_PAD.z + 2.9,
+  });
+  const rwSign = sign(["REWORK", "OVERWEIGHT"], "#c0272d", "#ffffff", 2.6, 1.1);
+  rwSign.position.set(REWORK.x, 2.6, REWORK.z + 3.4);
+  rwSign.rotation.y = Math.PI;
+  group.add(rwSign);
+  group.add(cyl(0.04, 0.04, 2.6, MAT.steel, REWORK.x, 1.3, REWORK.z + 3.42, 8));
+  laneBox(group, PARK_SPOT.x, PARK_SPOT.z, 5.6, 6.4, 0x2e7fc2);
+  const parkSign = sign(["FORKLIFT", "PARKING"], "#1f4e79", "#ffffff", 2.4, 1.05);
+  parkSign.position.set(PARK_SPOT.x, 2.6, PARK_SPOT.z + 3.4);
+  parkSign.rotation.y = Math.PI;
+  group.add(parkSign);
+  group.add(cyl(0.04, 0.04, 2.6, MAT.steel, PARK_SPOT.x, 1.3, PARK_SPOT.z + 3.42, 8));
+
+  // ---- DWS dimension scanner arch + scale platform
+  const scanner = new THREE.Group();
+  scanner.position.set(SCANNER.x, 0, SCANNER.z);
+  // flush-mounted scale plate — wheels roll over it, no clipping lip
+  const scale = box(3.4, 0.03, 4.6, MAT.steel, 0, 0.015, 0);
+  scanner.add(scale);
+  for (let i = 0; i < 7; i++) {
+    scanner.add(box(3.3, 0.012, 0.07, MAT.darkSteel, 0, 0.034, -1.95 + i * 0.65));
+  }
+  for (const sx of [-1.55, 1.55]) {
+    for (const sz of [-2.15, 2.15]) {
+      scanner.add(cyl(0.09, 0.11, 0.05, MAT.darkSteel, sx, 0.03, sz, 14));
+    }
+  }
+  for (const s of [-1, 1]) {
+    scanner.add(box(0.16, 0.1, 4.6, new THREE.MeshStandardMaterial({
+      color: 0xf5c518, roughness: 0.6,
+    }), s * 1.66, 0.05, 0));
+    scanner.add(box(0.34, 3.6, 0.5, MAT.purplePaint, s * 2.05, 1.8, 0));
+    scanner.add(box(0.2, 0.5, 0.34, MAT.darkSteel, s * 1.84, 2.5, 0)); // sensor head
+    scanner.add(box(0.2, 0.5, 0.34, MAT.darkSteel, s * 1.84, 1.3, 0));
+    for (const sy of [1.3, 2.5]) {
+      const lens = cyl(0.055, 0.065, 0.05, mat(0x7a1020, 0.25, 0.4), s * 1.72, sy, 0, 14);
+      lens.rotation.z = Math.PI / 2;
+      scanner.add(lens);
+      scanner.add(ball(0.022, MAT.greenLamp, s * 1.74, sy + 0.18, 0.12));
+    }
+    scanner.add(hose(
+      [[s * 2.05, 3.4, 0.18], [s * 2.2, 2.2, 0.3], [s * 2.12, 0.9, 0.26], [s * 2.3, 0.15, 0.7]],
+      0.025, MAT.rubber,
+    ));
+    bollard(scanner, s * 2.5, 2.2);
+    bollard(scanner, s * 2.5, -2.2);
+    colliders.push({
+      minX: SCANNER.x + s * 2.05 - 0.3, maxX: SCANNER.x + s * 2.05 + 0.3,
+      minZ: SCANNER.z - 0.4, maxZ: SCANNER.z + 0.4,
+    });
+  }
+  scanner.add(box(4.5, 0.5, 0.56, MAT.purplePaint, 0, 3.75, 0));
+  const dwsSign = sign(["WEIGH + DIMENSION", "STOP ON SCALE"], "#4d148c", "#ffffff", 3.6, 0.78, "#ff6200");
+  dwsSign.position.set(0, 3.75, 0.3);
+  scanner.add(dwsSign);
+  const dwsSign2 = dwsSign.clone();
+  dwsSign2.rotation.y = Math.PI;
+  dwsSign2.position.z = -0.3;
+  scanner.add(dwsSign2);
+  for (let i = 0; i < 5; i++) {
+    scanner.add(box(0.24, 0.18, 0.3, MAT.darkSteel, -1.4 + i * 0.7, 3.42, 0));
+  }
+  // laser curtain (shown while scanning)
+  const scannerLasers = new THREE.Group();
+  const laserMat = new THREE.MeshBasicMaterial({
+    color: 0xff2a2a, transparent: true, opacity: 0.35,
+    side: THREE.DoubleSide, depthWrite: false,
+  });
+  for (let i = 0; i < 7; i++) {
+    const beam = new THREE.Mesh(new THREE.PlaneGeometry(3.7, 0.035), laserMat);
+    beam.position.set(0, 0.35 + i * 0.45, 0);
+    scannerLasers.add(beam);
+  }
+  const sheet = new THREE.Mesh(new THREE.PlaneGeometry(3.7, 3.3), new THREE.MeshBasicMaterial({
+    color: 0xff2a2a, transparent: true, opacity: 0.07,
+    side: THREE.DoubleSide, depthWrite: false,
+  }));
+  sheet.position.y = 1.8;
+  scannerLasers.add(sheet);
+  scannerLasers.visible = false;
+  scanner.add(scannerLasers);
+  // status tower light on the arch corner
+  scanner.add(cyl(0.03, 0.03, 0.5, MAT.darkSteel, 2.05, 4.25, 0, 10));
+  scanner.add(cyl(0.07, 0.07, 0.13, MAT.redLamp, 2.05, 4.56, 0, 14));
+  scanner.add(cyl(0.07, 0.07, 0.13, MAT.amberBeacon, 2.05, 4.42, 0, 14));
+  scanner.add(cyl(0.07, 0.07, 0.13, MAT.greenLamp, 2.05, 4.28, 0, 14));
+  // readout post
+  scanner.add(cyl(0.05, 0.05, 1.5, MAT.darkSteel, 2.85, 0.75, 1.6, 10));
+  const scannerScreen = box(0.85, 0.6, 0.07, new THREE.MeshStandardMaterial({
+    map: canvasTex(256, 180, (g, w, h) => {
+      g.fillStyle = "#0b1f16";
+      g.fillRect(0, 0, w, h);
+      g.fillStyle = "#37e08b";
+      g.font = "800 30px monospace";
+      g.fillText("DWS READY", 18, 48);
+      g.font = "700 24px monospace";
+      g.fillText("WT ---- LB", 18, 96);
+      g.fillText("DIM --x--x--", 18, 134);
+    }),
+    emissive: 0xffffff, emissiveIntensity: 0.35, roughness: 0.4,
+  }), 2.85, 1.72, 1.6);
+  scannerScreen.rotation.y = -0.5;
+  scannerScreen.rotation.x = -0.12;
+  scanner.add(scannerScreen);
+  group.add(scanner);
+  laneBox(group, SCANNER.x, SCANNER.z, 5.6, 6.2, 0xff6200);
+
+  // No racking, no partitions: this is an open cross-dock. The end
+  // walls carry signage, extinguishers and staged supplies only, and
+  // the whole floor between the door rows stays clear for travel.
+  const westSign = sign(["OPEN DOCK", "KEEP LANES CLEAR"], "#23262b", "#f5c518", 4.2, 1.3);
+  westSign.position.set(-HALL.halfW + 0.34, 5.6, -12);
+  westSign.rotation.y = Math.PI / 2;
+  group.add(westSign);
+  const eastSign = sign(["SCAN", "EVERYTHING"], "#4d148c", "#ffffff", 3.6, 1.3, "#ff6200");
+  eastSign.position.set(HALL.halfW - 0.34, 5.6, -6);
+  eastSign.rotation.y = -Math.PI / 2;
+  group.add(eastSign);
+
+  // ---- walk-in office at the southwest end (dispatch, time clock,
+  // break area, manager offices) + guard bollards along its dock face
+  const officeDoors = buildOffice(group, colliders);
+  for (const bx of [-40.5, -38.8, -31.2, -29.5]) bollard(group, bx, 24.7);
+
+  // ---- safety signage + props
+  const safety1 = sign(["SAFETY FIRST", "SEATBELT ON"], "#f5c518", "#17181a", 3.4, 1.5);
+  safety1.position.set(-12, 5.1, HALL.north + 0.34);
+  group.add(safety1);
+  const safety2 = sign(["SPEED LIMIT", "8 MPH"], "#ffffff", "#c0272d", 2.2, 1.4);
+  safety2.position.set(12, 5.1, HALL.north + 0.34);
+  group.add(safety2);
+  const safety3 = sign(["HONK AT", "CROSSWALKS"], "#23262b", "#ffffff", 2.6, 1.3, "#f5c518");
+  safety3.position.set(-8, 2.9, 14.3);
+  safety3.rotation.y = Math.PI;
+  group.add(safety3);
+  group.add(cyl(0.04, 0.04, 2.9, MAT.steel, -8, 1.45, 14.34, 8));
+  colliders.push({ minX: -8.25, maxX: -7.75, minZ: 14.1, maxZ: 14.6 });
+  const safety4 = sign(["NO RIDERS", "FORKS DOWN WHEN PARKED"], "#c0272d", "#ffffff", 3.6, 1.4);
+  safety4.position.set(21, 5.0, HALL.south - 0.34);
+  safety4.rotation.y = Math.PI;
+  group.add(safety4);
+  const banner = sign(["FREIGHTLIFE  •  DG-SCRIPTS"], "#4d148c", "#ffffff", 12, 1.5, "#ff6200");
+  banner.position.set(0, 5.45, HALL.south - 0.34);
+  banner.rotation.y = Math.PI;
+  group.add(banner);
+
+  // pallet stacks, stretch wrapper, cones, barrels
+  for (const [px, pz] of [[-24, -21], [24, -21], [12, -21], [-36, -21], [39.5, -8], [39.5, 6]] as const) {
+    const stackH = 6 + Math.floor(rnd() * 6);
+    const stack = box(1.22, stackH * 0.145, 1.02, new THREE.MeshStandardMaterial({
+      map: canvasTex(128, 256, (g, w, h) => {
+        g.fillStyle = "#a8835c";
+        g.fillRect(0, 0, w, h);
+        for (let y = 0; y < h; y += 18) {
+          g.fillStyle = "rgba(52,36,18,0.85)";
+          g.fillRect(0, y, w, 5);
+          g.fillStyle = "rgba(255,238,205,0.25)";
+          g.fillRect(0, y + 6, w, 4);
+        }
+      }, [1, 2]),
+      roughness: 0.92,
+    }), px, (stackH * 0.145) / 2, pz);
+    group.add(stack);
+    colliders.push({ minX: px - 0.8, maxX: px + 0.8, minZ: pz - 0.7, maxZ: pz + 0.7 });
+  }
+  const wrapper = new THREE.Group();
+  wrapper.position.set(37.5, 0, 12);
+  wrapper.add(cyl(0.95, 1.05, 0.16, MAT.steel, 0, 0.08, 0, 28));
+  wrapper.add(box(0.4, 2.4, 0.5, MAT.purplePaint, 1.35, 1.2, 0));
+  wrapper.add(cyl(0.16, 0.16, 1.1, MAT.whitePaint, 1.05, 1.2, 0, 16));
+  group.add(wrapper);
+  colliders.push({ minX: 36.2, maxX: 39.2, minZ: 10.8, maxZ: 13.2 });
+  for (const [cx, cz] of [[-4.5, 12.4], [4.5, 12.4], [-4.5, -0.5], [9, -19], [-9, -19]] as const) {
+    const cone = cyl(0.03, 0.19, 0.55, MAT.orangePaint, cx, 0.28, cz, 16);
+    group.add(cone);
+    group.add(cyl(0.115, 0.145, 0.14, MAT.whitePaint, cx, 0.32, cz, 16));
+    group.add(box(0.36, 0.03, 0.36, MAT.orangePaint, cx, 0.015, cz));
+  }
+  for (let i = 0; i < 5; i++) {
+    const bx = -41.1 + (i % 3) * 0.72;
+    const bz = 15.4 + Math.floor(i / 3) * 0.72;
+    const barrelMat = new THREE.MeshStandardMaterial({
+      color: pick([0x2456a6, 0x37424e, 0x2e6b46]), roughness: 0.5, metalness: 0.5,
+    });
+    group.add(cyl(0.3, 0.3, 0.9, barrelMat, bx, 0.45, bz, 20));
+    for (const ry of [0.22, 0.5, 0.78]) {
+      const rib = new THREE.Mesh(new THREE.TorusGeometry(0.303, 0.013, 8, 26), barrelMat);
+      rib.rotation.x = Math.PI / 2;
+      rib.position.set(bx, ry, bz);
+      group.add(rib);
+    }
+    group.add(cyl(0.285, 0.285, 0.03, barrelMat, bx, 0.91, bz, 20));
+    group.add(cyl(0.04, 0.04, 0.035, MAT.darkSteel, bx + 0.15, 0.935, bz + 0.08, 10));
+  }
+  // fire extinguisher on column
+  const ext = cyl(0.075, 0.075, 0.46, new THREE.MeshStandardMaterial({
+    color: 0xc0272d, roughness: 0.4, metalness: 0.4,
+  }), 14.35, 1.05, 12, 14);
+  group.add(ext);
+  group.add(cyl(0.078, 0.078, 0.16, MAT.whitePaint, 14.35, 1.05, 12, 14));
+  group.add(cyl(0.02, 0.02, 0.09, MAT.chrome, 14.35, 1.32, 12, 10));
+  group.add(hose(
+    [[14.35, 1.34, 12], [14.48, 1.22, 12.06], [14.46, 0.98, 12.08]],
+    0.014, MAT.rubber,
+  ));
+  const extSign = sign(["FIRE", "EXTINGUISHER"], "#c0272d", "#ffffff", 0.62, 0.4);
+  extSign.position.set(14.35, 1.85, 11.72);
+  extSign.rotation.y = Math.PI;
+  group.add(extSign);
+
+  // Chantelle's center dock stand
+  buildDockStand(group, colliders);
+
+  // The rest of the terminal from David's satellite reference: long
+  // building east, door rows + trailers both sides, yard, trailer
+  // rows, employee parking, pond, woods, access road.
+  buildTerminalSite(group);
+
+  // performance: the whole static terminal (dock, office, site, trailer
+  // rows, yard) merges to one mesh per material; animated pieces —
+  // fans, scanner lasers/screen, office doors, deck bars/boards,
+  // chocks, lock lights — keep their own meshes.
+  const animated = new Set<THREE.Object3D>([
+    ...fans, scannerLasers, scannerScreen, ...officeDoors,
+  ]);
+  for (const d of doors) {
+    animated.add(d.deckBars);
+    animated.add(d.deckBoard);
+    animated.add(d.chocks);
+    animated.add(d.lockLight);
+  }
+  mergeStaticMeshes(group, animated, false, 24);
+
+  return { group, doors, colliders, fans, scannerLasers, scannerScreen, officeDoors };
+}
+
+// ------------------------------------------------------------- people rigs
+export interface PersonRig {
+  group: THREE.Group;
+  legL: THREE.Group;
+  legR: THREE.Group;
+  armL: THREE.Group;
+  armR: THREE.Group;
+  head: THREE.Group;
+  torso: THREE.Group;
+}
+
+export interface PersonOptions extends CharacterLook {
+  backpack?: boolean;
+  duffel?: boolean;
+  budLight?: boolean; // blue can in the right hand (Bryant)
+  hoodie?: boolean;
+  badge?: boolean;
+}
+
+/**
+ * Standing dockhand, facing -Z, feet at y=0. Build, hair, beard, clothing
+ * layers and wear all come from the look, so Brendon (skinny, long brown
+ * hair), Noah (heavy, long hair + beard), Bryant (scruffy, layered,
+ * Bud Light in hand) and Chantelle (black hair, manager clothes) are distinct
+ * people built the same detailed way.
+ */
+export function buildPerson(opts: PersonOptions): PersonRig {
+  const group = new THREE.Group();
+  const heavy = opts.build === "heavy";
+  const slim = opts.build === "skinny";
+  const torsoW = heavy ? 0.62 : slim ? 0.38 : 0.46;
+  const torsoD = heavy ? 0.4 : slim ? 0.25 : 0.29;
+  const vestMat = mat(opts.vest, 0.85);
+  const skinMat = mat(opts.skin, 0.62);
+  const shirtMat = mat(opts.shirt ?? 0x3a3f46, 0.92);
+  const pantsMat = mat(opts.pants ?? 0x2e4057, 0.95);
+  const gloveMat = mat(opts.gloves ?? opts.skin, 0.9);
+  const shoeMat = mat(opts.shoes ?? 0x1c1d20, 0.85);
+
+  const torso = new THREE.Group();
+  torso.position.y = 0.82; // hip pivot: bending/swaying keeps chest joined
+  group.add(torso);
+  const torsoIn = new THREE.Group();
+  torsoIn.position.y = -0.82;
+  torso.add(torsoIn);
+  // shirt body with shoulders and (for Noah) a proper belly
+  const chest = rbox(torsoW, 0.64, torsoD, shirtMat, 0, 1.14, 0, 0.09);
+  torsoIn.add(chest);
+  if (heavy) {
+    torsoIn.add(ball(0.25, shirtMat, 0, 0.98, -0.14, 1.22, 1.08, 0.88));
+  }
+  if (opts.female) {
+    torsoIn.add(ball(0.19, shirtMat, 0, 1.24, -0.1, 1.05, 0.85, 0.72));
+    torsoIn.add(rbox(torsoW * 0.82, 0.2, torsoD * 0.9, shirtMat, 0, 0.92, 0, 0.07));
+  }
+  if (opts.hoodie) {
+    // Bryant's worn hoodie under the vest: hood lump, kangaroo pocket,
+    // drawstrings, frayed hem
+    const hoodieMat = mat(0x4a4238, 0.98);
+    torsoIn.add(ball(0.17, hoodieMat, 0, 1.42, 0.16, 1.15, 0.8, 0.75));
+    torsoIn.add(rbox(torsoW * 0.72, 0.2, 0.05, hoodieMat, 0, 0.94, -torsoD / 2 - 0.02, 0.02));
+    for (const s of [-1, 1]) {
+      torsoIn.add(rodBetween(
+        new THREE.Vector3(s * 0.06, 1.4, -torsoD / 2 - 0.03),
+        new THREE.Vector3(s * 0.09, 1.16, -torsoD / 2 - 0.06),
+        0.011, mat(0xc9c2b4, 0.95),
+      ));
+    }
+    torsoIn.add(box(torsoW + 0.03, 0.07, torsoD + 0.04, hoodieMat, 0, 0.84, 0));
+  }
+  // hi-vis vest: front panels, back panel, side wraps, reflective bands
+  for (const s of [-1, 1]) {
+    torsoIn.add(rbox(torsoW * 0.46, 0.6, 0.035, vestMat,
+      s * torsoW * 0.26, 1.14, -torsoD / 2 - 0.014, 0.015));
+    torsoIn.add(rbox(0.035, 0.58, torsoD * 0.94, vestMat,
+      s * (torsoW / 2 + 0.01), 1.14, 0, 0.012));
+    torsoIn.add(box(torsoW * 0.3, 0.12, 0.02, vestMat,
+      s * torsoW * 0.26, 1.02, -torsoD / 2 - 0.038)); // pocket
+    if (opts.worn) {
+      // patched, stained vest
+      torsoIn.add(box(torsoW * 0.24, 0.14, 0.012, mat(0x6e5638, 0.98),
+        s * torsoW * 0.3, 1.28, -torsoD / 2 - 0.04));
+    }
+  }
+  torsoIn.add(rbox(torsoW * 0.97, 0.6, 0.035, vestMat, 0, 1.14, torsoD / 2 + 0.03, 0.015));
+  for (const y of [0.98, 1.28]) {
+    torsoIn.add(box(torsoW + 0.05, 0.055, torsoD + 0.085, MAT.chrome, 0, y, 0));
+  }
+  torsoIn.add(box(0.025, 0.58, 0.02, MAT.darkSteel, 0, 1.14, -torsoD / 2 - 0.04));
+  if (opts.badge) {
+    torsoIn.add(rbox(0.09, 0.13, 0.015, MAT.whitePaint, torsoW * 0.28, 1.3, -torsoD / 2 - 0.045, 0.008));
+    torsoIn.add(box(0.07, 0.035, 0.008, MAT.purplePaint, torsoW * 0.28, 1.345, -torsoD / 2 - 0.055));
+    torsoIn.add(rodBetween(
+      new THREE.Vector3(0.05, 1.46, -torsoD / 2 - 0.02),
+      new THREE.Vector3(torsoW * 0.28, 1.38, -torsoD / 2 - 0.04),
+      0.008, mat(0x17181a, 0.9),
+    ));
+  }
+  // hips + belt
+  torsoIn.add(rbox(torsoW * 0.9, 0.24, torsoD * 0.96, pantsMat, 0, 0.76, 0, 0.07));
+  torsoIn.add(box(torsoW * 0.92, 0.055, torsoD + 0.02, mat(0x2a2118, 0.85), 0, 0.875, 0));
+  torsoIn.add(box(0.09, 0.045, 0.02, MAT.chrome, 0, 0.875, -torsoD / 2 - 0.02));
+
+  if (opts.backpack) {
+    // Bryant's whole life in one pack: main bag, bedroll, side pockets,
+    // straps over the vest, dangling mug
+    const packMat = mat(0x3d4a35, 0.98);
+    const pack = rbox(0.42, 0.58, 0.26, packMat, 0, 1.16, torsoD / 2 + 0.155, 0.07);
+    torsoIn.add(pack);
+    torsoIn.add(rbox(0.34, 0.3, 0.1, mat(0x55604a, 0.98), 0, 1.02, torsoD / 2 + 0.315, 0.04));
+    const roll = cyl(0.09, 0.09, 0.46, mat(0x7a3b3b, 0.98), 0, 1.52, torsoD / 2 + 0.155, 14);
+    roll.rotation.z = Math.PI / 2;
+    torsoIn.add(roll);
+    for (const s of [-1, 1]) {
+      torsoIn.add(rbox(0.1, 0.3, 0.18, packMat, s * 0.25, 1.08, torsoD / 2 + 0.14, 0.035));
+      torsoIn.add(rodBetween(
+        new THREE.Vector3(s * torsoW * 0.32, 1.44, -torsoD / 2 - 0.03),
+        new THREE.Vector3(s * torsoW * 0.36, 0.92, -torsoD / 2 - 0.04),
+        0.028, mat(0x2e3628, 0.98),
+      ));
+      torsoIn.add(box(0.07, 0.09, 0.03, MAT.darkSteel, s * torsoW * 0.35, 1.12, -torsoD / 2 - 0.055));
+    }
+    const mug = cyl(0.04, 0.035, 0.09, mat(0xb03a2e, 0.6, 0.3), 0.29, 0.86, torsoD / 2 + 0.17, 14);
+    torsoIn.add(rodBetween(
+      new THREE.Vector3(0.27, 0.98, torsoD / 2 + 0.16),
+      new THREE.Vector3(0.29, 0.91, torsoD / 2 + 0.17),
+      0.009, mat(0x2e3628, 0.98),
+    ));
+    torsoIn.add(mug);
+  }
+
+  const head = buildHead(opts);
+  head.position.set(0, 1.62, 0);
+  group.add(head);
+  group.add(cyl(0.055, 0.068, 0.16, skinMat, 0, 1.47, 0, 12));
+  const collar = new THREE.Mesh(new THREE.TorusGeometry(0.095, 0.03, 8, 18), shirtMat);
+  collar.position.set(0, 1.44, 0);
+  collar.rotation.x = Math.PI / 2 - 0.12;
+  group.add(collar);
+
+  // arms: shoulder pivot, upper sleeve, elbow, forearm, glove/hand
+  function arm(side: -1 | 1): THREE.Group {
+    const pivot = new THREE.Group();
+    pivot.position.set(side * (torsoW / 2 + 0.045), 1.38, 0);
+    const upperR = heavy ? 0.082 : slim ? 0.052 : 0.066;
+    pivot.add(ball(upperR * 1.12, shirtMat, 0, 0.01, 0));
+    pivot.add(rodBetween(
+      new THREE.Vector3(0, 0, 0), new THREE.Vector3(side * 0.035, -0.34, -0.01),
+      upperR, shirtMat, upperR * 0.85,
+    ));
+    // sleeve cuff
+    pivot.add(cyl(upperR * 0.92, upperR * 0.92, 0.07, shirtMat, side * 0.035, -0.33, -0.01, 12));
+    pivot.add(ball(upperR * 0.82, shirtMat, side * 0.035, -0.36, -0.01));
+    pivot.add(rodBetween(
+      new THREE.Vector3(side * 0.035, -0.36, -0.01),
+      new THREE.Vector3(side * 0.045, -0.64, -0.03),
+      upperR * 0.78, opts.hoodie ? mat(0x4a4238, 0.98) : skinMat, upperR * 0.66,
+    ));
+    const hand = ball(0.055, gloveMat, side * 0.045, -0.7, -0.035, 0.85, 1.15, 0.95);
+    pivot.add(hand);
+    if (opts.gloves !== undefined) {
+      pivot.add(cyl(0.052, 0.056, 0.09, gloveMat, side * 0.045, -0.62, -0.03, 12));
+    }
+    group.add(pivot);
+    return pivot;
+  }
+  const armL = arm(-1);
+  const armR = arm(1);
+  if (opts.budLight) {
+    // Bryant's Bud Light: blue can, silver top, white label band —
+    // gripped in the right hand, slight tilt like he's mid-shift
+    const can = new THREE.Group();
+    can.position.set(0.045, -0.72, -0.04);
+    can.rotation.z = 0.12;
+    const labelTex = canvasTex(256, 256, (g, w, h) => {
+      g.fillStyle = "#0b3d91"; g.fillRect(0, 0, w, h);
+      g.fillStyle = "#ffffff"; g.fillRect(0, 62, w, 118);
+      g.fillStyle = "#0b3d91";
+      g.font = "900 52px Arial"; g.textAlign = "center";
+      g.fillText("BUD", w / 2, 118);
+      g.fillText("LIGHT", w / 2, 168);
+      g.fillStyle = "#7fb2e5"; g.fillRect(0, 40, w, 12); g.fillRect(0, 192, w, 12);
+    });
+    const body = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.033, 0.033, 0.115, 20),
+      new THREE.MeshStandardMaterial({ map: labelTex, roughness: 0.32, metalness: 0.55 }),
+    );
+    can.add(body);
+    can.add(cyl(0.027, 0.032, 0.012, MAT.chrome, 0, 0.062, 0, 20)); // silver top
+    can.add(cyl(0.032, 0.028, 0.01, MAT.chrome, 0, -0.06, 0, 20)); // base rim
+    can.add(box(0.014, 0.004, 0.026, MAT.chrome, 0, 0.07, 0.004)); // pull tab
+    armR.add(can);
+  }
+  if (opts.duffel) {
+    // battered duffel hanging from Bryant's left hand
+    const bag = new THREE.Group();
+    bag.position.set(-0.045, -0.71, -0.03);
+    const body = cyl(0.15, 0.15, 0.52, mat(0x5a5148, 0.98), 0, -0.18, 0, 16);
+    body.rotation.x = Math.PI / 2;
+    bag.add(body);
+    for (const zz of [-0.18, 0.18]) {
+      const strap = new THREE.Mesh(new THREE.TorusGeometry(0.155, 0.018, 8, 20), mat(0x33291e, 0.98));
+      strap.position.set(0, -0.18, zz);
+      bag.add(strap);
+    }
+    bag.add(rodBetween(
+      new THREE.Vector3(0, 0, -0.14), new THREE.Vector3(0, -0.1, -0.14),
+      0.016, mat(0x33291e, 0.98),
+    ));
+    bag.add(rodBetween(
+      new THREE.Vector3(0, 0, 0.14), new THREE.Vector3(0, -0.1, 0.14),
+      0.016, mat(0x33291e, 0.98),
+    ));
+    bag.add(box(0.16, 0.12, 0.02, mat(0x8a6a40, 0.98), 0.14, -0.18, 0));
+    armL.add(bag);
+  }
+
+  // legs: hip pivot, thigh, knee, shin, boot with sole + toe cap
+  function leg(side: -1 | 1): THREE.Group {
+    const pivot = new THREE.Group();
+    pivot.position.set(side * (heavy ? 0.17 : 0.13), 0.8, 0);
+    const thighR = heavy ? 0.108 : slim ? 0.068 : 0.086;
+    pivot.add(rodBetween(
+      new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, -0.4, -0.01),
+      thighR, pantsMat, thighR * 0.82,
+    ));
+    pivot.add(ball(thighR * 0.82, pantsMat, 0, -0.42, -0.015));
+    pivot.add(rodBetween(
+      new THREE.Vector3(0, -0.42, -0.01), new THREE.Vector3(0, -0.74, 0.005),
+      thighR * 0.74, pantsMat, thighR * 0.58,
+    ));
+    // cuff (one rolled higher on Bryant)
+    const cuffY = opts.worn && side > 0 ? -0.62 : -0.71;
+    pivot.add(cyl(thighR * 0.72, thighR * 0.76, 0.08, pantsMat, 0, cuffY, 0.002, 14));
+    if (opts.worn) {
+      pivot.add(box(0.09, 0.13, 0.02, mat(0x6e5638, 0.98),
+        side * 0.03, -0.3, -thighR - 0.005));
+    }
+    const boot = rbox(0.115, 0.1, 0.3, shoeMat, 0, -0.755, -0.055, 0.035);
+    pivot.add(boot);
+    pivot.add(ball(0.058, shoeMat, 0, -0.765, -0.2, 0.95, 0.72, 1));
+    pivot.add(box(0.125, 0.04, 0.32, MAT.rubber, 0, -0.795, -0.055));
+    pivot.add(box(0.11, 0.07, 0.06, shoeMat, 0, -0.775, 0.1)); // heel
+    // laces
+    for (let i = 0; i < 3; i++) {
+      pivot.add(box(0.07, 0.012, 0.018, mat(0xc9c2b4, 0.95),
+        0, -0.715 + i * 0.012, -0.13 - i * 0.035));
+    }
+    group.add(pivot);
+    return pivot;
+  }
+  const legL = leg(-1);
+  const legR = leg(1);
+  mergeStaticMeshes(head);
+  mergeStaticMeshes(armL);
+  mergeStaticMeshes(armR);
+  mergeStaticMeshes(legL);
+  mergeStaticMeshes(legR);
+  mergeStaticMeshes(group, new Set<THREE.Object3D>([head, armL, armR, legL, legR, torso]));
+  mergeStaticMeshes(torso);
+  return { group, legL, legR, armL, armR, head, torso };
+}
+
+export function animateWalk(p: PersonRig, phase: number, amount: number) {
+  const s = Math.sin(phase) * 0.55 * amount;
+  p.legL.rotation.x = s;
+  p.legR.rotation.x = -s;
+  p.armL.rotation.x = -s * 0.8;
+  p.armR.rotation.x = s * 0.8;
+  p.torso.rotation.z = Math.sin(phase) * 0.035 * amount;
+  p.torso.position.y = 0.82 + Math.abs(Math.cos(phase)) * 0.02 * amount;
+}
+
+/**
+ * Walk-in office attached at the southwest end of the terminal, like
+ * the reference: lower roof than the dock, windows overlooking the
+ * floor, entrance from the dock and from employee parking. Noah walks
+ * in on foot (doors swing open as he approaches); the forklift can't
+ * fit through the door. Interior: dispatch counter, desks/computers,
+ * bulletin + safety board, time clock, break table, vending machines,
+ * glass manager offices for Jon and Chantelle.
+ * Footprint: x -42..-28, z 26..38 (south of the dock's south wall).
+ */
+export const OFFICE = { minX: -42, maxX: -28, minZ: 26, maxZ: 38, doorX: -35 };
+
+function buildOffice(
+  group: THREE.Group, colliders: Collider[],
+): THREE.Group[] {
+  const doors: THREE.Group[] = [];
+  const wallIn = mat(0xe6e1d4, 0.92);
+  const wallOut = new THREE.MeshStandardMaterial({
+    map: corrugated("#c8c4ba", "#4d148c"), roughness: 0.8, metalness: 0.2,
+  });
+  const glass = new THREE.MeshStandardMaterial({
+    color: 0x9fc4d8, transparent: true, opacity: 0.32,
+    roughness: 0.12, metalness: 0.4, side: THREE.DoubleSide,
+  });
+  const H = 3.6;
+  // floor: tile with a worn path, ceiling with light panels
+  const floor = box(14, 0.06, 12, new THREE.MeshStandardMaterial({
+    map: canvasTex(512, 512, (g, w, h) => {
+      g.fillStyle = "#b8b4a8";
+      g.fillRect(0, 0, w, h);
+      for (let y = 0; y < 8; y++) {
+        for (let x = 0; x < 8; x++) {
+          if ((x + y) % 2) {
+            g.fillStyle = "rgba(120,116,104,0.35)";
+            g.fillRect(x * 64, y * 64, 64, 64);
+          }
+        }
+      }
+      g.strokeStyle = "rgba(90,86,76,0.6)";
+      for (let i = 0; i <= 8; i++) {
+        g.beginPath(); g.moveTo(i * 64, 0); g.lineTo(i * 64, h); g.stroke();
+        g.beginPath(); g.moveTo(0, i * 64); g.lineTo(w, i * 64); g.stroke();
+      }
+      for (let i = 0; i < 1600; i++) {
+        g.fillStyle = "rgba(80,76,66,0.25)";
+        g.fillRect(hash01(i) * w, hash01(i + 4000) * h, 3, 3);
+      }
+    }, [3, 3]),
+    roughness: 0.65,
+  }), -35, -0.03, 32);
+  floor.castShadow = false;
+  group.add(floor);
+  group.add(box(14.4, 0.18, 12.1, mat(0x8f8c84, 0.9), -35, H + 0.09, 32.15)); // lower roof
+  group.add(box(13.8, 0.05, 11.8, mat(0xf0eee6, 0.95), -35, H - 0.03, 32)); // ceiling
+  const lampMat = new THREE.MeshStandardMaterial({
+    color: 0xfff6dd, emissive: 0xffedb8, emissiveIntensity: 1.8, roughness: 0.4,
+  });
+  for (const lx of [-39.5, -35, -30.5]) {
+    for (const lz of [29, 35]) {
+      group.add(box(1.7, 0.05, 0.55, lampMat, lx, H - 0.08, lz));
+    }
+  }
+  const officeLight = new THREE.PointLight(0xffe9c4, 26, 17, 1.7);
+  officeLight.position.set(-35, 3.1, 32);
+  group.add(officeLight);
+  // rooftop unit on the office roof
+  group.add(rbox(2.2, 0.9, 1.6, MAT.steel, -38.5, H + 0.63, 34, 0.05));
+  group.add(cyl(0.45, 0.45, 0.08, MAT.darkSteel, -38.5, H + 1.12, 34, 20));
+
+  const wallSeg = (
+    x: number, z: number, w: number, d: number, h = H, y = H / 2,
+    material: THREE.Material = wallIn,
+  ) => {
+    group.add(box(w, h, d, material, x, y, z));
+  };
+  // west + east walls
+  wallSeg(-42, 32, 0.28, 12, H, H / 2, wallOut);
+  wallSeg(-28, 32, 0.28, 12, H, H / 2, wallOut);
+  colliders.push({ minX: -42.3, maxX: -41.7, minZ: 26, maxZ: 38 });
+  colliders.push({ minX: -28.3, maxX: -27.7, minZ: 26, maxZ: 38 });
+  // south wall with exterior entrance gap at x=-35 + windows
+  wallSeg(-38.8, 38, 6.4, 0.28, H, H / 2, wallOut);
+  wallSeg(-31.2, 38, 6.4, 0.28, H, H / 2, wallOut);
+  wallSeg(-35, 38, 1.3, 0.28, H - 2.3, 2.3 + (H - 2.3) / 2, wallOut);
+  colliders.push({ minX: -42, maxX: -35.7, minZ: 37.7, maxZ: 38.3 });
+  colliders.push({ minX: -34.3, maxX: -28, minZ: 37.7, maxZ: 38.3 });
+  for (const wx of [-39.5, -30.5]) {
+    group.add(box(3.4, 1.5, 0.08, glass, wx, 1.95, 38.02));
+    group.add(box(3.55, 0.09, 0.12, MAT.darkSteel, wx, 2.74, 38.02));
+    group.add(box(3.55, 0.09, 0.12, MAT.darkSteel, wx, 1.16, 38.02));
+    group.add(box(0.09, 1.6, 0.12, MAT.darkSteel, wx, 1.95, 38.02));
+  }
+  const extSign = sign(["FREIGHTLINE", "EMPLOYEE ENTRANCE"], "#4d148c", "#ffffff", 4.4, 1.0, "#ff6200");
+  extSign.position.set(-35, 3.05, 38.2);
+  group.add(extSign);
+
+  // north wall (dock side): windows overlooking the floor + door gap
+  wallSeg(-40.3, 26, 3.4, 0.28, H, H / 2, wallOut);
+  wallSeg(-29.6, 26, 3.2, 0.28, H, H / 2, wallOut);
+  wallSeg(-35, 26, 1.3, 0.28, H - 2.3, 2.3 + (H - 2.3) / 2, wallOut);
+  for (const wx of [-37.4, -32.5]) {
+    wallSeg(wx, 26, 2.4, 0.28, 0.95, 0.475, wallOut);
+    wallSeg(wx, 26, 2.4, 0.28, H - 2.55, 2.55 + (H - 2.55) / 2, wallOut);
+    group.add(box(2.4, 1.6, 0.07, glass, wx, 1.75, 26));
+    group.add(box(2.5, 0.09, 0.13, MAT.darkSteel, wx, 2.58, 26));
+    group.add(box(2.5, 0.09, 0.13, MAT.darkSteel, wx, 0.92, 26));
+    group.add(box(0.08, 1.66, 0.13, MAT.darkSteel, wx, 1.75, 26));
+    // blinds, half open
+    for (let b = 0; b < 4; b++) {
+      group.add(box(2.3, 0.03, 0.02, MAT.whitePaint, wx, 2.42 - b * 0.13, 26.12));
+    }
+  }
+  colliders.push({ minX: -42, maxX: -35.7, minZ: 25.7, maxZ: 26.3 });
+  colliders.push({ minX: -34.3, maxX: -28, minZ: 25.7, maxZ: 26.3 });
+  // swinging doors (dock side + parking side), pivots at the hinge
+  const makeDoor = (hingeX: number, z: number, dir: 1 | -1) => {
+    const pivot = new THREE.Group();
+    pivot.position.set(hingeX, 0, z);
+    const leaf = rbox(1.24, 2.24, 0.07, MAT.purplePaint, dir * 0.62, 1.12, 0, 0.02);
+    pivot.add(leaf);
+    pivot.add(box(0.5, 0.72, 0.03, glass, dir * 0.62, 1.62, 0.05));
+    pivot.add(box(0.5, 0.72, 0.03, glass, dir * 0.62, 1.62, -0.05));
+    pivot.add(box(0.72, 0.07, 0.05, MAT.chrome, dir * 0.62, 1.02, 0.09));
+    pivot.add(box(0.72, 0.07, 0.05, MAT.chrome, dir * 0.62, 1.02, -0.09));
+    pivot.add(ball(0.045, MAT.chrome, dir * 1.08, 1.02, 0.1));
+    group.add(pivot);
+    doors.push(pivot);
+    return pivot;
+  };
+  makeDoor(-35.62, 26, 1); // dock entrance
+  makeDoor(-35.62, 38, 1); // parking entrance
+  const dockSign = sign(["DOCK OFFICE", "DISPATCH • TIME CLOCK"], "#4d148c", "#ffffff", 3.6, 0.85, "#ff6200");
+  dockSign.position.set(-35, 2.85, 25.72);
+  dockSign.rotation.y = Math.PI;
+  group.add(dockSign);
+
+  // ---- dispatch counter facing the dock door
+  const counter = new THREE.Group();
+  counter.position.set(-35, 0, 29.6);
+  counter.add(rbox(4.6, 1.08, 0.85, mat(0x6b5a44, 0.8), 0, 0.54, 0, 0.03));
+  counter.add(box(4.85, 0.07, 1.05, mat(0x3c342a, 0.55), 0, 1.12, 0));
+  counter.add(box(4.6, 0.16, 0.04, MAT.purplePaint, 0, 0.92, -0.45));
+  for (let i = 0; i < 5; i++) {
+    counter.add(box(0.5, 0.02, 0.68, MAT.whitePaint, -1.7 + i * 0.85, 1.17, 0.05));
+  }
+  counter.add(rbox(0.42, 0.3, 0.34, MAT.blackPlastic, 1.95, 1.31, 0.1, 0.03)); // printer
+  counter.add(box(0.34, 0.02, 0.24, MAT.whitePaint, 1.95, 1.48, 0.02));
+  const bell = ball(0.055, MAT.chrome, -2.0, 1.19, -0.2);
+  bell.scale.y = 0.7;
+  counter.add(bell);
+  group.add(counter);
+  colliders.push({ minX: -37.5, maxX: -32.5, minZ: 29.05, maxZ: 30.15 });
+  const counterSign = sign(["DISPATCH", "CHECK IN HERE"], "#23262b", "#ffffff", 2.4, 0.65, "#f5c518");
+  counterSign.position.set(-35, 2.15, 29.05);
+  counterSign.rotation.y = Math.PI;
+  group.add(counterSign);
+  for (const sx of [-36.1, -33.9]) {
+    group.add(cyl(0.018, 0.018, 1.08, MAT.darkSteel, sx, 3.0, 29.05, 8));
+  }
+
+  // ---- desks with computers + chairs (west row)
+  const desk = (x: number, z: number, rotY: number) => {
+    const d = new THREE.Group();
+    d.position.set(x, 0, z);
+    d.rotation.y = rotY;
+    d.add(box(1.7, 0.06, 0.8, mat(0x8a7a5f, 0.7), 0, 0.74, 0));
+    d.add(box(0.55, 0.68, 0.72, mat(0x5a5e63, 0.6, 0.4), -0.52, 0.37, 0));
+    d.add(box(0.06, 0.7, 0.72, mat(0x5a5e63, 0.6, 0.4), 0.8, 0.37, 0));
+    for (let i = 0; i < 3; i++) {
+      d.add(box(0.42, 0.03, 0.03, MAT.chrome, -0.52, 0.22 + i * 0.22, -0.38));
+    }
+    const screen = new THREE.Mesh(
+      new THREE.BoxGeometry(0.66, 0.42, 0.04),
+      new THREE.MeshStandardMaterial({
+        map: canvasTex(256, 160, (g, w, h) => {
+          g.fillStyle = "#14202e";
+          g.fillRect(0, 0, w, h);
+          g.fillStyle = "#ff6200";
+          g.fillRect(0, 0, w, 22);
+          g.fillStyle = "#ffffff";
+          g.font = "bold 13px Arial";
+          g.fillText("FREIGHTLINE TMS", 8, 16);
+          for (let r = 0; r < 6; r++) {
+            g.fillStyle = r % 2 ? "rgba(255,255,255,0.14)" : "rgba(255,255,255,0.07)";
+            g.fillRect(8, 32 + r * 20, w - 16, 15);
+            g.fillStyle = "#9fc4d8";
+            g.fillRect(12, 37 + r * 20, 60 + hash01(r + x) * 90, 5);
+          }
+        }),
+        emissive: 0xffffff, emissiveIntensity: 0.35, roughness: 0.4,
+      }),
+    );
+    screen.position.set(-0.15, 1.12, 0.22);
+    screen.rotation.y = Math.PI;
+    d.add(screen);
+    d.add(box(0.08, 0.3, 0.08, MAT.blackPlastic, -0.15, 0.9, 0.26));
+    d.add(box(0.52, 0.03, 0.19, MAT.blackPlastic, -0.15, 0.79, -0.08)); // keyboard
+    d.add(rbox(0.09, 0.035, 0.14, MAT.blackPlastic, 0.32, 0.79, -0.08, 0.015));
+    d.add(cyl(0.045, 0.04, 0.11, mat(0xc0272d, 0.5), 0.62, 0.83, 0.12, 14)); // mug
+    d.add(box(0.3, 0.05, 0.42, MAT.whitePaint, 0.55, 0.8, -0.18)); // paperwork
+    // office chair
+    const chair = new THREE.Group();
+    chair.position.set(-0.1, 0, -0.85);
+    chair.rotation.y = Math.PI + (hash01(x * 3) - 0.5) * 0.7;
+    chair.add(rbox(0.52, 0.09, 0.5, mat(0x2c2f34, 0.85), 0, 0.5, 0, 0.04));
+    chair.add(rbox(0.5, 0.62, 0.09, mat(0x2c2f34, 0.85), 0, 0.95, 0.27, 0.04));
+    chair.add(cyl(0.035, 0.035, 0.42, MAT.chrome, 0, 0.26, 0, 10));
+    for (let i = 0; i < 5; i++) {
+      const a = (i / 5) * Math.PI * 2;
+      chair.add(rodBetween(
+        new THREE.Vector3(0, 0.08, 0),
+        new THREE.Vector3(Math.cos(a) * 0.3, 0.05, Math.sin(a) * 0.3),
+        0.022, MAT.darkSteel,
+      ));
+      chair.add(ball(0.04, MAT.rubber, Math.cos(a) * 0.31, 0.04, Math.sin(a) * 0.31));
+    }
+    d.add(chair);
+    group.add(d);
+  };
+  desk(-40.6, 28.6, Math.PI / 2);
+  desk(-40.6, 31.4, Math.PI / 2);
+  desk(-40.6, 34.2, Math.PI / 2);
+  colliders.push({ minX: -41.6, maxX: -39.4, minZ: 27.4, maxZ: 35.4 });
+
+  // ---- bulletin + safety board on the east wall
+  const board = new THREE.Mesh(
+    new THREE.BoxGeometry(0.08, 1.5, 3.4),
+    new THREE.MeshStandardMaterial({
+      map: canvasTex(512, 256, (g, w, h) => {
+        g.fillStyle = "#a8835c";
+        g.fillRect(0, 0, w, h);
+        g.fillStyle = "#4d148c";
+        g.fillRect(0, 0, w, 42);
+        g.fillStyle = "#ffffff";
+        g.font = "900 26px Arial";
+        g.textAlign = "center";
+        g.fillText("SAFETY BOARD — DAYS WITHOUT A WRITE-UP: 0", w / 2, 30);
+        const notes = ["SCAN\nEVERYTHING", "FORKS\nDOWN", "HONK!", "NO RIDERS", "CUTOFF\n6:00", "STRAP\nHAZMAT", "BRENDON\nIS WATCHING", "JON: VANILLA\nBABY FRIDAYS"];
+        notes.forEach((n, i) => {
+          const nx = 18 + (i % 4) * 122;
+          const ny = 58 + Math.floor(i / 4) * 96;
+          g.fillStyle = ["#ffffff", "#fff3b0", "#d8f3dc", "#ffe5d9"][i % 4] as string;
+          g.fillRect(nx, ny, 108, 82);
+          g.fillStyle = "#23262b";
+          g.font = "bold 17px Arial";
+          n.split("\n").forEach((line, li) => g.fillText(line, nx + 54, ny + 34 + li * 20));
+          g.fillStyle = "#c0272d";
+          g.beginPath();
+          g.arc(nx + 54, ny + 8, 5, 0, Math.PI * 2);
+          g.fill();
+        });
+      }),
+      roughness: 0.9,
+    }),
+  );
+  board.position.set(-28.19, 1.85, 29.5);
+  group.add(board);
+
+  // ---- time clock + badge rack by the dock door
+  const clock = new THREE.Group();
+  clock.position.set(-33.2, 0, 26.24);
+  clock.add(rbox(0.42, 0.62, 0.16, mat(0x37424e, 0.5, 0.4), 0, 1.45, 0, 0.03));
+  const clockFace = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.34, 0.3),
+    new THREE.MeshStandardMaterial({
+      map: canvasTex(128, 112, (g, w, h) => {
+        g.fillStyle = "#0e2a1a";
+        g.fillRect(0, 0, w, h);
+        g.fillStyle = "#2ecc71";
+        g.font = "900 34px monospace";
+        g.textAlign = "center";
+        g.fillText("5:58", w / 2, 48);
+        g.font = "bold 15px Arial";
+        g.fillText("CLOCK IN", w / 2, 78);
+      }),
+      emissive: 0xffffff, emissiveIntensity: 0.4,
+    }),
+  );
+  clockFace.position.set(0, 1.58, 0.09);
+  clock.add(clockFace);
+  clock.add(box(0.26, 0.04, 0.03, MAT.blackPlastic, 0, 1.22, 0.09));
+  group.add(clock);
+  const clockSign = sign(["TIME CLOCK"], "#23262b", "#ffffff", 1.3, 0.4, "#f5c518");
+  clockSign.position.set(-33.2, 2.15, 26.16);
+  group.add(clockSign);
+
+  // ---- break area: table, chairs, vending, fridge, microwave
+  const table = new THREE.Group();
+  table.position.set(-30.7, 0, 32.1);
+  table.add(cyl(0.85, 0.85, 0.06, mat(0xd9d5cc, 0.6), 0, 0.74, 0, 26));
+  table.add(cyl(0.06, 0.08, 0.72, MAT.darkSteel, 0, 0.37, 0, 12));
+  table.add(cyl(0.42, 0.46, 0.05, MAT.darkSteel, 0, 0.03, 0, 20));
+  table.add(cyl(0.045, 0.04, 0.11, mat(0x2456a6, 0.5), 0.4, 0.83, 0.2, 14));
+  table.add(box(0.34, 0.05, 0.24, mat(0xc0272d, 0.7), -0.3, 0.8, -0.15));
+  group.add(table);
+  colliders.push({ minX: -31.7, maxX: -29.7, minZ: 31.1, maxZ: 33.1 });
+  for (let i = 0; i < 4; i++) {
+    const a = (i / 4) * Math.PI * 2 + 0.4;
+    const cx = -30.7 + Math.cos(a) * 1.35;
+    const cz = 32.1 + Math.sin(a) * 1.35;
+    const ch = new THREE.Group();
+    ch.position.set(cx, 0, cz);
+    ch.rotation.y = -a + Math.PI / 2;
+    ch.add(rbox(0.46, 0.06, 0.44, mat(0x7a3b12, 0.8), 0, 0.46, 0, 0.02));
+    ch.add(rbox(0.44, 0.5, 0.05, mat(0x7a3b12, 0.8), 0, 0.78, 0.22, 0.02));
+    for (const sx of [-0.19, 0.19]) {
+      for (const sz of [-0.18, 0.18]) {
+        ch.add(cyl(0.02, 0.02, 0.46, MAT.darkSteel, sx, 0.23, sz, 8));
+      }
+    }
+    group.add(ch);
+  }
+  const vending = (x: number, z: number, color: number, label: string) => {
+    const v = new THREE.Group();
+    v.position.set(x, 0, z);
+    v.rotation.y = -Math.PI / 2;
+    v.add(rbox(1.05, 1.95, 0.78, mat(color, 0.45, 0.3), 0, 0.98, 0, 0.04));
+    v.add(box(0.62, 1.3, 0.04, glass, -0.14, 1.15, -0.4));
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        v.add(cyl(0.045, 0.045, 0.13,
+          mat([0xc0272d, 0x2456a6, 0x2e6b46, 0xf2a007][(r + c) % 4] as number, 0.4, 0.5),
+          -0.36 + c * 0.15, 0.68 + r * 0.32, -0.36, 10));
+      }
+    }
+    v.add(box(0.2, 0.5, 0.03, MAT.blackPlastic, 0.36, 1.35, -0.4));
+    v.add(box(0.55, 0.3, 0.03, MAT.blackPlastic, -0.14, 0.32, -0.4));
+    const s = sign([label], "#ffffff", "#23262b", 0.9, 0.3);
+    s.position.set(0, 1.82, -0.41);
+    s.rotation.y = Math.PI;
+    v.add(s);
+    group.add(v);
+  };
+  vending(-28.75, 33.6, 0xc0272d, "DRINKS");
+  vending(-28.75, 34.85, 0x2456a6, "SNACKS");
+  colliders.push({ minX: -29.3, maxX: -28.1, minZ: 32.9, maxZ: 35.6 });
+  const fridge = rbox(0.85, 1.8, 0.8, mat(0xd9d5cc, 0.4, 0.4), -28.8, 0.9, 32.2, 0.04);
+  group.add(fridge);
+  group.add(box(0.04, 0.7, 0.05, MAT.chrome, -29.24, 1.15, 31.92));
+  group.add(rbox(0.55, 0.34, 0.4, MAT.blackPlastic, -28.85, 1.98, 32.2, 0.03)); // microwave
+
+  // ---- glass manager offices along the south wall (Jon / Chantelle)
+  const managerOffice = (cx: number, name: string, title: string) => {
+    // glass partition with a door gap on the west side
+    group.add(box(3.1, 2.5, 0.06, glass, cx + 0.55, 1.55, 34.6));
+    group.add(box(4.2, 0.5, 0.08, wallIn, cx, 0.25, 34.6));
+    group.add(box(4.2, 0.14, 0.1, MAT.darkSteel, cx, 2.86, 34.6));
+    group.add(box(0.08, 2.9, 0.1, MAT.darkSteel, cx - 2.1, 1.45, 34.6));
+    group.add(box(0.08, 2.9, 0.1, MAT.darkSteel, cx + 2.1, 1.45, 34.6));
+    const plate = sign([name, title], "#4d148c", "#ffffff", 1.7, 0.55, "#ff6200");
+    plate.position.set(cx + 0.55, 2.35, 34.52);
+    plate.rotation.y = Math.PI;
+    group.add(plate);
+    desk(cx + 0.4, 36.9, 0);
+    // credenza + plant + framed certificate
+    group.add(rbox(1.8, 0.72, 0.45, mat(0x6b5a44, 0.8), cx - 1.1, 0.36, 37.55, 0.03));
+    group.add(cyl(0.16, 0.13, 0.3, mat(0x7a3b12, 0.9), cx + 1.75, 0.15, 37.5, 14));
+    for (let i = 0; i < 6; i++) {
+      const a = (i / 6) * Math.PI * 2;
+      group.add(rodBetween(
+        new THREE.Vector3(cx + 1.75, 0.3, 37.5),
+        new THREE.Vector3(cx + 1.75 + Math.cos(a) * 0.34, 0.95 + hash01(i + cx) * 0.3, 37.5 + Math.sin(a) * 0.34),
+        0.02, mat(0x2e6b46, 0.9),
+      ));
+    }
+    colliders.push({ minX: cx - 1.0, maxX: cx + 2.1, minZ: 34.35, maxZ: 34.85 });
+    colliders.push({ minX: cx - 0.6, maxX: cx + 1.4, minZ: 36.2, maxZ: 37.6 });
+  };
+  managerOffice(-38.2, "JON", "PLANT MANAGER");
+  managerOffice(-33.4, "CHANTELLE", "SHIFT MANAGER");
+  // partition between the two manager offices
+  group.add(box(0.08, H, 3.4, wallIn, -35.8, H / 2, 36.3));
+  colliders.push({ minX: -35.95, maxX: -35.65, minZ: 34.6, maxZ: 38 });
+  // entrance corridor east wall: the parking door opens into a lobby
+  // corridor, not into Chantelle's office; her door is the gap in it
+  group.add(box(0.08, H, 0.7, wallIn, -34.15, H / 2, 34.95));
+  group.add(box(0.08, H, 1.7, wallIn, -34.15, H / 2, 37.15));
+  group.add(box(0.08, H - 2.3, 1.0, wallIn, -34.15, 2.3 + (H - 2.3) / 2, 35.8));
+  colliders.push({ minX: -34.3, maxX: -34.0, minZ: 34.6, maxZ: 35.3 });
+  colliders.push({ minX: -34.3, maxX: -34.0, minZ: 36.3, maxZ: 38 });
+
+  // coat rack + lockers near the parking door
+  for (let i = 0; i < 4; i++) {
+    const locker = rbox(0.42, 1.85, 0.45, mat(0x5a6b7a, 0.55, 0.5), -29.6 + i * 0.46, 0.93, 37.62, 0.02);
+    group.add(locker);
+    group.add(box(0.3, 0.05, 0.03, MAT.darkSteel, -29.6 + i * 0.46, 1.62, 37.38));
+    group.add(ball(0.03, MAT.chrome, -29.45 + i * 0.46, 1.05, 37.38));
+  }
+  colliders.push({ minX: -29.9, maxX: -28.0, minZ: 37.3, maxZ: 38 });
+  const clockWall = cyl(0.3, 0.3, 0.05, MAT.whitePaint, -35, 2.9, 26.18, 26);
+  clockWall.rotation.x = Math.PI / 2;
+  group.add(clockWall);
+  group.add(rodBetween(
+    new THREE.Vector3(-35, 2.9, 26.22), new THREE.Vector3(-34.88, 3.05, 26.22),
+    0.012, MAT.blackPlastic,
+  ));
+  group.add(rodBetween(
+    new THREE.Vector3(-35, 2.9, 26.22), new THREE.Vector3(-35, 2.68, 26.22),
+    0.012, MAT.blackPlastic,
+  ));
+  return doors;
+}
+
+/**
+ * The terminal site around the playable dock, modelled on David's
+ * satellite reference of a real FedEx Freight center: one long narrow
+ * cross-dock (office + ramp at the southwest end, building running
+ * east), dock doors in rows down BOTH long sides with trailers backed
+ * in, employee parking by the office, trailer parking rows along the
+ * north and east edges, tractors, fence/gate, retention pond at the
+ * northeast corner, woods south and east, access road from the south.
+ * Playable doors are the six on the north wall inside; the rest of the
+ * door rows are modelled so the building reads at full scale.
+ */
+let pupBodyMat: THREE.MeshStandardMaterial | null = null;
+function pupTrailer(group: THREE.Group, x: number, z: number, rotY: number, _tint: number, num = "") {
+  const t = new THREE.Group();
+  t.position.set(x, RAMP.yardY, z);
+  t.rotation.y = rotY;
+  if (!pupBodyMat) {
+    pupBodyMat = new THREE.MeshStandardMaterial({
+      map: canvasTex(512, 128, (g, w, h) => {
+        g.fillStyle = "#eceae6";
+        g.fillRect(0, 0, w, h);
+        g.fillStyle = "rgba(0,0,0,0.12)";
+        for (let px = 0; px < w; px += 32) g.fillRect(px, 0, 3, h);
+        g.fillStyle = "#4d148c";
+        g.font = "900 54px Arial";
+        g.textAlign = "center";
+        g.fillText("FREIGHT", w / 2 - 52, 72);
+        g.fillStyle = "#ff6200";
+        g.fillText("LINE", w / 2 + 138, 72);
+        g.fillStyle = "#3c4046";
+        g.fillRect(0, h - 18, w, 8);
+        for (let px = 0; px < w; px += 42) {
+          g.fillStyle = (px / 42) % 2 ? "#c0272d" : "#f2f0ea";
+          g.fillRect(px, h - 10, 42, 7);
+        }
+      }),
+      roughness: 0.55, metalness: 0.25,
+    });
+  }
+  // 28ft pup: body on landing gear + single axle, rear doors
+  t.add(rbox(2.6, 2.75, 8.6, pupBodyMat, 0, 2.55, 0, 0.04));
+  t.add(box(2.5, 2.6, 0.08, MAT.whitePaint, 0, 2.55, 4.33));
+  t.add(box(0.05, 2.6, 0.04, MAT.darkSteel, 0, 2.55, 4.38));
+  for (const s of [-1, 1]) {
+    const wheel = cyl(0.48, 0.48, 0.34, MAT.rubber, s * 1.05, 0.48, 2.9, 18);
+    wheel.rotation.z = Math.PI / 2;
+    t.add(wheel);
+    t.add(box(0.09, 1.25, 0.09, MAT.darkSteel, s * 1.0, 0.62, -3.4));
+    t.add(box(0.5, 0.55, 0.04, MAT.rubber, s * 1.05, 0.42, 3.55));
+  }
+  if (num) {
+    // big unit number on both sides + rear, readable from the cab
+    const numTex = canvasTex(512, 160, (g, w, h) => {
+      g.clearRect(0, 0, w, h);
+      g.fillStyle = "#23262b";
+      g.font = "900 104px Arial";
+      g.textAlign = "center";
+      g.fillText(num, w / 2, 118);
+    });
+    const numMat = new THREE.MeshStandardMaterial({
+      map: numTex, transparent: true, roughness: 0.6,
+    });
+    for (const sd of [-1, 1]) {
+      const decal = new THREE.Mesh(new THREE.PlaneGeometry(3.2, 1.0), numMat);
+      decal.position.set(sd * 1.32, 3.3, 1.8);
+      decal.rotation.y = sd * Math.PI / 2;
+      t.add(decal);
+    }
+    const rear = new THREE.Mesh(new THREE.PlaneGeometry(2.0, 0.62), numMat);
+    rear.position.set(0, 3.55, 4.42);
+    t.add(rear);
+  }
+  group.add(t);
+}
+
+function yardTractor(group: THREE.Group, x: number, z: number, rotY: number, color: number) {
+  const t = new THREE.Group();
+  t.position.set(x, RAMP.yardY, z);
+  t.rotation.y = rotY;
+  const paint = mat(color, 0.35, 0.3);
+  t.add(rbox(2.5, 1.5, 4.6, paint, 0, 1.45, 0.4, 0.12)); // cab + sleeper
+  t.add(rbox(2.44, 1.1, 1.5, paint, 0, 1.05, -2.5, 0.1)); // hood
+  t.add(box(2.2, 0.85, 0.08, mat(0x1a2733, 0.15, 0.6), 0, 1.95, -1.95)); // windshield
+  t.add(box(1.7, 0.7, 0.08, MAT.darkSteel, 0, 0.95, -3.28)); // grille
+  t.add(box(2.5, 0.35, 0.18, MAT.chrome, 0, 0.45, -3.3)); // bumper
+  for (const s of [-1, 1]) {
+    t.add(box(0.42, 0.2, 0.06, MAT.headlamp, s * 0.88, 1.05, -3.27));
+    t.add(rbox(0.08, 0.42, 0.2, MAT.blackPlastic, s * 1.38, 1.95, -1.85, 0.03));
+    const stack = cyl(0.07, 0.07, 2.2, MAT.chrome, s * 1.18, 2.2, 1.9, 12);
+    t.add(stack);
+    for (const wz of [-2.35, 1.15, 2.35]) {
+      const wheel = cyl(0.52, 0.52, 0.4, MAT.rubber, s * 1.05, 0.52, wz, 22);
+      wheel.rotation.z = Math.PI / 2;
+      t.add(wheel);
+      const hub = cyl(0.26, 0.26, 0.42, MAT.chrome, s * 1.05, 0.52, wz, 14);
+      hub.rotation.z = Math.PI / 2;
+      t.add(hub);
+    }
+  }
+  t.add(cyl(0.34, 0.34, 1.5, MAT.chrome, 0, 0.75, -0.6, 16)).children;
+  const tank = t.children[t.children.length - 1] as THREE.Mesh;
+  tank.rotation.x = Math.PI / 2;
+  group.add(t);
+}
+
+function parkedCar(group: THREE.Group, x: number, z: number, rotY: number, color: number) {
+  const c = new THREE.Group();
+  c.position.set(x, -0.02, z);
+  c.rotation.y = rotY;
+  const paint = mat(color, 0.32, 0.35);
+  c.add(rbox(1.82, 0.55, 4.5, paint, 0, 0.55, 0, 0.12));
+  c.add(rbox(1.66, 0.52, 2.3, mat(0x1a2733, 0.15, 0.6), 0, 1.05, -0.15, 0.14));
+  c.add(rbox(1.7, 0.08, 2.0, paint, 0, 1.34, -0.15, 0.04));
+  for (const sx of [-0.82, 0.82]) {
+    for (const wz of [-1.45, 1.45]) {
+      const wheel = cyl(0.34, 0.34, 0.24, MAT.rubber, sx, 0.34, wz, 18);
+      wheel.rotation.z = Math.PI / 2;
+      c.add(wheel);
+    }
+  }
+  c.add(box(1.3, 0.14, 0.05, MAT.headlamp, 0, 0.68, -2.26));
+  c.add(box(1.3, 0.14, 0.05, MAT.redLamp, 0, 0.72, 2.26));
+  group.add(c);
+}
+
+function buildTerminalSite(group: THREE.Group) {
+  const yardY = RAMP.yardY;
+  // ---- ground: grass/dirt base, concrete apron, access road
+  const ground = new THREE.Mesh(
+    new THREE.PlaneGeometry(460, 380),
+    new THREE.MeshStandardMaterial({
+      map: canvasTex(512, 512, (g, w, h) => {
+        g.fillStyle = "#5c5a44";
+        g.fillRect(0, 0, w, h);
+        for (let i = 0; i < 5200; i++) {
+          const v = hash01(i);
+          g.fillStyle = v > 0.6 ? "rgba(110,104,70,0.5)" : "rgba(70,72,50,0.5)";
+          g.fillRect(hash01(i + 6000) * w, hash01(i + 12000) * h, 4, 4);
+        }
+        for (let i = 0; i < 24; i++) {
+          g.fillStyle = "rgba(96,82,62,0.35)";
+          g.beginPath();
+          g.ellipse(hash01(i + 99) * w, hash01(i + 199) * h, 26 + hash01(i) * 60, 14 + hash01(i + 9) * 30, hash01(i) * 3, 0, Math.PI * 2);
+          g.fill();
+        }
+      }, [18, 14]),
+      roughness: 1,
+    }),
+  );
+  ground.rotation.x = -Math.PI / 2;
+  ground.position.set(15, yardY - 0.08, 0);
+  ground.receiveShadow = true;
+  group.add(ground);
+  // concrete apron spans fence to fence: x -94..124, z -98..86
+  const apron = box(218, 0.1, 184, new THREE.MeshStandardMaterial({
+    map: concreteFloor(), roughness: 0.85,
+  }), 15, yardY - 0.03, -6);
+  apron.castShadow = false;
+  group.add(apron);
+  // Andrew Park Dr runs NW-SE along the south side of the real JXN
+  // terminal; the gate drive meets it south of the fence
+  const road = box(300, 0.06, 13, mat(0x33363b, 0.95), 10, yardY + 0.01, SITE.fenceS + 22);
+  road.rotation.y = 0.16;
+  road.castShadow = false;
+  group.add(road);
+  for (let i = 0; i < 34; i++) {
+    const dash = box(2.6, 0.02, 0.22, MAT.whitePaint,
+      -130 + i * 8.4, yardY + 0.055, SITE.fenceS + 22 - (-130 + i * 8.4 - 10) * Math.tan(0.16));
+    dash.rotation.y = 0.16;
+    group.add(dash);
+  }
+  const gateDrive = box(13, 0.06, 24, mat(0x3a3d42, 0.95), -52, yardY + 0.012, SITE.fenceS + 10);
+  gateDrive.castShadow = false;
+  group.add(gateDrive);
+  const streetSign = sign(["ANDREW PARK DR"], "#1d5c38", "#ffffff", 4.6, 0.8);
+  streetSign.position.set(-38, yardY + 2.6, SITE.fenceS + 13);
+  group.add(streetSign);
+  group.add(cyl(0.05, 0.05, 2.6, MAT.steel, -38, yardY + 1.3, SITE.fenceS + 13.05, 8));
+  const jxnSign = sign(["JXN · JACKSON", "200 ANDREW PARK DR"], "#4d148c", "#ffffff", 5.2, 1.5, "#ff6200");
+  jxnSign.position.set(14, HALL.height - 1.1, HALL.south + 0.35);
+  group.add(jxnSign);
+  // Yard markings: numbered hostler spots N1-N6 in the north row
+  // (15m centres, 53' van length, ~37m of empty apron in front) +
+  // three east spots. Nothing else is painted — the apron stays open
+  // for swinging a semi + 53'.
+  const stallMat = mat(0xf5c518, 0.85);
+  SITE.northRowX.forEach((cx, i) => {
+    for (const sx of [cx - 2.6, cx + 2.6]) {
+      const line = box(0.14, 0.015, 17.6, stallMat, sx, yardY + 0.035, SITE.northRowZ);
+      line.castShadow = false;
+      group.add(line);
+    }
+    const back = box(5.34, 0.015, 0.14, stallMat, cx, yardY + 0.035, SITE.northRowZ - 8.8);
+    back.castShadow = false;
+    group.add(back);
+    const spotSign = sign([`N${i + 1}`], "#23262b", "#f5c518", 2.6, 1.45);
+    spotSign.position.set(cx, yardY + 1.9, SITE.northRowZ - 9.7);
+    group.add(spotSign);
+    const spotSignBack = sign([`N${i + 1}`], "#23262b", "#f5c518", 2.6, 1.45);
+    spotSignBack.position.set(cx, yardY + 1.9, SITE.northRowZ - 9.78);
+    spotSignBack.rotation.y = Math.PI;
+    group.add(spotSignBack);
+    group.add(cyl(0.05, 0.05, 1.9, MAT.steel, cx, yardY + 0.95, SITE.northRowZ - 9.74, 8));
+    // huge painted spot number on the concrete at the nose of the
+    // spot, readable from the cab coming down the aisle
+    const paint = new THREE.Mesh(
+      new THREE.PlaneGeometry(5.2, 2.6),
+      new THREE.MeshStandardMaterial({
+        map: canvasTex(512, 256, (g, w, h) => {
+          g.clearRect(0, 0, w, h);
+          g.fillStyle = "rgba(245,197,24,0.92)";
+          g.font = "900 190px Arial";
+          g.textAlign = "center";
+          g.fillText(`N${i + 1}`, w / 2, 195);
+        }),
+        transparent: true, roughness: 0.9,
+      }),
+    );
+    paint.rotation.x = -Math.PI / 2;
+    paint.position.set(cx, yardY + 0.045, SITE.northRowZ + 11.5);
+    paint.receiveShadow = true;
+    group.add(paint);
+  });
+  SITE.eastRowZ.forEach((cz, i) => {
+    for (const sz of [cz - 2.6, cz + 2.6]) {
+      const line = box(11, 0.015, 0.14, stallMat, SITE.eastRowX, yardY + 0.035, sz);
+      line.castShadow = false;
+      group.add(line);
+    }
+    const eSign = sign([`E${i + 1}`], "#23262b", "#f5c518", 1.8, 1.0);
+    eSign.position.set(SITE.eastRowX + 6.2, yardY + 1.9, cz);
+    eSign.rotation.y = -Math.PI / 2;
+    group.add(eSign);
+    group.add(cyl(0.05, 0.05, 1.9, MAT.steel, SITE.eastRowX + 6.24, yardY + 0.95, cz, 8));
+    const paint = new THREE.Mesh(
+      new THREE.PlaneGeometry(5.2, 2.6),
+      new THREE.MeshStandardMaterial({
+        map: canvasTex(512, 256, (g, w, h) => {
+          g.clearRect(0, 0, w, h);
+          g.fillStyle = "rgba(245,197,24,0.92)";
+          g.font = "900 190px Arial";
+          g.textAlign = "center";
+          g.fillText(`E${i + 1}`, w / 2, 195);
+        }),
+        transparent: true, roughness: 0.9,
+      }),
+    );
+    paint.rotation.x = -Math.PI / 2;
+    paint.rotation.z = Math.PI / 2;
+    paint.position.set(SITE.eastRowX - 9.5, yardY + 0.045, cz);
+    paint.receiveShadow = true;
+    group.add(paint);
+  });
+  // traffic flow arrows on the north + south aprons (one-way loop)
+  const arrowMat = mat(0xf2f0ea, 0.85);
+  for (const [ax, az, rot] of [
+    [-20, -54, -Math.PI / 2], [16, -54, -Math.PI / 2], [52, -54, -Math.PI / 2],
+    [40, 54, Math.PI / 2], [4, 54, Math.PI / 2],
+  ] as const) {
+    const shaft = box(0.35, 0.015, 3.2, arrowMat, ax, yardY + 0.035, az);
+    shaft.rotation.y = rot;
+    shaft.castShadow = false;
+    group.add(shaft);
+    const head = box(1.3, 0.015, 1.3, arrowMat, ax, yardY + 0.035, az);
+    head.rotation.y = rot + Math.PI / 4;
+    head.position.x += Math.cos(rot) * 0 + (rot < 0 ? 2.2 : -2.2);
+    head.castShadow = false;
+    group.add(head);
+  }
+
+  // ---- building extension east + door rows both long sides
+  const wallMat = new THREE.MeshStandardMaterial({
+    map: corrugated("#b9bcc0", "#4d148c"), roughness: 0.7, metalness: 0.35,
+  });
+  const extFloor = box(112, 0.06, 52, mat(0x686a6e, 0.85), 14, -0.035, 0);
+  extFloor.castShadow = false;
+  group.add(extFloor);
+  // foundation skirt: dock-height building sits on a concrete stem
+  // wall down to yard level all round (ramp mouth excepted)
+  const foundMat = mat(0x55585c, 0.95);
+  const skirtH = -yardY;
+  group.add(box(112.4, skirtH, 0.4, foundMat, 14, yardY / 2, HALL.north - 0.05));
+  group.add(box(98.4, skirtH, 0.4, foundMat, 21, yardY / 2, HALL.south + 0.05));
+  group.add(box(0.4, skirtH, 52.4, foundMat, 70.05, yardY / 2, 0));
+  group.add(box(0.4, skirtH, 32, foundMat, -HALL.halfW - 0.05, yardY / 2, -10));
+  group.add(box(0.4, skirtH, 12, foundMat, -HALL.halfW - 0.05, yardY / 2, 20));
+  // east end wall + north/south walls for the extension (x 42..70)
+  group.add(box(0.3, HALL.height, 56, wallMat, 70, HALL.height / 2, 0));
+  group.add(box(28.3, HALL.height, 0.3, wallMat, 56, HALL.height / 2, HALL.north));
+  group.add(box(28.3, HALL.height, 0.3, wallMat, 56, HALL.height / 2, HALL.south));
+  const doorPanel = (x: number, z: number, num: number, rotY: number) => {
+    const d = new THREE.Mesh(
+      new THREE.BoxGeometry(3.1, 3.9, 0.12),
+      new THREE.MeshStandardMaterial({ map: rollupDoorTex(num), roughness: 0.6, metalness: 0.4 }),
+    );
+    d.position.set(x, 1.95, z);
+    d.rotation.y = rotY;
+    group.add(d);
+    const bumperZ = z + (rotY === 0 ? -0.22 : 0.22);
+    for (const s of [-1, 1]) {
+      group.add(box(0.34, 0.55, 0.24, MAT.rubber, x + s * 1.35, 0.5, bumperZ));
+    }
+  };
+  // North row: playable Doors 21-26 inside; modelled doors continue
+  // the sequence west (20) and east (27-32) at the same 6m rhythm the
+  // hostler jobs use. Doors 27-30 stay EMPTY — David spots yard pups
+  // into them. Only a couple of trailers are backed in elsewhere.
+  doorPanel(-36, HALL.north - 0.22, 20, 0);
+  pupTrailer(group, -36, HALL.north - 4.63, 0, 0xffffff, "P-2210");
+  for (let i = 0; i < 6; i++) {
+    const x = 36 + i * 6;
+    doorPanel(x, HALL.north - 0.22, 27 + i, 0);
+    if (i >= 4) pupTrailer(group, x, HALL.north - 4.63, 0, 0xffffff, `P-22${31 + i}`);
+  }
+  // South row: Doors 41-56 down the whole long side, same doors inside
+  // (behind staging) and out. A few trailers backed in, most doors
+  // clear so the south apron reads open. Office occupies the SW stretch.
+  for (let i = 0; i < 16; i++) {
+    const x = -24 + i * 6;
+    if ([43, 45, 47].includes(41 + i)) continue; // playable outbound
+    doorPanel(x, HALL.south + 0.22, 41 + i, Math.PI);
+    if (x <= 36) {
+      const d = new THREE.Mesh(
+        new THREE.BoxGeometry(3.1, 3.9, 0.1),
+        new THREE.MeshStandardMaterial({ map: rollupDoorTex(41 + i), roughness: 0.6, metalness: 0.4 }),
+      );
+      d.position.set(x, 1.95, HALL.south - 0.22);
+      d.rotation.y = Math.PI;
+      group.add(d);
+    }
+    if ([48].includes(x)) {
+      pupTrailer(group, x, HALL.south + 4.63, Math.PI, 0xf2f0ea, `P-23${Math.abs(x)}`);
+    }
+  }
+
+  // ---- roof: light-gray membrane, parapet, skylight strips, HVAC
+  const roofMat = new THREE.MeshStandardMaterial({
+    map: canvasTex(512, 512, (g, w, h) => {
+      g.fillStyle = "#c9c9c4";
+      g.fillRect(0, 0, w, h);
+      for (let i = 0; i < 2600; i++) {
+        const v = 185 + Math.floor(hash01(i) * 45);
+        g.fillStyle = `rgba(${v},${v},${v - 4},0.55)`;
+        g.fillRect(hash01(i + 3000) * w, hash01(i + 6000) * h, 4, 4);
+      }
+      g.strokeStyle = "rgba(120,120,116,0.8)";
+      g.lineWidth = 3;
+      for (let x = 0; x <= w; x += 86) {
+        g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke();
+      }
+      for (let i = 0; i < 16; i++) {
+        g.fillStyle = "rgba(105,100,92,0.22)";
+        g.beginPath();
+        g.ellipse(hash01(i + 77) * w, hash01(i + 177) * h, 30 + hash01(i) * 70, 16 + hash01(i + 5) * 34, 0, 0, Math.PI * 2);
+        g.fill();
+      }
+    }, [10, 5]),
+    roughness: 0.9,
+  });
+  const roof = box(113.2, 0.22, 53.2, roofMat, 14, HALL.height + 0.12, 0);
+  roof.castShadow = false;
+  group.add(roof);
+  // parapet caps
+  group.add(box(113.2, 0.34, 0.24, MAT.steel, 14, HALL.height + 0.3, -26.45));
+  group.add(box(113.2, 0.34, 0.24, MAT.steel, 14, HALL.height + 0.3, 26.45));
+  group.add(box(0.24, 0.34, 53.2, MAT.steel, -42.45, HALL.height + 0.3, 0));
+  group.add(box(0.24, 0.34, 53.2, MAT.steel, 70.45, HALL.height + 0.3, 0));
+  // skylight strips + rooftop units + vents, in satellite-photo rows
+  const skylightMat = mat(0x9fc4d8, 0.25, 0.3);
+  for (const rz of [-16, 0, 16]) {
+    for (let x = -34; x <= 62; x += 12) {
+      group.add(rbox(5.2, 0.22, 1.5, skylightMat, x, HALL.height + 0.34, rz, 0.06));
+    }
+  }
+  for (let x = -28; x <= 60; x += 16) {
+    for (const rz of [-8, 8]) {
+      if (hash01(x + rz) < 0.25) continue;
+      group.add(rbox(3.4, 1.15, 2.2, MAT.steel, x, HALL.height + 0.8, rz, 0.06));
+      const fan = cyl(0.62, 0.62, 0.1, MAT.darkSteel, x - 0.8, HALL.height + 1.42, rz, 20);
+      group.add(fan);
+      const fan2 = cyl(0.62, 0.62, 0.1, MAT.darkSteel, x + 0.8, HALL.height + 1.42, rz, 20);
+      group.add(fan2);
+    }
+  }
+  for (let x = -38; x <= 66; x += 9) {
+    group.add(cyl(0.22, 0.28, 0.7, MAT.steel, x, HALL.height + 0.55, -23, 12));
+    group.add(cyl(0.22, 0.28, 0.7, MAT.steel, x + 4, HALL.height + 0.55, 23, 12));
+  }
+
+  // ---- trailer parking: three pups on the east edge, well spaced.
+  // The north row is David's working row (movable trailers, engine
+  // side) — no static trailers crowding it or the door aprons.
+  SITE.eastRowZ.forEach((cz, i) => {
+    pupTrailer(group, SITE.eastRowX, cz, Math.PI / 2, 0xffffff, `P-24${10 + i}`);
+  });
+  // two road tractors parked clear of every apron and door swing
+  yardTractor(group, 96, 68, -Math.PI / 2, 0x37424e);
+  yardTractor(group, -80, -70, Math.PI / 2, 0xe9e7e2);
+
+  // ---- employee parking by the office (southwest), light poles
+  const lot = box(38, 0.07, 17, mat(0x3a3d42, 0.95), -62, -0.045, 68);
+  lot.castShadow = false;
+  group.add(lot);
+  const lotFill = box(38, -yardY, 17, mat(0x55585c, 0.95), -62, yardY / 2 - 0.08, 68);
+  lotFill.castShadow = false;
+  group.add(lotFill);
+  const carColors = [0x8c2f26, 0x2456a6, 0xd8d5cd, 0x23262b, 0x5a6b7a, 0x2e6b46, 0x7a3b12, 0xe9e7e2];
+  let carIdx = 0;
+  for (const rowZ of [63.3, 72.1]) {
+    for (let x = -78; x <= -47; x += 2.9) {
+      group.add(box(0.12, 0.015, 5.4, MAT.whitePaint, x - 1.45, 0.005, rowZ));
+      if (hash01(x * rowZ) < 0.3) continue;
+      parkedCar(group, x, rowZ, rowZ < 40 ? 0 : Math.PI,
+        carColors[carIdx++ % carColors.length] as number);
+    }
+  }
+  for (const [lx, lz] of [[-78, 60], [-62, 60], [-46, 60], [-78, 76], [-46, 76],
+    [-44, -62], [30, -62], [68, -62], [88, -20], [88, 16], [-78, -8]] as const) {
+    group.add(cyl(0.07, 0.1, 7.4, MAT.darkSteel, lx, yardY + 3.7, lz, 10));
+    group.add(box(0.9, 0.16, 0.34, MAT.headlamp, lx, yardY + 7.45, lz));
+  }
+  // fence + gate around the yard (posts + top rail, chain-link suggestion)
+  const fenceMat = mat(0x8a9096, 0.5, 0.7);
+  const fenceRun = (x0: number, z0: number, x1: number, z1: number) => {
+    const len = Math.hypot(x1 - x0, z1 - z0);
+    const n = Math.floor(len / 6);
+    for (let i = 0; i <= n; i++) {
+      const t = n === 0 ? 0 : i / n;
+      group.add(cyl(0.04, 0.04, 2.4, fenceMat,
+        x0 + (x1 - x0) * t, yardY + 1.2, z0 + (z1 - z0) * t, 8));
+    }
+    const rail = rodBetween(
+      new THREE.Vector3(x0, yardY + 2.38, z0),
+      new THREE.Vector3(x1, yardY + 2.38, z1), 0.025, fenceMat,
+    );
+    group.add(rail);
+    const mesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(len, 2.25),
+      new THREE.MeshStandardMaterial({
+        color: 0xaab2ba, transparent: true, opacity: 0.16,
+        side: THREE.DoubleSide, roughness: 0.5, metalness: 0.6,
+      }),
+    );
+    mesh.position.set((x0 + x1) / 2, yardY + 1.2, (z0 + z1) / 2);
+    mesh.rotation.y = Math.atan2(x1 - x0, z1 - z0) + Math.PI / 2;
+    group.add(mesh);
+  };
+  fenceRun(SITE.fenceW, SITE.fenceN, SITE.fenceE, SITE.fenceN);
+  fenceRun(SITE.fenceE, SITE.fenceN, SITE.fenceE, SITE.fenceS);
+  fenceRun(SITE.fenceW, SITE.fenceN, SITE.fenceW, SITE.fenceS);
+  fenceRun(SITE.fenceW, SITE.fenceS, -60, SITE.fenceS);
+  fenceRun(-44, SITE.fenceS, SITE.fenceE, SITE.fenceS);
+  // gate house by the access road
+  const gateHouse = new THREE.Group();
+  gateHouse.position.set(-41.5, yardY, SITE.fenceS + 3);
+  gateHouse.add(rbox(2.6, 2.7, 2.6, mat(0xd9d5cc, 0.85), 0, 1.35, 0, 0.04));
+  gateHouse.add(box(2.9, 0.16, 2.9, MAT.darkSteel, 0, 2.78, 0));
+  gateHouse.add(box(2.2, 0.9, 0.06, mat(0x2c3e50, 0.2, 0.4), 0, 1.75, -1.32));
+  const gateSign = sign(["FREIGHTLINE", "CHECK IN"], "#4d148c", "#ffffff", 2.2, 0.7, "#ff6200");
+  gateSign.position.set(0, 2.35, -1.36);
+  gateSign.rotation.y = Math.PI;
+  gateHouse.add(gateSign);
+  group.add(gateHouse);
+
+  // ---- retention pond northeast + reeds
+  const pond = new THREE.Mesh(
+    new THREE.CircleGeometry(17, 36),
+    new THREE.MeshStandardMaterial({
+      color: 0x22343c, roughness: 0.12, metalness: 0.55,
+    }),
+  );
+  pond.rotation.x = -Math.PI / 2;
+  pond.scale.set(1.25, 0.72, 1);
+  pond.position.set(152, yardY + 0.02, -80);
+  group.add(pond);
+  const pondRim = new THREE.Mesh(
+    new THREE.RingGeometry(16.4, 18.6, 36),
+    mat(0x6b5f4a, 1),
+  );
+  pondRim.rotation.x = -Math.PI / 2;
+  pondRim.scale.set(1.25, 0.72, 1);
+  pondRim.position.set(152, yardY + 0.005, -80);
+  group.add(pondRim);
+  for (let i = 0; i < 42; i++) {
+    const a = (i / 42) * Math.PI * 2;
+    const rx = 152 + Math.cos(a) * 20.5;
+    const rz = -80 + Math.sin(a) * 11.8;
+    group.add(rodBetween(
+      new THREE.Vector3(rx, yardY, rz),
+      new THREE.Vector3(rx + (hash01(i) - 0.5) * 0.5, yardY + 0.9 + hash01(i + 9) * 0.7, rz),
+      0.018, mat(0x8a7a52, 1),
+    ));
+  }
+
+  // ---- woods south + east (bare winter trees + pines), instanced trunks
+  const treeSpots: Array<[number, number, number]> = [];
+  for (let i = 0; i < 150; i++) {
+    const south = hash01(i * 3) > 0.42;
+    const x = south ? -100 + hash01(i * 7) * 240 : 132 + hash01(i * 7) * 52;
+    const z = south ? 96 + hash01(i * 11) * 56 : -104 + hash01(i * 11) * 200;
+    if (Math.hypot(x + 52, z - 100) < 14) continue; // keep the road clear
+    treeSpots.push([x, z, 0.75 + hash01(i * 13) * 0.8]);
+  }
+  const trunkGeo = new THREE.CylinderGeometry(0.14, 0.24, 4.6, 7);
+  const trunks = new THREE.InstancedMesh(trunkGeo, mat(0x4a3a2c, 1), treeSpots.length);
+  const canopyGeo = new THREE.ConeGeometry(2.1, 5.6, 8);
+  const canopies = new THREE.InstancedMesh(canopyGeo, mat(0x3d4a34, 1), treeSpots.length);
+  const branchGeo = new THREE.CylinderGeometry(0.035, 0.07, 2.6, 5);
+  const branches = new THREE.InstancedMesh(branchGeo, mat(0x54443a, 1), treeSpots.length * 3);
+  const tm = new THREE.Matrix4();
+  let bi = 0;
+  treeSpots.forEach(([x, z, sc], i) => {
+    tm.compose(
+      new THREE.Vector3(x, yardY + 2.3 * sc, z),
+      new THREE.Quaternion().setFromEuler(new THREE.Euler(0, hash01(i) * 6.3, 0)),
+      new THREE.Vector3(sc, sc, sc),
+    );
+    trunks.setMatrixAt(i, tm);
+    const pine = hash01(i * 17) > 0.55;
+    tm.compose(
+      new THREE.Vector3(x, yardY + (pine ? 6.4 : 5.6) * sc, z),
+      new THREE.Quaternion(),
+      new THREE.Vector3(sc * (pine ? 1 : 1.25), sc * (pine ? 1 : 0.62), sc * (pine ? 1 : 1.25)),
+    );
+    canopies.setMatrixAt(i, tm);
+    for (let k = 0; k < 3; k++) {
+      const a = hash01(i * 19 + k) * Math.PI * 2;
+      tm.compose(
+        new THREE.Vector3(x + Math.cos(a) * 0.8 * sc, yardY + 4.6 * sc, z + Math.sin(a) * 0.8 * sc),
+        new THREE.Quaternion().setFromEuler(new THREE.Euler(
+          Math.sin(a) * 0.85, 0, Math.cos(a) * 0.85)),
+        new THREE.Vector3(sc, sc, sc),
+      );
+      branches.setMatrixAt(bi++, tm);
+    }
+  });
+  group.add(trunks);
+  group.add(canopies);
+  group.add(branches);
+}
+

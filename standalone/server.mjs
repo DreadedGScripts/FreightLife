@@ -1,0 +1,332 @@
+// FreightLife standalone server (Render): serves the built client and
+// the multiplayer actions API. State is in-memory (rooms/shift/scores
+// reset on restart — fine for a game night; swap in Postgres via
+// DATABASE_URL later if persistence is wanted). No Muse dependencies.
+import { createServer } from "node:http";
+import { readFile } from "node:fs/promises";
+import { extname, join, normalize } from "node:path";
+import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
+
+const root = join(fileURLToPath(new URL(".", import.meta.url)), "..");
+const distDir = join(root, "client", "dist");
+const port = Number(process.env.PORT || 10000);
+
+// ---------- in-memory state (mirrors server/src/actions.ts) ----------
+const shift = { teamLoads: 0, goal: 14, updatedAt: Date.now() };
+const players = new Map(); // id -> presence row
+const scores = [];
+const rooms = new Map(); // code -> room
+let eventSeq = 0;
+
+const now = () => Date.now();
+function roomOrNull(code) {
+  return rooms.get(String(code || "").toUpperCase()) ?? null;
+}
+// per-player secret: issued at create/join, never listed, required
+// for every player/host mutation so a room code alone can't be used
+// to impersonate the host or another player
+function verifyPlayer(room, a) {
+  const p = room?.players.get(a?.clientId);
+  return !!p && !!a?.token && p.secret === a.token;
+}
+function pushEvent(room, playerId, name, kind, text) {
+  room.events.push({ id: ++eventSeq, playerId, name, kind, text });
+  if (room.events.length > 60) room.events.splice(0, room.events.length - 60);
+}
+
+const actions = {
+  getShift() {
+    const since = now() - 20000;
+    return {
+      players: [...players.values()]
+        .filter((p) => p.updatedAt >= since)
+        .map(({ updatedAt, ...p }) => p),
+      teamLoads: shift.teamLoads,
+      goal: shift.goal,
+      scores: scores.slice(-8).reverse(),
+    };
+  },
+  syncPlayer(a) {
+    players.set(a.clientId, {
+      id: a.clientId, name: a.name, x: a.x, z: a.z, heading: a.heading,
+      forkH: a.forkH, carrying: a.carrying, loads: a.loads,
+      updatedAt: now(),
+    });
+    return { id: a.clientId };
+  },
+  completeLoad() {
+    shift.teamLoads += 1;
+    shift.updatedAt = now();
+    return { teamLoads: shift.teamLoads, goal: shift.goal };
+  },
+  resetShift(a) {
+    const since = now() - 25000;
+    const teammates = [...players.values()].some(
+      (p) => p.id !== a.clientId && p.updatedAt >= since);
+    const stale = now() - shift.updatedAt > 10 * 60 * 1000;
+    const finished = shift.teamLoads >= shift.goal;
+    if (teammates && !finished && !stale) {
+      return { teamLoads: shift.teamLoads, goal: shift.goal, reset: false };
+    }
+    shift.teamLoads = 0;
+    shift.updatedAt = now();
+    return { teamLoads: 0, goal: shift.goal, reset: true };
+  },
+  saveScore(a) {
+    scores.push({
+      name: a.name, loads: a.loads, safety: a.safety, grade: a.grade,
+      createdAt: new Date().toISOString(),
+    });
+    return { ok: true };
+  },
+  createRoom(a) {
+    const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+    let code = "";
+    do {
+      code = Array.from({ length: 5 }, () =>
+        alphabet[Math.floor(Math.random() * alphabet.length)]).join("");
+    } while (rooms.has(code));
+    const room = {
+      code, hostId: a.clientId, state: "lobby", goal: a.goal,
+      shiftMins: a.shiftMins, teamLoads: 0, startedAtMs: 0,
+      players: new Map(), pallets: new Map(), doors: new Map(),
+      events: [],
+    };
+    room.players.set(a.clientId, {
+      playerId: a.clientId, name: a.name, character: a.character,
+      role: a.role, vest: a.vest, ready: true, isHost: true,
+      x: 0, z: 0, heading: 0, forkH: 0, tilt: 0, mode: "drive",
+      carrying: "", emote: "", emoteAt: 0, loads: 0, flips: 0,
+      decks: 0, straps: 0, scans: 0, hostlerMoves: 0, brendonHits: 0,
+      safety: 100, updatedAt: now(), secret: randomUUID(),
+    });
+    rooms.set(code, room);
+    return {
+      code, playerId: a.clientId,
+      token: room.players.get(a.clientId).secret,
+    };
+  },
+  joinRoom(a) {
+    const room = roomOrNull(a.code);
+    if (!room) {
+      return {
+        ok: false, playerId: a.clientId, state: "",
+        error: "No room with that code — check it and try again.",
+      };
+    }
+    let existing = room.players.get(a.clientId);
+    // never re-issue an existing player's secret: rejoining under an
+    // existing clientId requires its token, otherwise this is a new
+    // identity with a fresh server-assigned id
+    if (existing && existing.secret !== a.token) {
+      a = { ...a, clientId: randomUUID() };
+      existing = undefined;
+    }
+    room.players.set(a.clientId, {
+      ...(existing ?? {
+        x: 0, z: 0, heading: 0, forkH: 0, tilt: 0, mode: "drive",
+        carrying: "", emote: "", emoteAt: 0, loads: 0, flips: 0,
+        decks: 0, straps: 0, scans: 0, hostlerMoves: 0, brendonHits: 0,
+        safety: 100,
+      }),
+      playerId: a.clientId, name: a.name, character: a.character,
+      role: a.role, vest: a.vest, ready: existing?.ready ?? false,
+      isHost: room.hostId === a.clientId, updatedAt: now(),
+      secret: existing?.secret ?? randomUUID(),
+    });
+    pushEvent(room, a.clientId, a.name, "join",
+      `${a.name} clocked in (${a.role})`);
+    return {
+      ok: true, playerId: a.clientId, state: room.state, error: "",
+      token: room.players.get(a.clientId).secret,
+    };
+  },
+  getRoom(a) {
+    const room = roomOrNull(a.code);
+    if (!room) {
+      return {
+        found: false, state: "", hostId: "", goal: 14, shiftMins: 12,
+        teamLoads: 0, startedAtMs: 0, serverNowMs: now(),
+        players: [], pallets: [], doors: [], events: [],
+      };
+    }
+    return {
+      found: true, state: room.state, hostId: room.hostId,
+      goal: room.goal, shiftMins: room.shiftMins,
+      teamLoads: room.teamLoads, startedAtMs: room.startedAtMs,
+      serverNowMs: now(),
+      players: [...room.players.values()].map(
+        ({ updatedAt, secret, ...p }) => ({
+          ...p, active: now() - updatedAt < 15000,
+        })),
+      pallets: [...room.pallets.values()].map(
+        ({ updatedAt, ...p }) => p),
+      doors: [...room.doors.values()],
+      events: room.events.slice(-14),
+    };
+  },
+  updateRoomPlayer(a) {
+    const room = roomOrNull(a.code);
+    if (!verifyPlayer(room, a)) return { ok: true };
+    const p = room?.players.get(a.clientId);
+    if (p) {
+      Object.assign(p, {
+        name: a.name, character: a.character, role: a.role,
+        vest: a.vest, ready: a.ready, updatedAt: now(),
+      });
+    }
+    return { ok: true };
+  },
+  startRoom(a) {
+    const room = roomOrNull(a.code);
+    if (!room) return { ok: false, error: "Room not found." };
+    if (room.hostId !== a.clientId || !verifyPlayer(room, a)) {
+      return { ok: false, error: "Only the host can start the shift." };
+    }
+    room.state = "running";
+    room.goal = a.goal;
+    room.shiftMins = a.shiftMins;
+    room.teamLoads = 0;
+    room.startedAtMs = now();
+    room.pallets.clear();
+    room.doors.clear();
+    pushEvent(room, a.clientId, "Host", "start",
+      "Shift started — clock's ticking, team!");
+    return { ok: true, error: "" };
+  },
+  syncRoomPlayer(a) {
+    const room = roomOrNull(a.code);
+    if (!verifyPlayer(room, a)) return { ok: true };
+    const p = room?.players.get(a.clientId);
+    if (p) {
+      const { code, clientId, token, ...rest } = a;
+      Object.assign(p, rest, { updatedAt: now() });
+    }
+    return { ok: true };
+  },
+  claimPallet(a) {
+    const room = roomOrNull(a.code);
+    if (!room || !verifyPlayer(room, a)) return { ok: false, ownerId: "" };
+    const existing = room.pallets.get(a.palletKey);
+    const stale = existing && now() - existing.updatedAt > 20000;
+    if (existing && existing.ownerId && existing.ownerId !== a.clientId &&
+        !stale && existing.state !== "loaded" &&
+        existing.state !== "done") {
+      return { ok: false, ownerId: existing.ownerId };
+    }
+    room.pallets.set(a.palletKey, {
+      ...(existing ?? {
+        x: 0, z: 0, heading: 0, dest: 0, scanned: false,
+      }),
+      palletKey: a.palletKey, ownerId: a.clientId, state: "claimed",
+      updatedAt: now(),
+    });
+    return { ok: true, ownerId: a.clientId };
+  },
+  updateRoomPallet(a) {
+    const room = roomOrNull(a.code);
+    if (!room || !verifyPlayer(room, a)) {
+      return { teamLoads: room?.teamLoads ?? 0 };
+    }
+    const existing = room.pallets.get(a.palletKey);
+    const counts = a.state === "loaded" &&
+      (!existing || existing.state !== "loaded");
+    room.pallets.set(a.palletKey, {
+      palletKey: a.palletKey,
+      ownerId: a.state === "staging" ? "" : a.clientId,
+      state: a.state, x: a.x, z: a.z, heading: a.heading,
+      dest: a.dest, scanned: a.scanned, updatedAt: now(),
+    });
+    if (counts) room.teamLoads += 1;
+    return { teamLoads: room.teamLoads };
+  },
+  updateRoomDoor(a) {
+    const room = roomOrNull(a.code);
+    if (room && verifyPlayer(room, a)) {
+      room.doors.set(a.doorNum, {
+        doorNum: a.doorNum, lock: a.lock, bars: a.bars,
+        board: a.board, strapped: a.strapped, status: a.status,
+      });
+    }
+    return { ok: true };
+  },
+  roomEvent(a) {
+    const room = roomOrNull(a.code);
+    if (room && verifyPlayer(room, a)) {
+      pushEvent(room, a.clientId, a.name, a.kind, a.text);
+    }
+    return { ok: true };
+  },
+  endRoom(a) {
+    const room = roomOrNull(a.code);
+    if (room && verifyPlayer(room, a)) room.state = "ended";
+    return { ok: true };
+  },
+};
+
+// ---------- HTTP ----------
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript", ".mjs": "text/javascript",
+  ".css": "text/css", ".json": "application/json",
+  ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp",
+  ".mp3": "audio/mpeg", ".glb": "model/gltf-binary",
+  ".svg": "image/svg+xml", ".woff2": "font/woff2",
+};
+
+const server = createServer(async (req, res) => {
+  const url = new URL(req.url || "/", "http://localhost");
+  if (url.pathname === "/health") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({
+      ok: true, game: "FreightLife", rooms: rooms.size,
+      players: players.size,
+    }));
+    return;
+  }
+  if (url.pathname === "/actions" && req.method === "POST") {
+    let body = "";
+    for await (const chunk of req) {
+      body += chunk;
+      if (body.length > 1_000_000) break;
+    }
+    try {
+      const { action, args } = JSON.parse(body || "{}");
+      const fn = actions[action];
+      if (!fn) throw new Error(`Unknown action ${action}`);
+      const result = fn(args ?? {});
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ result }));
+    } catch (err) {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: String(err?.message ?? err) }));
+    }
+    return;
+  }
+  // static client (SPA fallback to index.html)
+  const rel = url.pathname === "/" ? "index.html"
+    : normalize(url.pathname).replace(/^\/+/, "");
+  try {
+    const file = await readFile(join(distDir, rel));
+    res.writeHead(200, {
+      "content-type": MIME[extname(rel)] ?? "application/octet-stream",
+      "cache-control": rel === "index.html"
+        ? "no-cache" : "public, max-age=86400",
+    });
+    res.end(file);
+  } catch {
+    try {
+      const index = await readFile(join(distDir, "index.html"));
+      res.writeHead(200, { "content-type": MIME[".html"] });
+      res.end(index);
+    } catch {
+      res.writeHead(503, { "content-type": "text/plain" });
+      res.end("FreightLife client not built yet — run the build first.");
+    }
+  }
+});
+
+server.listen(port, () => {
+  console.log(`FreightLife listening on :${port}`);
+});

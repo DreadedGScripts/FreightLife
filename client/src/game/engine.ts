@@ -1,0 +1,6768 @@
+// Game engine: rear-steer forklift physics, mast/tilt hydraulics, freight
+// flow (pick -> weigh/dimension scan -> dock lock -> decking bars -> load),
+// OSHA violation tracking, AI teammates, pedestrian, barking supervisor.
+import * as THREE from "three";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+import {
+  MAT, NOAH_LOOK, ball, box, buildCarTrailer, buildForklift, buildFreight,
+  buildOperator, buildPickup, canvasTex, cyl, mat, nameSprite, pick, rbox,
+  rr, rnd, setSeed,
+  type CharacterLook, type CustomerRig, type ForkliftRig, type FreightKind,
+} from "./builders";
+import {
+  SEMI, VAN, buildHostler, buildYardTrailer,
+  type HostlerRig, type YardTrailer,
+} from "./hostler";
+import { buildBrendonRig } from "./brendon";
+
+/** Playable crew — any of them can work the dock or hostle.
+ *  Brendon included: pick him and Jon takes over as supervisor.
+ *  Chantelle stays manager. */
+export const CHARACTER_NAMES: Record<string, string> = {
+  noah: "Noah", bryant: "Bryant", marcus: "Marcus", brendon: "Brendon",
+  david: "David",
+};
+export const VEST_COLORS = [0xd7e021, 0xff6200, 0x2ecc71, 0x38b6ff, 0xff5fa2, 0xf5c518];
+export function characterLook(id: string, vestIdx: number): CharacterLook {
+  const vest = VEST_COLORS[vestIdx % VEST_COLORS.length] ?? 0xd7e021;
+  switch (id) {
+    case "bryant":
+      return {
+        vest, skin: 0xd9a678, shirt: 0x59504a, pants: 0x3a3f45,
+        build: "normal", hat: "beanie", hatColor: 0x4a4238,
+        hairColor: 0x3d2812, hairStyle: "messy", hairLength: 0.3,
+        beardColor: 0x3d2812, beardLength: 0.22, tired: true,
+        gloves: 0x2b2e33, shoes: 0x33302c,
+      };
+    case "marcus":
+      return {
+        vest, skin: 0x6b4226, shirt: 0x23262b, pants: 0x2b3440,
+        build: "normal", hat: "cap", hatColor: 0x17181a,
+        hairColor: 0x14100e, hairStyle: "short",
+        beardColor: 0x14100e, beardLength: 0.09,
+        gloves: 0x2b2e33, shoes: 0x1c1d20,
+      };
+    case "brendon":
+      // young, skinny, long wavy dirty-blond hair — supervisor clothes
+      return {
+        vest, skin: 0xeec39a, shirt: 0x4d148c, pants: 0x2b2e33,
+        build: "skinny", hat: "none", hatColor: 0x4d148c,
+        hairColor: 0xb08d57, hairStyle: "long", hairLength: 0.55,
+        beardColor: 0x8a6a3e, beardLength: 0.04,
+        gloves: 0x2b2e33, shoes: 0x1c1d20,
+      };
+    case "david":
+      return {
+        vest, skin: 0xe8b48f, shirt: 0x37424e, pants: 0x2b2e33,
+        build: "normal", hat: "cap", hatColor: 0x4d148c,
+        hairColor: 0x4a2c14, hairStyle: "short",
+        beardColor: 0x4a2c14, beardLength: 0.12,
+        gloves: 0x2b2e33, shoes: 0x1c1d20,
+      };
+    default: // noah
+      return { ...NOAH_LOOK, vest };
+  }
+}
+import {
+  CHANTELLE_HOME, CHANTELLE_PATH, CUSTOMER_SPOT, DECK_SLOTS, DOORS, DOCK_STAND,
+  HALL, HAZMAT_PAD, RAIL_ZOFF, RAMP, REWORK, SAFE_ZONE, SCANNER,
+  SITE, SMOKE_SPOT, TRAP_DOOR, TRAILER, YARD, animateWalk, buildPerson,
+  buildWarehouse, doorDir, doorHallZ, doorTrailerZ, doorWallZ, groundY,
+  type DoorDef, type DoorRig, type PersonRig, type WarehouseRig
+} from "./warehouse";
+
+export interface CarryingInfo {
+  kind: string;
+  weight: number;
+  scanned: boolean;
+  dest: number;
+  deck: boolean;
+  overweight: boolean;
+  dims: string;
+  freightClass: string;
+  hazmat: string; // "" or "UN1203 · Class 3 Flammable liquid"
+}
+
+export interface Keybinds {
+  liftUp: string;
+  liftDown: string;
+  tiltBack: string;
+  tiltFwd: string;
+  sideLeft: string; // side shift carriage left
+  sideRight: string; // side shift carriage right
+  mount: string; // get on / off the lift
+}
+export const DEFAULT_BINDS: Keybinds = {
+  liftUp: "r", liftDown: "f", tiltBack: "t", tiltFwd: "g",
+  sideLeft: "z", sideRight: "x", mount: "e",
+};
+
+export interface HudState {
+  running: boolean;
+  ended: "" | "time" | "goal" | "incident";
+  timeLeft: number;
+  speedMph: number;
+  forkInches: number;
+  sideShiftInches: number; // carriage side shift, +right
+  character: string;
+  countdown: number; // >0 while crew lines up at the wall
+  tiltDeg: number;
+  carrying: CarryingInfo | null;
+  objective: string;
+  safety: number;
+  violations: number;
+  damage: number;
+  myLoads: number;
+  unloaded: number; // inbound pallets pulled out of trailers
+  sorted: number; // inbound/trap pallets scanned and sorted to their place
+  inboundLeft: number; // pallets still sitting in inbound trailers
+  supHits: number; // times the player has struck FedEx Brendon
+  deckChoice: { heightIn: number; zOff: number; warn: string } | null;
+  hazmatSecured: number;
+  jonOutfit: string;
+  jonBanner: { text: string; id: number } | null;
+  seatbelt: boolean;
+  camera: string;
+  actionLabel: string | null;
+  actionProgress: number;
+  // contextual "Press [key] to ..." prompt with the player's current bind
+  prompt: { key: string; text: string } | null;
+  chantelle: string; // where Chantelle is right now
+  bryant: string;
+  bark: { text: string; id: number } | null;
+  toast: { text: string; id: number; bad: boolean } | null;
+  tipRisk: number;
+  score: number;
+  mode: "drive" | "foot";
+  carryingBoard: boolean;
+  // fork engagement with the nearest skid (null when not lined up on one)
+  engagement: {
+    depth: number; offset: number;
+    quality: "clean" | "sketchy" | "flip"; blocked: string | null;
+  } | null;
+  loadTilt: number; // radians of carried-load lean
+  customerWaiting: boolean;
+  gameMode: "dock" | "hostler";
+  hostler: {
+    moves: number; pullUps: number; square: number; damage: number;
+    jobLabel: string; nextLabel: string; step: string; coupled: string;
+    gear: string; rpm: number; mph: number;
+  } | null;
+  doors: Array<{ num: number; status: string }>;
+  yard: Array<{ spot: string; trailer: string }>; // live spot board
+  stats: {
+    flips: number; decks: number; straps: number; scans: number;
+    hostlerMoves: number;
+  };
+  perf: { fps: number; drawCalls: number; tris: number; quality: string };
+}
+
+export interface GameEvents {
+  onHud: (h: HudState) => void;
+  onTeamLoad: (source: "me" | "ai") => void;
+  onBark: (text: string, clipId: string) => void;
+  onJon: (clipId: string) => void;
+  onPalletState?: (
+    key: string, state: string, x: number, z: number, heading: number,
+    dest: number, scanned: boolean,
+  ) => void;
+  onDoorState?: (
+    num: number, lock: boolean, bars: boolean, board: boolean,
+    strapped: boolean, status: string,
+  ) => void;
+  onRadio?: (text: string) => void;
+}
+
+interface Pallet {
+  id: number;
+  group: THREE.Group;
+  kind: FreightKind;
+  weight: number;
+  height: number;
+  dimsIn: [number, number, number];
+  dest: number;
+  deck: boolean;
+  overweight: boolean;
+  scanned: boolean;
+  state: "staging" | "carried" | "resting" | "pending" | "loaded" | "rework" | "flipping" | "wrecked";
+  fragile: boolean;
+  fromTrap: boolean;
+  fromInbound: number | null; // inbound door num it was unloaded from
+  countedUnload: boolean;
+  hazmat: { un: string; cls: string; name: string; color: string } | null;
+  leaking: boolean;
+  strapped: boolean;
+  needsStrap: boolean;
+  strapWarned: boolean;
+  strapMesh: THREE.Group | null;
+  highlight: THREE.Group | null; // fork-entry glow frames
+  // carried-load support quality from the pick (offsets retained on forks)
+  support: { lat: number; depth: number; yawOff: number; lean: number; leanDir: number };
+  flip: { axis: "roll" | "pitch"; dir: number; ang: number; vel: number; vy: number; restAng: number; baseY: number } | null;
+}
+
+interface AiDriver {
+  rig: ForkliftRig;
+  name: string;
+  route: THREE.Vector3[];
+  leg: number;
+  pos: THREE.Vector3;
+  heading: number;
+  speed: number;
+  pauseT: number;
+  palletProp: THREE.Group;
+  carryingLeg: boolean;
+  claimDoor: number; // outbound door this AI has claimed (0 = none)
+  loadCooldown: number;
+  honkCd: number;
+}
+
+interface RemotePlayer {
+  name: string;
+  rig: ForkliftRig;
+  hostlerRig: HostlerRig;
+  walker: PersonRig;
+  character: string;
+  target: THREE.Vector3;
+  heading: number;
+  forkH: number;
+  mode: string;
+  palletProp: THREE.Group;
+  emoteSprite: THREE.Sprite;
+  emoteText: string;
+}
+
+const OPEN_DOORS = DOORS.filter((d) => d.open);
+// Door roles (inbound/trap/outbound) are randomized every shift —
+// see Game.doorRoles. INBOUND_DOORS/TRAP_DOOR are only the defaults
+// before the first roll.
+const WILL_CALL = 99; // dest code: customer pickup at the ramp
+// fork geometry (metres, truck-local): blade heel/tip ahead of truck centre
+const FORK_HEEL = 1.125;
+const FORK_TIP = 2.245;
+const FORK_OFFSET = 0.27; // fixed blade centre offset from centreline
+const SIDE_SHIFT_MAX = 0.11; // real side-shifter travel, ~4.3" each way
+// forkH is the blade underside's height above the floor under the truck.
+// The mast pivot sits 0.34m up, so carriage local y = forkH - 0.34 puts
+// the blades exactly forkH off the ground — fully lowered they scrape
+// the dock floor and line up with a skid's fork openings.
+const CARRIAGE_BASE_Y = -0.34;
+// pallet origin height when riding the blades: blade top (forkH + 0.045)
+// supports the underside of the deck boards (0.1225 above pallet origin)
+const CARRIED_Y_OFF = -0.078;
+const FORK_MIN_H = 0.005; // fully lowered: tips essentially on the floor
+const PALLET_W = 1.22;
+const PALLET_D = 1.02;
+const MAX_MPH = 8;
+const STAGING_SLOTS: Array<[number, number]> = [
+  [-30, 17], [-20, 18.5], [-6, 16.5], [6, 16.5], [20, 18.5],
+  [30, 17], [-25, 14.5], [15, 14.5], [25, 14.5], [-18, 15],
+  [18, 15], [0, 14],
+];
+const CAPACITY_LB = 5000;
+const SHIFT_SECONDS = 720; // 12-min shift (David: too short before)
+
+// Supervisor FedEx Brendon's bark lines. Each line has a pre-recorded
+// natural-voice clip in assets/barks/<category>-<index>.mp3.
+const BARKS = {
+  start: [
+    "Alright, listen up! Doors 22, 24 and 26 are live. Scan EVERYTHING before it goes on a trailer!",
+    "Cutoff is in six minutes and that freight ain't gonna load itself. Move!",
+  ],
+  speeding: [
+    "HEY! Five miles an hour on my dock! This ain't the interstate!",
+    "Slow that thing down before you kill somebody!",
+  ],
+  forksHigh: [
+    "Forks DOWN when you travel! Four to six inches, tilted back!",
+    "You carrying that load at eye level?! Lower it!",
+  ],
+  tiltFwd: [
+    "Tilt BACK when you travel! You're gonna dump that freight!",
+  ],
+  seatbelt: [
+    "SEATBELT! On! NOW! OSHA's watching even if I'm not!",
+  ],
+  goodLoad: [
+    "That's how it's done. Next one, let's go!",
+    "Loaded right, scanned right. More of that.",
+  ],
+  deck: [
+    "Deck freight goes ON THE BARS. Get off, build the deck, then load it up top.",
+    "Build that deck first. Bars AND a board. We don't crush freight on my dock!",
+  ],
+  scan: [
+    "Scanned and labeled. NOW it can go on the trailer.",
+  ],
+  tooFastScan: [
+    "Roll through my dimensioner, don't stop on it!",
+  ],
+  overweight: [
+    "That one's over capacity! Rework lane, NOW. Don't you dare load it.",
+    "Five thousand pounds max on that truck! Take it to rework!",
+  ],
+  rework: [
+    "Good call on the rework. That's how nobody gets hurt.",
+  ],
+  idle: [
+    "You on break already?! Freight's waiting!",
+    "I don't pay you to sightsee! MOVE!",
+  ],
+  pedestrian: [
+    "WATCH THE CROSSWALK! Horn! HORN!",
+  ],
+  collision: [
+    "HEY! That's company property you're smashing!",
+    "You hit it, you report it. And slow DOWN!",
+  ],
+  lock: [
+    "Dock lock engaged, chocks set. NOW you can enter that trailer.",
+  ],
+  noLock: [
+    "You entered that trailer without the dock lock?! Trailer creep kills people!",
+  ],
+  wrongDoor: [
+    "Wrong door! Read the label! That freight doesn't go there!",
+  ],
+  noScan: [
+    "No scan, no load! Back it out and run it through the dimensioner!",
+  ],
+  wrongLevel: [
+    "Wrong level! Deck freight on the deck, floor freight on the floor!",
+  ],
+  aiLoad: [
+    "See that? That's teamwork. Keep up!",
+  ],
+  timeWarn: [
+    "Two minutes to cutoff! Pick it up!",
+    "One minute! Load what's scanned and MOVE!",
+    "Thirty seconds! Go go go!",
+  ],
+  tip: [
+    "You're gonna tip that truck! Slow down and lower the load!",
+  ],
+  goal: [
+    "That's the last one! Trailers loaded, cutoff made. Fine work, all of you.",
+  ],
+  incident: [
+    "STOP. Everybody stop. Nobody move until safety gets here.",
+  ],
+  flip: [
+    "YOU FLIPPED IT! Square up to the skid and get BOTH forks under it!",
+    "That's a wrecked pallet! Center those forks before you lift!",
+  ],
+  sketchy: [
+    "That pick is crooked! Set it down and square up before you dump it!",
+  ],
+  forkHit: [
+    "You're stabbing the skid! Lower the forks and line up with the openings!",
+  ],
+  deckBuilt: [
+    "Deck's built. Bars and board. NOW load it up top.",
+  ],
+  onFoot: [
+    "Park it right. Forks down, brake set, THEN get off!",
+  ],
+  running: [
+    "NO RUNNING on my dock! Walk!",
+  ],
+  hazmat: [
+    "That's HAZMAT! Strap it to the rails before that trailer moves!",
+    "Segregation! Those classes don't ride together — move it!",
+  ],
+  hitBrendon: [
+    "OW! You just ran into ME?! That's a write-up, and I mean it this time!",
+    "HEY! Watch where you're driving! My back's already ruined, thanks!",
+    "You hit the SUPERVISOR?! Safety's gonna hear about this. All of it!",
+  ],
+};
+
+class DockAudio {
+  private ctx: AudioContext | null = null;
+  private engineOsc: OscillatorNode | null = null;
+  private engineGain: GainNode | null = null;
+  private hydGain: GainNode | null = null;
+  private ambGain: GainNode | null = null;
+  muted = false;
+
+  unlock() {
+    if (this.ctx) {
+      void this.ctx.resume();
+      return;
+    }
+    try {
+      this.ctx = new AudioContext();
+    } catch {
+      return;
+    }
+    const ctx = this.ctx;
+    // engine idle rumble
+    this.engineOsc = ctx.createOscillator();
+    this.engineOsc.type = "sawtooth";
+    this.engineOsc.frequency.value = 52;
+    const sub = ctx.createOscillator();
+    sub.type = "square";
+    sub.frequency.value = 26;
+    const filter = ctx.createBiquadFilter();
+    filter.type = "lowpass";
+    filter.frequency.value = 320;
+    this.engineGain = ctx.createGain();
+    this.engineGain.gain.value = 0.0;
+    this.engineOsc.connect(filter);
+    sub.connect(filter);
+    filter.connect(this.engineGain);
+    this.engineGain.connect(ctx.destination);
+    this.engineOsc.start();
+    sub.start();
+    // hydraulic whine (filtered noise)
+    const noise = ctx.createBufferSource();
+    const buf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+    noise.buffer = buf;
+    noise.loop = true;
+    const bp = ctx.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.value = 1400;
+    bp.Q.value = 6;
+    this.hydGain = ctx.createGain();
+    this.hydGain.gain.value = 0;
+    noise.connect(bp);
+    bp.connect(this.hydGain);
+    this.hydGain.connect(ctx.destination);
+    noise.start();
+    // ambient dock bed: low air-handling rumble under everything
+    const amb = ctx.createBufferSource();
+    amb.buffer = buf;
+    amb.loop = true;
+    amb.playbackRate.value = 0.37;
+    const lp = ctx.createBiquadFilter();
+    lp.type = "lowpass";
+    lp.frequency.value = 240;
+    const ambGain = ctx.createGain();
+    ambGain.gain.value = 0.016;
+    amb.connect(lp);
+    lp.connect(ambGain);
+    ambGain.connect(ctx.destination);
+    amb.start();
+    this.ambGain = ambGain;
+  }
+
+  setEngine(load: number, hydraulics: boolean) {
+    if (!this.ctx || !this.engineGain || !this.engineOsc || !this.hydGain) return;
+    const t = this.ctx.currentTime;
+    const target = this.muted ? 0 : 0.028 + load * 0.05;
+    this.engineGain.gain.setTargetAtTime(target, t, 0.08);
+    this.engineOsc.frequency.setTargetAtTime(52 + load * 46, t, 0.08);
+    this.hydGain.gain.setTargetAtTime(this.muted || !hydraulics ? 0 : 0.018, t, 0.05);
+    if (this.ambGain) {
+      this.ambGain.gain.setTargetAtTime(this.muted ? 0 : 0.016, t, 0.2);
+    }
+  }
+
+  tone(freq: number, dur: number, type: OscillatorType, gain = 0.08, when = 0) {
+    if (!this.ctx || this.muted) return;
+    const ctx = this.ctx;
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = type;
+    osc.frequency.value = freq;
+    const t0 = ctx.currentTime + when;
+    g.gain.setValueAtTime(gain, t0);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(g);
+    g.connect(ctx.destination);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.02);
+  }
+
+  horn() {
+    this.tone(392, 0.5, "square", 0.05);
+    this.tone(494, 0.5, "square", 0.05);
+  }
+  beep() {
+    this.tone(1250, 0.12, "sine", 0.07);
+  }
+  scanDone() {
+    this.tone(880, 0.1, "sine", 0.07);
+    this.tone(1318, 0.16, "sine", 0.07, 0.1);
+  }
+  reverseBeep() {
+    this.tone(1560, 0.09, "square", 0.028);
+  }
+  thud(big: boolean) {
+    this.tone(big ? 58 : 84, big ? 0.4 : 0.22, "sine", big ? 0.22 : 0.12);
+    this.tone(140, 0.12, "triangle", 0.06);
+  }
+  clank() {
+    this.tone(620, 0.14, "triangle", 0.07);
+    this.tone(930, 0.1, "triangle", 0.05, 0.03);
+  }
+  lockClunk() {
+    this.thud(false);
+    this.clank();
+  }
+  airBrake() {
+    // parking-brake hiss: filtered noise burst
+    if (!this.ctx || this.muted) return;
+    const ctx = this.ctx;
+    const src = ctx.createBufferSource();
+    const buf = ctx.createBuffer(1, ctx.sampleRate * 0.7, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+    src.buffer = buf;
+    const hp = ctx.createBiquadFilter();
+    hp.type = "highpass";
+    hp.frequency.value = 2400;
+    const g = ctx.createGain();
+    const t0 = ctx.currentTime;
+    g.gain.setValueAtTime(0.09, t0);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.65);
+    src.connect(hp);
+    hp.connect(g);
+    g.connect(ctx.destination);
+    src.start();
+  }
+  distantDock() {
+    // far-off dock sounds: a clank, a beeper, a door rumble
+    const r = Math.random();
+    if (r < 0.4) { this.tone(480, 0.1, "triangle", 0.018); this.tone(720, 0.08, "triangle", 0.012, 0.05); }
+    else if (r < 0.7) { this.tone(1180, 0.07, "sine", 0.014); this.tone(1180, 0.07, "sine", 0.014, 0.16); }
+    else this.tone(72, 0.5, "sine", 0.03);
+  }
+  fanfare() {
+    [523, 659, 784, 1047].forEach((f, i) =>
+      this.tone(f, 0.32, "triangle", 0.09, i * 0.13));
+  }
+  crank() {
+    for (let i = 0; i < 6; i++) this.tone(340 + i * 60, 0.07, "square", 0.035, i * 0.11);
+  }
+}
+
+export class Game {
+  touch = { drive: 0, steer: 0, fork: 0, tilt: 0, side: 0 };
+  private renderer: THREE.WebGLRenderer;
+  private scene = new THREE.Scene();
+  private camera: THREE.PerspectiveCamera;
+  private warehouse: WarehouseRig;
+  private player: ForkliftRig;
+  private supervisor: PersonRig;
+  private jonSupervisor: PersonRig | null = null;
+  private supIsJon = false;
+  private activeSup(): PersonRig {
+    return this.supIsJon && this.jonSupervisor
+      ? this.jonSupervisor : this.supervisor;
+  }
+  private pedestrian: PersonRig;
+  private walker: PersonRig; // the player on foot
+  private carriedBoard: THREE.Group;
+  private carriedBars: THREE.Group;
+  private audio = new DockAudio();
+  private events: GameEvents;
+  private keys = new Set<string>();
+  private raf = 0;
+  private lastT = performance.now();
+  private lastRenderT = 0;
+  private softwareGL = false;
+  private disposed = false;
+  private elapsed = 0;
+
+  // player state
+  private pos = new THREE.Vector3(0, 0, 13.5);
+  private heading = Math.PI;
+  private speed = 0;
+  private steer = 0;
+  private forkH = 0.06;
+  private sideShift = 0; // carriage lateral offset, +right
+  private pickSideShift = 0;
+  private tilt = 0.06; // radians, + = back
+  private seatbelt = true;
+  private cameraMode = 0; // 0 chase, 1 high, 2 cab, 3 terminal overhead
+  private camPos = new THREE.Vector3(8, 5, 24);
+  private tipRoll = 0;
+  // player-adjustable camera: drag to orbit, wheel/pinch to zoom
+  private camYaw = 0; // offset from behind-the-truck, radians
+  private camPitch = 0.42; // elevation angle
+  private camDist = 9.5;
+  private camDrag: { id: number; x: number; y: number } | null = null;
+  private camDragButton = 0;
+  // right-click drag adjusts the angle WITHIN the skid-focus view
+  private focusYaw = 0;
+  private focusPitch = 0;
+  private alignedToastDone = false;
+  // auto first-person at full fork engagement (David's ask): swap to
+  // Noah's eye view with fork tips just barely visible, swap back on
+  // withdrawal; manual camera input overrides for that pick
+  private autoFp = true;
+  private autoFpActive = false;
+  private autoFpOverride = false;
+  // ghost mast in operator view (David: "make it slightly invisible
+  // so you can see what you're doing") — cloned materials, player only
+  private mastGhost = true;
+  private reverseLook = true; // auto look-back camera while reversing
+  private reverseBlend = 0;
+  private reverseOverride = false;
+  // semi camera state (separate from forklift reverse look-back)
+  private hostlerCamHeading = -Math.PI / 2;
+  private backingBlend = 0;
+  private coupleBlend = 0;
+  private hostlerManualT = 0; // drag/arrow override timer
+  private mastOpacity = 1;
+  private playerTag: THREE.Sprite | null = null;
+  private mastMats: Array<{ mat: THREE.MeshStandardMaterial; factor: number }> = [];
+  private camLook = new THREE.Vector3(0, 1.2, 0);
+  // mouse hydraulics (David): hold LMB + wheel = lift/lower,
+  // hold RMB + wheel = tilt back/forward; wheel alone zooms.
+  private mouseBtns = new Set<number>();
+  private pendingFork = 0; // metres of fork travel queued by wheel
+  private pendingTilt = 0; // radians of tilt queued by wheel
+  private mouseForkDir = 0; // recent wheel-lift direction (pick/set-down)
+  private mouseForkDirT = 0;
+  private hydraulicHold = false; // wheel used this hold: drag won't orbit
+  private camPinch = 0;
+  private binds: Keybinds = { ...DEFAULT_BINDS };
+  // on-foot mode
+  private mode: "drive" | "foot" = "drive";
+  private footPos = new THREE.Vector3();
+  private footHeading = 0;
+  private footPhase = 0;
+  private footSpeed = 0;
+  private carryingBoardFor: number | null = null; // door num
+  private carryingBarsFor: number | null = null; // door num
+  private carryingStrapFor: number | null = null; // door num
+  private hazmatSecured = 0;
+  private runWarnT = 0;
+
+  // shift state
+  private running = false;
+  private ended: HudState["ended"] = "";
+  private timeLeft = SHIFT_SECONDS;
+  private safety = 100;
+  private violations = 0;
+  private damage = 0;
+  private myLoads = 0;
+  private unloaded = 0;
+  private sorted = 0;
+  private inboundTimers = new Map<number, number>();
+  private score = 0;
+  private pallets: Pallet[] = [];
+  private palletSeq = 0;
+  private carrying: Pallet | null = null;
+  private pending: Pallet | null = null;
+  private doorState = new Map<number, {
+    lock: boolean; bars: boolean; board: boolean;
+    barList: Array<{ zOff: number; height: number }>;
+    deckY: number; deckZ: number;
+  }>();
+  private deckSlotIdx = 2; // chosen E-track height slot while carrying bars
+  private ais: AiDriver[] = [];
+  private remotes = new Map<string, RemotePlayer>();
+  private gameMode: "dock" | "hostler" = "dock";
+  characterId = "noah";
+  private hostlerName(): string {
+    return CHARACTER_NAMES[this.characterId] ?? "David";
+  }
+  private previewSpin = 0; // character preview rotation (menu)
+  private previewPhase = 0;
+  private claimCheck: ((key: string) => boolean) | null = null;
+  private doorStatus = new Map<number, string>();
+  private stats = { flips: 0, decks: 0, straps: 0, scans: 0 };
+  private hostlerRig!: HostlerRig;
+  private aiHostlerRig!: HostlerRig;
+  private aiHostlerOn = false;
+  private aiHostlerState = { x: -22, z: -40, heading: -Math.PI / 2, speed: 0, leg: 0, pauseT: 3, t: 0 };
+  private yardTrailers: YardTrailer[] = [];
+  private hostler = {
+    x: -6, z: -52, heading: Math.PI / 2, speed: 0, steer: 0,
+    coupled: null as YardTrailer | null, onFoot: false,
+    moves: 0, pullUps: 0, square: 0, damage: 0, jobIdx: 0, lastDir: 0,
+    beepT: 0, crashCd: 0, prevSpeed: 0, gear: 0, rpm: 900,
+  };
+  private spotGuide: THREE.Group | null = null;
+  private destBeacon: THREE.Group | null = null;
+  private rearGuides: THREE.Mesh[] = [];
+  private hostlerJobs: Array<{
+    trailer: number; toLabel: string; x: number; z: number;
+    heading: number; kind: "spot" | "pull";
+  }> = [];
+  private marker: THREE.Group;
+  private barkText: HudState["bark"] = null;
+  private toast: HudState["toast"] = null;
+  private barkCd = 0;
+  private lastHornAt = -99;
+  // honk scatter: people in the truck's path step aside (David)
+  private honkScatter: Array<{
+    get: () => { x: number; z: number };
+    set: (x: number, z: number) => void;
+    rig: PersonRig; vx: number; vz: number; t: number; phase: number;
+  }> = [];
+  private idleT = 0;
+  private forkWarnT = 0;
+  private beltWarnT = 0;
+  private violationCd = new Map<string, number>();
+  private scanT = 0;
+  private scanCd = 0;
+  private action: {
+    kind: "lock" | "bars" | "board" | "pickBoard" | "pickBars"
+      | "removeBoard" | "removeBars" | "pickStrap" | "strap" | "unstrap";
+    door: DoorRig; t: number; dur: number; palletId?: number;
+  } | null = null;
+  private forkHitCd = 0;
+  private nudgeCd = 0;
+  private countdown = 0;
+  private spawnSlot = 0;
+  // Cross-dock (David): INBOUND + trap on the north 20s side,
+  // OUTBOUND loading into the other side's doors — south 43/45/47.
+  // Which north doors are inbound/trap randomizes every shift; the
+  // rest of the north row sits closed. South is always outbound.
+  private doorRoles: Map<number, "inbound" | "outbound" | "trap" | "closed"> =
+    new Map(DOORS.map((d) => [d.num,
+      d.side === "south" ? "outbound"
+        : d.num === 21 || d.num === 25 ? "inbound"
+        : d.num === TRAP_DOOR ? "trap" : "closed"] as const));
+  private isInbound(num: number) { return this.doorRoles.get(num) === "inbound"; }
+  private isTrap(num: number) { return this.doorRoles.get(num) === "trap"; }
+  private trapDoorNum() {
+    return DOORS.find((d) => this.isTrap(d.num))?.num ?? TRAP_DOOR;
+  }
+  private inboundDoors() {
+    return DOORS.filter((d) => this.isInbound(d.num)).map((d) => d.num);
+  }
+  private destDoors() {
+    return DOORS.filter((d) => this.doorRoles.get(d.num) === "outbound");
+  }
+  private rollDoorRoles() {
+    const north = DOORS.filter((d) => d.side === "north")
+      .sort(() => rnd() - 0.5);
+    this.doorRoles.clear();
+    north.forEach((d, i) => {
+      this.doorRoles.set(d.num,
+        i === 0 ? "trap" : i <= 2 ? "inbound" : "closed");
+    });
+    for (const d of DOORS) {
+      if (d.side === "south") this.doorRoles.set(d.num, "outbound");
+    }
+    for (const rig of this.warehouse.doors) {
+      const role = this.doorRoles.get(rig.def.num);
+      rig.roleSigns.inbound.visible = role === "inbound";
+      rig.roleSigns.outbound.visible = role === "outbound";
+      rig.roleSigns.trap.visible = role === "trap";
+    }
+    // AI teammates claim outbound doors (see assignAiDoors)
+    for (const ai of this.ais) ai.claimDoor = 0;
+    this.assignAiDoors(true);
+  }
+  private doorPlanText(): string {
+    const inn = this.inboundDoors().join(" + ");
+    const out = this.destDoors().map((d) => d.num).join(", ");
+    return `INBOUND Doors ${inn} + trap ${this.trapDoorNum()} (north side) → cross the dock → OUTBOUND Doors ${out} (south side)`;
+  }
+  /** Door whose trailer contains a point, either side. */
+  private trailerDoorAt(px: number, pz: number): DoorDef | undefined {
+    return DOORS.find((d) => d.open &&
+      Math.abs(px - d.x) < TRAILER.width / 2 + 0.2 &&
+      (pz - doorWallZ(d)) * doorDir(d) > -0.2 &&
+      (pz - doorWallZ(d)) * doorDir(d) < TRAILER.depth);
+  }
+  private loadShift = 0; // accumulated instability of a crooked pick
+  private customer: {
+    rig: CustomerRig; person: PersonRig;
+    state: "arriving" | "waiting" | "loaded" | "leaving";
+    z: number; waitT: number; loadedPallet: Pallet | null;
+  } | null = null;
+  private customerTimer = 18; // first customer shortly into the shift
+  private customerSeq = 0;
+  private hudT = 0;
+  private fpsEma = 60;
+  private lastDrawCalls = 0;
+  private lastTris = 0;
+  private qualityStep = 0;
+  private qualityT = 0;
+  private qualityLabel = "High";
+  private dust: THREE.Points | null = null;
+  private ambientT = 6;
+  private reverseBeepT = 0;
+  private pedState = { active: false, t: 14, x: -9, dir: 1, phase: 0 };
+  private supState = {
+    x: -8, z: -20.5, dir: 1, phase: 0, pointT: 0,
+    mode: "patrol" as "patrol" | "stumble" | "vape" | "storm",
+    t: 0, vx: 0, vz: 0, hits: 0, hitCd: 0,
+  };
+  private bryant: PersonRig;
+  private bryantState = {
+    x: -18, z: 15.2, dir: 1, phase: 0, pauseT: 0, workT: 0, bumpCd: 0,
+    targetX: 18, label: "working the staging lanes",
+  };
+  private chantelle: PersonRig;
+  private chantelleCig: THREE.Group;
+  private chantelleSmoke: THREE.Group;
+  private chantelleState = {
+    mode: "stand" as "stand" | "toSmoke" | "smoke" | "return",
+    t: 14, leg: 0, x: CHANTELLE_HOME.x, z: CHANTELLE_HOME.z,
+    heading: Math.PI, phase: 0, bumpCd: 0, sidestepT: 0,
+    label: "at the dock stand",
+  };
+  private jon: PersonRig | null = null;
+  private jonState = {
+    x: 8, z: -8, phase: 0, celebrateT: 0, spinT: 0, outfit: "",
+    banner: null as { text: string; id: number } | null, bumpCd: 0,
+  };
+  private supVape: THREE.Group;
+  private supClipboard!: THREE.Group;
+  private supLabel!: THREE.Sprite;
+  private supCloud: THREE.Group;
+  private timeWarned = new Set<number>();
+  private tipT = 0;
+  private tipRisk = 0;
+  private officeVisited = false;
+  private respawnQueue: number[] = [];
+
+  constructor(canvas: HTMLCanvasElement, events: GameEvents) {
+    this.events = events;
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: "high-performance" });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+    // Software GL (audit VMs, old laptops) saturates the main thread
+    // rendering this scene at full res with shadows — detect it and
+    // drop shadows + internal resolution so the page stays responsive.
+    try {
+      const gl = this.renderer.getContext();
+      const ext = gl.getExtension("WEBGL_debug_renderer_info");
+      const name = ext
+        ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL))
+        : "";
+      this.softwareGL = /swiftshader|llvmpipe|software|angle \(google/i.test(name);
+    } catch { this.softwareGL = false; }
+    this.renderer.shadowMap.enabled = !this.softwareGL;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.12;
+    this.scene.background = new THREE.Color(0x14171c);
+    this.scene.fog = new THREE.Fog(0x14171c, 75, 360);
+    this.camera = new THREE.PerspectiveCamera(56, 1, 0.1, 650);
+
+    const pmrem = new THREE.PMREMGenerator(this.renderer);
+    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environmentIntensity = 0.35;
+
+    // lights
+    this.scene.add(new THREE.HemisphereLight(0xdfe8f2, 0x4a4238, 1.05));
+    const key = new THREE.DirectionalLight(0xfff1da, 2.2);
+    key.position.set(18, 26, 10);
+    key.castShadow = true;
+    key.shadow.mapSize.set(1024, 1024);
+    key.shadow.camera.left = -46;
+    key.shadow.camera.right = 46;
+    key.shadow.camera.top = 34;
+    key.shadow.camera.bottom = -34;
+    key.shadow.camera.far = 80;
+    key.shadow.bias = -0.0004;
+    this.scene.add(key);
+    const fill = new THREE.DirectionalLight(0xbfd4ea, 0.5);
+    fill.position.set(-24, 18, -14);
+    this.scene.add(fill);
+    // (No hall point lights: hemisphere + key/fill carry the interior, and
+    // the only point light in the scene is the player's beacon.)
+
+    this.warehouse = buildWarehouse();
+    { // dock dust motes drifting in the light — one Points draw call
+      const N = 420;
+      const pos = new Float32Array(N * 3);
+      for (let i = 0; i < N; i++) {
+        pos[i * 3] = (Math.random() - 0.5) * 110;
+        pos[i * 3 + 1] = 0.4 + Math.random() * 5.2;
+        pos[i * 3 + 2] = -24 + Math.random() * 50;
+      }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+      this.dust = new THREE.Points(geo, new THREE.PointsMaterial({
+        color: 0xffe6c4, size: 0.045, transparent: true, opacity: 0.35,
+        depthWrite: false,
+      }));
+      this.scene.add(this.dust);
+    }
+    // static architecture receives shadows but doesn't cast them: keeps the
+    // shadow pass to trucks, freight and people (fast on phone GPUs too)
+    this.warehouse.group.traverse((o) => {
+      if (o instanceof THREE.Mesh) o.castShadow = false;
+    });
+    this.scene.add(this.warehouse.group);
+    for (const d of this.warehouse.doors) {
+      // the trap trailer is already spotted, locked and chocked
+      this.doorState.set(d.def.num, {
+        lock: this.isTrap(d.def.num), bars: false, board: false,
+        barList: [], deckY: TRAILER.deckY, deckZ: doorTrailerZ(d.def, 3.4),
+      });
+    }
+
+    this.player = buildForklift(MAT.yellowPaint, "114", NOAH_LOOK);
+    this.scene.add(this.player.group);
+    // clone mast/carriage/backrest/fork materials so ghosting the mast
+    // in operator view never touches shared MAT materials elsewhere.
+    // Fork blades stay more opaque (factor 0.65) so tips read clearly.
+    this.player.mast.traverse((o) => {
+      if (!(o instanceof THREE.Mesh)) return;
+      const isFork = o.geometry instanceof THREE.ExtrudeGeometry ||
+        ((o.material as THREE.MeshStandardMaterial).color?.getHex() === 0xffd21f);
+      const clone = (m: THREE.Material) => {
+        const c = (m as THREE.MeshStandardMaterial).clone();
+        this.mastMats.push({ mat: c, factor: isFork ? 0.95 : 0.05 });
+        return c;
+      };
+      o.material = Array.isArray(o.material)
+        ? o.material.map(clone)
+        : clone(o.material);
+    });
+    const noahLabel = nameSprite("NOAH", "#ffd27f");
+    noahLabel.position.y = 2.85;
+    this.player.group.add(noahLabel);
+    this.playerTag = noahLabel;
+
+    // FedEx Brendon (David's reference photo): young, skinny, white,
+    // long wavy dirty-blond hair past the shoulders with volume,
+    // clean-shaven with light chin scruff — in FedEx supervisor
+    // clothes: purple shirt, orange vest, radio, clipboard, badge.
+    this.supervisor = buildPerson({
+      vest: 0xff6200, skin: 0xf3cdaa, hat: "none",
+      shirt: 0x4d148c, pants: 0x2b2e33, build: "skinny",
+      hairColor: 0xa87f4e, hairStyle: "long", hairLength: 0.55,
+      beardColor: 0x8a6a42, beardLength: 0.025,
+      gloves: 0x2b2e33, shoes: 0x1c1d20,
+    });
+    // his vape (only out when he's furious) + the cloud he rips
+    this.supVape = new THREE.Group();
+    this.supVape.add(box(0.045, 0.16, 0.045,
+      new THREE.MeshStandardMaterial({ color: 0x22242a, roughness: 0.4, metalness: 0.6 }),
+      0, -0.68, -0.06));
+    this.supVape.add(box(0.03, 0.05, 0.03, MAT.chrome, 0, -0.58, -0.06));
+    this.supVape.visible = false;
+    this.supervisor.armR.add(this.supVape);
+    this.supCloud = new THREE.Group();
+    const cloudMat = new THREE.MeshStandardMaterial({
+      color: 0xf2f4f6, transparent: true, opacity: 0.55, roughness: 1,
+    });
+    for (let i = 0; i < 7; i++) {
+      const puff = new THREE.Mesh(
+        new THREE.SphereGeometry(0.13 + (i % 3) * 0.05, 12, 10), cloudMat,
+      );
+      puff.position.set((i % 3 - 1) * 0.16, i * 0.09, -0.3 - i * 0.11);
+      this.supCloud.add(puff);
+    }
+    this.supCloud.position.set(0, 1.62, 0);
+    this.supCloud.visible = false;
+    this.supervisor.group.add(this.supCloud);
+    const clipboard = new THREE.Group();
+    clipboard.position.set(-0.02, -0.72, -0.07);
+    clipboard.rotation.x = -0.35;
+    clipboard.add(box(0.27, 0.38, 0.02, MAT.woodDark, 0, 0, 0));
+    clipboard.add(box(0.23, 0.32, 0.008, MAT.whitePaint, 0, -0.01, -0.016));
+    clipboard.add(box(0.12, 0.04, 0.03, MAT.chrome, 0, 0.19, -0.01));
+    for (let i = 0; i < 5; i++) {
+      clipboard.add(box(0.18, 0.012, 0.004, MAT.darkSteel, 0, 0.09 - i * 0.055, -0.022));
+    }
+    this.supClipboard = clipboard;
+    this.supervisor.armL.add(clipboard);
+    const supRadio = rbox(0.08, 0.17, 0.05, MAT.blackPlastic, 0.12, 0.5, -0.155, 0.015);
+    this.supervisor.torso.add(supRadio);
+    this.supervisor.torso.add(cyl(0.007, 0.01, 0.2, MAT.blackPlastic, 0.1, 0.68, -0.155, 8));
+    const supLabel = nameSprite("FEDEX BRENDON", "#ffb020");
+    supLabel.position.y = 2.15;
+    this.supLabel = supLabel;
+    this.supervisor.group.add(supLabel);
+    this.supervisor.group.position.set(-8, 0, -20.5);
+    this.scene.add(this.supervisor.group);
+    void buildBrendonRig().then((rig) => {
+      if (this.disposed) return;
+      rig.group.position.copy(this.supervisor.group.position);
+      rig.group.rotation.copy(this.supervisor.group.rotation);
+      this.supVape.position.set(0.01, 0.26, 0.01);
+      rig.armR.add(this.supVape);
+      this.supClipboard.position.set(0.01, -0.5, -0.06);
+      rig.armL.add(this.supClipboard);
+      rig.group.add(this.supCloud);
+      rig.group.add(this.supLabel);
+      const radio = rbox(0.08, 0.17, 0.05, MAT.blackPlastic, 0.12, 0.5, -0.155, 0.015);
+      rig.torso.add(radio);
+      rig.torso.add(cyl(0.007, 0.01, 0.2, MAT.blackPlastic, 0.1, 0.68, -0.155, 8));
+      this.scene.remove(this.supervisor.group);
+      this.supervisor = rig;
+      this.scene.add(rig.group);
+    }).catch(() => { /* keep procedural Brendon */ });
+
+    this.pedestrian = buildPerson({
+      vest: 0xd7e021, skin: 0xe0b08a, hat: "hard", shirt: 0x595959,
+      hairColor: 0x2a1a12, hairStyle: "short", gloves: 0x6e5638,
+    });
+    this.pedestrian.group.visible = false;
+    this.scene.add(this.pedestrian.group);
+
+    // Noah on foot: same heavy build, long brown hair + beard as seated
+    this.walker = buildPerson({ ...NOAH_LOOK, badge: true });
+    const walkerLabel = nameSprite("NOAH", "#ffd27f");
+    walkerLabel.position.y = 2.25;
+    this.walker.group.add(walkerLabel);
+    this.walker.group.visible = false;
+    this.scene.add(this.walker.group);
+
+    // Bryant: dockhand who looks homeless — scruffy beard, messy hair
+    // under a beanie, layered worn clothes, tired eyes, beat-up boots,
+    // Bud Light in hand — still in his vest, working the staging lanes.
+    this.bryant = buildPerson({
+      vest: 0xd7e021, skin: 0xd9a678, hat: "beanie", hatColor: 0x4a4238,
+      shirt: 0x5a5148, pants: 0x3a3a34, build: "normal",
+      hairColor: 0x3a2a1a, hairStyle: "messy",
+      beardColor: 0x3a2a1a, beardLength: 0.2, beardScruffy: true,
+      tired: true, worn: true, hoodie: true, budLight: true,
+      gloves: 0x7a5c3a, shoes: 0x3a2e22,
+    });
+    const bryantLabel = nameSprite("BRYANT", "#c9e88a");
+    bryantLabel.position.y = 2.2;
+    this.bryant.group.add(bryantLabel);
+    this.bryant.group.position.set(this.bryantState.x, 0, this.bryantState.z);
+    this.scene.add(this.bryant.group);
+
+    // Chantelle: white, black hair, manager clothes + vest + badge.
+    // Home is the center dock stand; she slips out to the ramp to smoke.
+    this.chantelle = buildPerson({
+      vest: 0xff6200, skin: 0xf2cdb2, hat: "none",
+      shirt: 0xf2f0ea, pants: 0x23262b, build: "normal", female: true,
+      hairColor: 0x14100e, hairStyle: "long", hairLength: 0.38,
+      badge: true, shoes: 0x2b2e33,
+    });
+    const chantelleLabel = nameSprite("CHANTELLE", "#ffb3d9");
+    chantelleLabel.position.y = 2.2;
+    this.chantelle.group.add(chantelleLabel);
+    // clipboard in her left hand, cigarette in her right (out when smoking)
+    const chClip = box(0.26, 0.36, 0.025, MAT.woodDark, -0.045, -0.78, -0.08);
+    chClip.rotation.x = -0.3;
+    this.chantelle.armL.add(chClip);
+    this.chantelleCig = new THREE.Group();
+    this.chantelleCig.position.set(0.045, -0.72, -0.06);
+    const cig = cyl(0.008, 0.008, 0.09, MAT.whitePaint, 0, 0, -0.04, 8);
+    cig.rotation.x = Math.PI / 2;
+    this.chantelleCig.add(cig);
+    this.chantelleCig.add(ball(0.011, mat(0xff6200, 0.4), 0, 0, -0.09));
+    this.chantelleCig.visible = false;
+    this.chantelle.armR.add(this.chantelleCig);
+    this.chantelleSmoke = new THREE.Group();
+    const smokeMat = new THREE.MeshStandardMaterial({
+      color: 0xe8ecef, transparent: true, opacity: 0.42, roughness: 1,
+    });
+    for (let i = 0; i < 6; i++) {
+      const puff = ball(0.07 + (i % 3) * 0.03, smokeMat,
+        (i % 3 - 1) * 0.09, i * 0.11, -0.12 - i * 0.05);
+      puff.castShadow = false;
+      this.chantelleSmoke.add(puff);
+    }
+    this.chantelleSmoke.position.set(0, 1.68, 0);
+    this.chantelleSmoke.visible = false;
+    this.chantelle.group.add(this.chantelleSmoke);
+    this.chantelle.group.position.set(
+      CHANTELLE_HOME.x, DOCK_STAND.platformY, CHANTELLE_HOME.z,
+    );
+    this.chantelle.group.rotation.y = Math.PI;
+    this.scene.add(this.chantelle.group);
+    // deck board carried on the shoulder while on foot
+    this.carriedBoard = new THREE.Group();
+    const boardMesh = box(1.15, 0.045, 2.3, MAT.wood, 0, 0, 0);
+    this.carriedBoard.add(boardMesh);
+    this.carriedBoard.add(box(1.15, 0.05, 0.1, MAT.woodDark, 0, -0.04, 0));
+    this.carriedBoard.visible = false;
+    this.scene.add(this.carriedBoard);
+    // decking bars carried on the shoulder while on foot
+    this.carriedBars = new THREE.Group();
+    const barMat = new THREE.MeshStandardMaterial({
+      color: 0xc7ccd1, roughness: 0.35, metalness: 0.85,
+    });
+    for (const bx of [-0.14, 0.14]) {
+      this.carriedBars.add(box(0.1, 0.13, 2.42, barMat, bx, 0, 0));
+      for (const ez of [-1.16, 1.16]) {
+        this.carriedBars.add(box(0.16, 0.2, 0.12, MAT.darkSteel, bx, 0, ez));
+      }
+    }
+    this.carriedBars.visible = false;
+    this.scene.add(this.carriedBars);
+
+    // objective marker: floating chevron + ground ring
+    this.marker = new THREE.Group();
+    const chev = new THREE.Mesh(
+      new THREE.ConeGeometry(0.42, 0.8, 4),
+      new THREE.MeshStandardMaterial({
+        color: 0xff6200, emissive: 0xff6200, emissiveIntensity: 1.1, roughness: 0.4,
+      }),
+    );
+    chev.rotation.x = Math.PI;
+    chev.rotation.y = Math.PI / 4;
+    chev.position.y = 3.1;
+    chev.name = "chev";
+    this.marker.add(chev);
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(0.95, 1.12, 40),
+      new THREE.MeshBasicMaterial({
+        color: 0xff6200, transparent: true, opacity: 0.75,
+        side: THREE.DoubleSide, depthWrite: false,
+      }),
+    );
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = 0.03;
+    this.marker.add(ring);
+    this.scene.add(this.marker);
+
+    this.setupAi();
+    this.setupHostler();
+    this.resetWorld();
+    this.resize();
+    window.addEventListener("resize", this.resize);
+    window.addEventListener("keydown", this.onKeyDown);
+    window.addEventListener("keyup", this.onKeyUp);
+    canvas.addEventListener("pointerdown", this.onCamDown);
+    canvas.addEventListener("pointermove", this.onCamMove);
+    canvas.addEventListener("pointerup", this.onCamUp);
+    canvas.addEventListener("pointercancel", this.onCamUp);
+    canvas.addEventListener("wheel", this.onCamWheel, { passive: false });
+    canvas.addEventListener("contextmenu", this.onContextMenu);
+    this.buildJon();
+    this.loop();
+  }
+
+  private resize = () => {
+    const canvas = this.renderer.domElement;
+    const parent = canvas.parentElement;
+    const w = parent?.clientWidth ?? window.innerWidth;
+    const h = parent?.clientHeight ?? window.innerHeight;
+    const maxW = this.softwareGL ? 640 : 1440;
+    const maxH = this.softwareGL ? 400 : 900;
+    const scale = Math.min(1, maxW / Math.max(1, w), maxH / Math.max(1, h));
+    this.renderer.setSize(
+      Math.max(320, Math.round(w * scale)),
+      Math.max(240, Math.round(h * scale)), false,
+    );
+    this.camera.aspect = w / Math.max(1, h);
+    this.camera.updateProjectionMatrix();
+  };
+
+  dispose() {
+    this.disposed = true;
+    cancelAnimationFrame(this.raf);
+    window.removeEventListener("resize", this.resize);
+    window.removeEventListener("keydown", this.onKeyDown);
+    window.removeEventListener("keyup", this.onKeyUp);
+    const canvas = this.renderer.domElement;
+    canvas.removeEventListener("pointerdown", this.onCamDown);
+    canvas.removeEventListener("pointermove", this.onCamMove);
+    canvas.removeEventListener("pointerup", this.onCamUp);
+    canvas.removeEventListener("pointercancel", this.onCamUp);
+    canvas.removeEventListener("wheel", this.onCamWheel);
+    canvas.removeEventListener("contextmenu", this.onContextMenu);
+    this.renderer.dispose();
+  }
+
+  private onKeyDown = (e: KeyboardEvent) => {
+    const k = e.key.toLowerCase();
+    const bound = Object.values(this.binds);
+    if (["arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(k) ||
+        bound.includes(k)) {
+      e.preventDefault();
+    }
+    if (e.repeat) return;
+    this.keys.add(k);
+    if (k === "h" && this.mode === "drive") this.horn();
+    if (k === "c") this.toggleCamera();
+    if (k === "v") this.resetCamera();
+    if (k === "b" && this.mode === "drive") this.toggleSeatbelt();
+    if (this.mode === "foot" && this.carryingBarsFor !== null &&
+        (k === this.binds.liftUp || k === this.binds.liftDown)) {
+      this.adjustDeckSlot(k === this.binds.liftUp ? 1 : -1);
+    }
+    if (k === this.binds.mount) this.toggleMount();
+    if (k === " " || k === "enter") this.pressAction();
+  };
+  private onKeyUp = (e: KeyboardEvent) => {
+    this.keys.delete(e.key.toLowerCase());
+  };
+
+  // ------------------------------------------------------------ public API
+  unlockAudio() {
+    this.audio.unlock();
+  }
+  setMuted(m: boolean) {
+    this.audio.muted = m;
+  }
+  horn() {
+    this.audio.unlock();
+    this.audio.horn();
+    this.lastHornAt = this.elapsed;
+    // honking moves people (David): anyone in the path ahead (or
+    // close beside the truck) steps clear of the travel lane
+    if (!this.running || this.mode === "foot") return;
+    const fwd = this.forward();
+    const right = { x: Math.cos(this.heading), z: -Math.sin(this.heading) };
+    const people: Array<{
+      get: () => { x: number; z: number };
+      set: (x: number, z: number) => void;
+      rig: PersonRig; ok: boolean;
+    }> = [
+      { get: () => this.supState, rig: this.activeSup(), ok: true,
+        set: (x, z) => { this.supState.x = x; this.supState.z = z; } },
+      { get: () => this.bryantState, rig: this.bryant,
+        ok: this.bryant.group.visible,
+        set: (x, z) => { this.bryantState.x = x; this.bryantState.z = z; } },
+      { get: () => this.chantelleState, rig: this.chantelle,
+        ok: this.chantelleState.mode === "toSmoke" ||
+          this.chantelleState.mode === "return",
+        set: (x, z) => { this.chantelleState.x = x; this.chantelleState.z = z; } },
+      { get: () => this.jonState, rig: this.jon as PersonRig,
+        ok: !!this.jon && this.jon.group.visible && !this.supIsJon,
+        set: (x, z) => { this.jonState.x = x; this.jonState.z = z; } },
+      { get: () => ({ x: this.pedState.x, z: 12.4 }), rig: this.pedestrian,
+        ok: this.pedState.active,
+        set: (x) => { this.pedState.x = x; } },
+    ];
+    let moved = 0;
+    for (const person of people) {
+      if (!person.ok || !person.rig) continue;
+      const at = person.get();
+      const relX = at.x - this.pos.x;
+      const relZ = at.z - this.pos.z;
+      const ahead = relX * fwd.x + relZ * fwd.y;
+      const lateral = relX * right.x + relZ * right.z;
+      const dist = Math.hypot(relX, relZ);
+      const inPath = (ahead > 0.5 && ahead < 10 && Math.abs(lateral) < 2.6) ||
+        dist < 3.4;
+      if (!inPath) continue;
+      const side = Math.abs(lateral) > 0.25 ? Math.sign(lateral)
+        : (rnd() < 0.5 ? -1 : 1);
+      const vx = right.x * side * 1.9 + fwd.x * 0.35;
+      const vz = right.z * side * 1.9 + fwd.y * 0.35;
+      this.honkScatter = this.honkScatter.filter((e) => e.rig !== person.rig);
+      this.honkScatter.push({
+        get: person.get, set: person.set, rig: person.rig,
+        vx, vz, t: 1.15, phase: rnd() * 6,
+      });
+      moved += 1;
+    }
+    // AI lifts in the way hold up and let you through
+    for (const ai of this.ais.slice(0, this.aiCount)) {
+      const relX = ai.pos.x - this.pos.x;
+      const relZ = ai.pos.z - this.pos.z;
+      const ahead = relX * fwd.x + relZ * fwd.y;
+      const lateral = relX * right.x + relZ * right.z;
+      if (ahead > 0 && ahead < 9 && Math.abs(lateral) < 3) {
+        ai.pauseT = Math.max(ai.pauseT, 1.4);
+        moved += 1;
+      }
+    }
+    if (moved > 0) {
+      this.showToast("Honk — crew clears your lane", false);
+    }
+  }
+  private updateHonkScatter(dt: number) {
+    if (this.honkScatter.length === 0) return;
+    for (const e of this.honkScatter) {
+      e.t -= dt;
+      const at = e.get();
+      const nx = THREE.MathUtils.clamp(at.x + e.vx * dt, -41, 41);
+      const nz = THREE.MathUtils.clamp(at.z + e.vz * dt, -24.5, 24.5);
+      e.set(nx, nz);
+      e.phase += dt * 11;
+      e.rig.group.position.x = nx;
+      e.rig.group.position.z = nz;
+      e.rig.group.rotation.y = Math.atan2(-e.vx, -e.vz);
+      animateWalk(e.rig, e.phase, 1.15);
+    }
+    this.honkScatter = this.honkScatter.filter((e) => e.t > 0);
+  }
+  toggleCamera() {
+    if (this.autoFpActive) {
+      // manual override: leave first-person for this pick
+      this.autoFpActive = false;
+      this.autoFpOverride = true;
+    }
+    // no Dock view while on the forklift (David): Chase/Operator/Terminal
+    const onLift = this.gameMode !== "hostler" && this.mode !== "foot";
+    const modes = onLift ? [0, 2, 3] : [0, 1, 2, 3];
+    const idx = modes.indexOf(this.cameraMode);
+    this.cameraMode = modes[(idx + 1) % modes.length] ?? 0;
+    if (this.cameraMode === 2) { this.focusYaw = 0; this.focusPitch = 0; }
+    this.emitHud();
+  }
+  setAutoFirstPerson(on: boolean) {
+    this.autoFp = on;
+    if (!on) this.autoFpActive = false;
+  }
+  setMastGhost(on: boolean) {
+    this.mastGhost = on;
+  }
+  private forkHighlights = true;
+  setForkHighlights(on: boolean) {
+    this.forkHighlights = on;
+    if (!on) {
+      for (const p of this.pallets) {
+        if (p.highlight) p.highlight.visible = false;
+      }
+    }
+  }
+  /** Glow the fork openings on the skid being lined up: amber while
+   *  off, green when both blades will go straight in. */
+  private updateForkHighlights() {
+    if (!this.forkHighlights || this.carrying || !this.running ||
+        this.mode !== "drive" || this.gameMode !== "dock") {
+      for (const p of this.pallets) {
+        if (p.highlight) p.highlight.visible = false;
+      }
+      return;
+    }
+    const eng = this.forkEngagement();
+    for (const p of this.pallets) {
+      if (!p.highlight) continue;
+      const show = !!eng && eng.pallet === p && eng.depth > -3.2 &&
+        eng.blocked !== "side";
+      p.highlight.visible = show;
+      if (show && eng) {
+        const aligned = eng.bladesIn >= 2 && eng.blocked !== "stringer" &&
+          Math.abs(eng.yawOff) < 0.1;
+        const hex = aligned ? 0x2ecc71
+          : eng.bladesIn >= 1 ? 0xffb020 : 0xff6200;
+        const pulse = 0.78 + Math.sin(this.elapsed * 6) * 0.22;
+        p.highlight.traverse((o) => {
+          if (o instanceof THREE.Mesh) {
+            const m = o.material as THREE.MeshBasicMaterial;
+            m.color.setHex(hex);
+            m.opacity = pulse;
+          }
+        });
+      }
+    }
+  }
+  setReverseLook(on: boolean) {
+    this.reverseLook = on;
+    if (!on) this.reverseBlend = 0;
+  }
+  /** Fade the mast toward ghosted (operator view) or solid (elsewhere). */
+  private updateMastGhost(dt: number, operatorView: boolean) {
+    const target = this.mastGhost && operatorView ? 0 : 1;
+    if (this.mastOpacity === target) return;
+    const step = dt * 3.2;
+    this.mastOpacity = target > this.mastOpacity
+      ? Math.min(target, this.mastOpacity + step)
+      : Math.max(target, this.mastOpacity - step);
+    const ghosted = this.mastOpacity < 0.999;
+    for (const { mat, factor } of this.mastMats) {
+      mat.transparent = ghosted;
+      mat.depthWrite = !ghosted;
+      mat.opacity = factor + (1 - factor) * this.mastOpacity;
+      mat.needsUpdate = false;
+    }
+  }
+  toggleSeatbelt() {
+    this.seatbelt = !this.seatbelt;
+    this.showToast(this.seatbelt ? "Seatbelt ON" : "Seatbelt OFF", !this.seatbelt);
+    if (!this.seatbelt) this.bark("seatbelt");
+    this.emitHud();
+  }
+
+  setKeybinds(binds: Keybinds) {
+    this.binds = { ...binds };
+  }
+
+  resetCamera() {
+    if (this.autoFpActive) {
+      this.autoFpActive = false;
+      this.autoFpOverride = true;
+    }
+    this.camYaw = 0;
+    this.camPitch = this.gameMode === "hostler" ? 0.38 : 0.42;
+    this.camDist = 9.5;
+    this.hostlerManualT = 0;
+    this.backingBlend = 0;
+    this.coupleBlend = 0;
+    this.showToast("Camera reset — drag to orbit, scroll or pinch to zoom", false);
+  }
+
+  // drag on the 3D view orbits the camera; two-finger pinch zooms
+  private camPointers = new Map<number, { x: number; y: number }>();
+  private onContextMenu = (e: Event) => e.preventDefault();
+  private onCamDown = (e: PointerEvent) => {
+    if (e.pointerType === "mouse") this.mouseBtns.add(e.button);
+    this.camPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (this.camPointers.size === 1) {
+      this.camDrag = { id: e.pointerId, x: e.clientX, y: e.clientY };
+      this.camDragButton = e.pointerType === "mouse" ? e.button : 0;
+    } else if (this.camPointers.size === 2) {
+      const [a, b] = [...this.camPointers.values()];
+      if (a && b) this.camPinch = Math.hypot(a.x - b.x, a.y - b.y);
+      this.camDrag = null;
+    }
+  };
+  private onCamMove = (e: PointerEvent) => {
+    if (!this.camPointers.has(e.pointerId)) return;
+    this.camPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (this.camPointers.size === 2) {
+      const [a, b] = [...this.camPointers.values()];
+      if (a && b) {
+        const d = Math.hypot(a.x - b.x, a.y - b.y);
+        if (this.camPinch > 0) {
+          this.camDist = THREE.MathUtils.clamp(
+            this.camDist * (this.camPinch / Math.max(20, d)), 4.5, 20,
+          );
+        }
+        this.camPinch = d;
+      }
+      return;
+    }
+    if (this.hydraulicHold) return; // wheel-hydraulics hold: no orbit fight
+    if (this.camDrag && this.camDrag.id === e.pointerId) {
+      const dx = e.clientX - this.camDrag.x;
+      const dy = e.clientY - this.camDrag.y;
+      this.camDrag = { id: e.pointerId, x: e.clientX, y: e.clientY };
+      if (!this.running && this.ended === "") {
+        this.previewSpin += dx * 0.012; // drag spins the preview
+        return;
+      }
+      if ((this.autoFpActive ||
+           (this.cameraMode === 2 && this.gameMode === "dock" &&
+            this.mode === "drive")) && this.camDragButton === 2) {
+        this.focusYaw = THREE.MathUtils.clamp(
+          this.focusYaw - dx * 0.004, -0.85, 0.85);
+        this.focusPitch = THREE.MathUtils.clamp(
+          this.focusPitch + dy * 0.003, -0.45, 0.45);
+        return;
+      }
+      if (this.autoFpActive && Math.abs(dx) + Math.abs(dy) > 2) {
+        this.autoFpActive = false;
+        this.autoFpOverride = true;
+      }
+      if (this.gameMode === "hostler" && Math.abs(dx) + Math.abs(dy) > 2) {
+        this.hostlerManualT = 4;
+      } else if (this.speed < -0.25 && Math.abs(dx) + Math.abs(dy) > 2) {
+        this.reverseOverride = true;
+      }
+      this.camYaw -= dx * 0.0055;
+      this.camPitch = THREE.MathUtils.clamp(this.camPitch + dy * 0.004, 0.08, 1.25);
+    }
+  };
+  private onCamUp = (e: PointerEvent) => {
+    if (e.pointerType === "mouse") this.mouseBtns.delete(e.button);
+    if (this.mouseBtns.size === 0) this.hydraulicHold = false;
+    this.camPointers.delete(e.pointerId);
+    if (this.camDrag?.id === e.pointerId) this.camDrag = null;
+    this.camPinch = 0;
+  };
+  private onCamWheel = (e: WheelEvent) => {
+    e.preventDefault();
+    // normalize wheel units (pixels / lines / pages), cap one event
+    const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1;
+    const dy = THREE.MathUtils.clamp(e.deltaY * unit, -240, 240);
+    if ((this.mouseBtns.has(0) || this.mouseBtns.has(2)) &&
+        this.gameMode === "dock" && this.mode === "drive") {
+      // hold + wheel = hydraulics, proportional for inching:
+      // wheel up (dy<0) lifts / tilts back, wheel down lowers / tilts fwd
+      this.hydraulicHold = true;
+      if (this.mouseBtns.has(0)) {
+        this.pendingFork = THREE.MathUtils.clamp(
+          this.pendingFork - dy * 0.0009, -0.6, 0.6);
+        this.mouseForkDir = dy < 0 ? 1 : -1;
+        this.mouseForkDirT = this.elapsed + 0.3;
+      } else {
+        this.pendingTilt = THREE.MathUtils.clamp(
+          this.pendingTilt - dy * 0.00022, -0.16, 0.16);
+      }
+      return;
+    }
+    this.camDist = THREE.MathUtils.clamp(
+      this.camDist * Math.exp(dy * 0.0011), 4.5, 20,
+    );
+  };
+
+  /** Get off / back on the lift, OSHA-style: parked, forks down, no load. */
+  toggleMount() {
+    if (!this.running || this.action) return;
+    if (this.gameMode === "hostler") {
+      const h = this.hostler;
+      if (h.onFoot) {
+        if (Math.hypot(this.footPos.x - h.x, this.footPos.z - h.z) > 3.2) {
+          this.showToast("Walk back to the semi to get in", true);
+          return;
+        }
+        h.onFoot = false;
+        this.walker.group.visible = false;
+        this.hostlerRig.operator.visible = true;
+        this.showToast(`Back in the cab, ${this.hostlerName()}`, false);
+      } else {
+        if (Math.abs(h.speed) > 0.2) {
+          this.showToast("Set the parking brake — stop before getting out", true);
+          return;
+        }
+        h.onFoot = true;
+        this.hostlerRig.operator.visible = false;
+        this.audio.airBrake();
+        // step down beside the cab door (left side of the semi)
+        this.footPos.set(
+          h.x - Math.cos(h.heading) * 2.0 - Math.sin(h.heading) * 0.9,
+          RAMP.yardY,
+          h.z + Math.sin(h.heading) * 2.0 - Math.cos(h.heading) * 0.9,
+        );
+        this.footHeading = h.heading;
+        this.walker.group.visible = true;
+        this.showToast("On foot — crank gear, glad hands, chocks, seal with SPACE", false);
+      }
+      this.emitHud();
+      return;
+    }
+    if (this.mode === "foot") {
+      const d = Math.hypot(this.footPos.x - this.pos.x, this.footPos.z - this.pos.z);
+      if (d > 2.6) {
+        this.showToast("Walk back to your lift to get on", true);
+        return;
+      }
+      if (this.carryingBoardFor !== null || this.carryingBarsFor !== null) {
+        this.showToast("Set the decking down first — no riding with lumber or bars", true);
+        return;
+      }
+      this.mode = "drive";
+      this.walker.group.visible = false;
+      this.player.operator.visible = true;
+      this.seatbelt = true;
+      this.showToast("Back on the lift — seatbelt on", false);
+      this.emitHud();
+      return;
+    }
+    // dismount checks
+    if (Math.abs(this.speed) > 0.15) {
+      this.showToast("Stop the truck before getting off", true);
+      return;
+    }
+    if (this.carrying) {
+      this.showToast("Set the load down before getting off — never leave a raised load", true);
+      this.bark("onFoot");
+      return;
+    }
+    if (this.forkH > 0.18) {
+      this.showToast("Lower the forks all the way before getting off", true);
+      this.bark("onFoot");
+      return;
+    }
+    this.mode = "foot";
+    this.speed = 0;
+    const right = new THREE.Vector2(-Math.cos(this.heading), Math.sin(this.heading));
+    this.footPos.set(
+      this.pos.x + right.x * 1.15, groundY(this.pos.x, this.pos.z), this.pos.z + right.y * 1.15,
+    );
+    this.footHeading = this.heading;
+    this.walker.group.visible = true;
+    this.player.operator.visible = false;
+    this.audio.clank();
+    this.showToast("On foot — park brake set, forks down. Walk with WASD", false);
+    this.emitHud();
+  }
+
+  private shiftSeed = 0;
+  startShift(opts?: {
+    mode?: "dock" | "hostler"; shiftMins?: number; seconds?: number;
+    seed?: number; spawnSlot?: number; countdownSecs?: number;
+  }) {
+    this.audio.unlock();
+    if (opts?.mode) this.setGameMode(opts.mode);
+    this.spawnSlot = opts?.spawnSlot ?? 2; // centre slot solo
+    this.countdown = opts?.countdownSecs ?? 3.2;
+    // random freight every shift; co-op clients share the room seed
+    this.shiftSeed = opts?.seed ??
+      (Math.floor(Date.now() / 1000) % 2000000000) + 11;
+    this.resetWorld();
+    if (opts?.seconds) this.timeLeft = opts.seconds;
+    else if (opts?.shiftMins) this.timeLeft = opts.shiftMins * 60;
+    this.running = true;
+    this.ended = "";
+    if (this.gameMode === "hostler") {
+      // hostler lines up with the crew: semi parked on the apron by
+      // the wall, driver on foot beside the cab, same start moment
+      const h = this.hostler;
+      h.onFoot = true;
+      this.mode = "foot";
+      this.footPos.set(h.x + 1.2, RAMP.yardY, h.z + 2.6);
+      this.footHeading = Math.PI;
+      this.walker.group.visible = true;
+      this.walker.group.position.copy(this.footPos);
+      this.hostlerRig.operator.visible = false;
+      this.hostlerRig.group.position.set(h.x, RAMP.yardY, h.z);
+      this.hostlerRig.group.rotation.y = h.heading;
+    }
+    // snap the camera behind the lineup — no travelling through walls
+    if (this.gameMode === "hostler") {
+      const h = this.hostler;
+      this.camYaw = 0;
+      this.hostlerCamHeading = h.heading;
+      this.camYaw = 0;
+      this.camPos.set(h.x - 13, RAMP.yardY + 7, h.z + 9);
+    } else {
+      this.camYaw = 0;
+      this.camPos.set(this.pos.x + 3, 5.2, this.pos.z + 11);
+    }
+    if (this.gameMode === "hostler") {
+      this.showToast(
+        `Semi's parked clear in the open yard — ${this.hostlerName()} beside the cab. Get in [${this.binds.mount.toUpperCase()}] at GO, first dispatch move is on your screen.`,
+        false,
+      );
+      this.events.onRadio?.(`Chantelle (dispatch): ${this.hostlerName()}, first move is on your screen. Spot 'em straight.`);
+    } else {
+      this.bark("start", true);
+      this.showToast(
+        `Crew at the wall — you're ${this.hostlerName()}. Tonight: ${this.doorPlanText()}. Get on your lift [${this.binds.mount.toUpperCase()}].`,
+        false,
+      );
+    }
+    this.emitHud();
+  }
+
+  endShift(reason: "goal" | "time") {
+    if (!this.running) return;
+    const unstrapped = this.pallets.filter((q) => q.needsStrap).length;
+    if (unstrapped > 0) {
+      this.safety = Math.max(0, this.safety - unstrapped * 10);
+      this.violations += unstrapped;
+    }
+    this.running = false;
+    this.ended = reason;
+    this.speed = 0;
+    if (reason === "goal") {
+      this.audio.fanfare();
+      this.bark("goal", true);
+      this.jonCelebrate(true);
+    }
+    this.emitHud();
+  }
+
+  syncState() {
+    const hostler = this.gameMode === "hostler";
+    return {
+      x: hostler && !this.hostler.onFoot ? this.hostler.x
+        : this.mode === "foot" || this.hostler.onFoot ? this.footPos.x : this.pos.x,
+      z: hostler && !this.hostler.onFoot ? this.hostler.z
+        : this.mode === "foot" || this.hostler.onFoot ? this.footPos.z : this.pos.z,
+      heading: hostler && !this.hostler.onFoot ? this.hostler.heading
+        : this.mode === "foot" ? this.footHeading : this.heading,
+      forkH: this.forkH, tilt: this.tilt,
+      carrying: this.carrying !== null,
+      carryingKind: this.carrying ? this.carrying.kind : "",
+      loads: this.myLoads,
+      mode: hostler ? (this.hostler.onFoot ? "foot" : "hostler") : this.mode,
+      flips: this.stats.flips, decks: this.stats.decks,
+      straps: this.stats.straps, scans: this.stats.scans,
+      hostlerMoves: this.hostler.moves,
+      brendonHits: this.supState.hits, safety: this.safety,
+    };
+  }
+
+  setRemotePlayers(
+    list: Array<{
+      id: string; name: string; x: number; z: number;
+      heading: number; forkH: number; carrying: boolean;
+      character?: string; vest?: number; mode?: string; emote?: string;
+    }>,
+  ) {
+    const seen = new Set<string>();
+    for (const p of list) {
+      seen.add(p.id);
+      const character = p.character ?? "noah";
+      let remote = this.remotes.get(p.id);
+      if (!remote || remote.character !== character) {
+        if (remote) {
+          this.scene.remove(remote.rig.group);
+          this.scene.remove(remote.hostlerRig.group);
+          this.scene.remove(remote.walker.group);
+          this.scene.remove(remote.palletProp);
+        }
+        const look = characterLook(character, p.vest ?? 0);
+        const rig = buildForklift(
+          new THREE.MeshStandardMaterial({
+            color: [0x2e7fc2, 0xe85d04, 0x2e9e5b, 0x8c4dc2][(p.vest ?? 0) % 4],
+            roughness: 0.45, metalness: 0.15,
+          }),
+          "207", look,
+        );
+        rig.group.traverse((o) => {
+          if (o instanceof THREE.Mesh) o.castShadow = false;
+        });
+        rig.beaconLight.visible = false;
+        const label = nameSprite(p.name, "#7fd0ff");
+        label.position.y = 2.85;
+        rig.group.add(label);
+        const hostlerRig = buildHostler(look, p.name.toUpperCase());
+        hostlerRig.group.visible = false;
+        this.scene.add(hostlerRig.group);
+        const walker = buildPerson({
+          ...look, badge: true,
+          budLight: character === "bryant",
+          hoodie: character === "bryant",
+        });
+        const wlabel = nameSprite(p.name, "#7fd0ff");
+        wlabel.position.y = 2.15;
+        walker.group.add(wlabel);
+        walker.group.visible = false;
+        this.scene.add(walker.group);
+        const palletProp = buildFreight("boxes", 1.15);
+        palletProp.visible = false;
+        this.scene.add(palletProp);
+        this.scene.add(rig.group);
+        const emoteSprite = nameSprite("", "#ffffff");
+        emoteSprite.visible = false;
+        this.scene.add(emoteSprite);
+        remote = {
+          name: p.name,
+          rig, hostlerRig, walker, character,
+          target: new THREE.Vector3(p.x, groundY(p.x, p.z), p.z),
+          heading: p.heading, forkH: p.forkH, mode: p.mode ?? "drive",
+          palletProp, emoteSprite, emoteText: "",
+        };
+        rig.group.position.copy(remote.target);
+        this.remotes.set(p.id, remote);
+      }
+      remote.target.set(p.x, groundY(p.x, p.z), p.z);
+      remote.heading = p.heading;
+      remote.forkH = p.forkH;
+      remote.mode = p.mode ?? "drive";
+      remote.palletProp.visible = p.carrying && remote.mode === "drive";
+      const emote = p.emote ?? "";
+      if (emote !== remote.emoteText) {
+        remote.emoteText = emote;
+        this.scene.remove(remote.emoteSprite);
+        remote.emoteSprite = nameSprite(emote, "#ffe9a8");
+        remote.emoteSprite.visible = emote.length > 0;
+        this.scene.add(remote.emoteSprite);
+      }
+    }
+    for (const [id, remote] of this.remotes) {
+      if (!seen.has(id)) {
+        this.scene.remove(remote.rig.group);
+        this.scene.remove(remote.hostlerRig.group);
+        this.scene.remove(remote.walker.group);
+        this.scene.remove(remote.palletProp);
+        this.scene.remove(remote.emoteSprite);
+        this.remotes.delete(id);
+      }
+    }
+  }
+
+  pressAction() {
+    if (!this.running || this.action) return;
+    if (this.gameMode === "hostler") {
+      const act = this.hostlerAction();
+      if (act) {
+        act.run();
+        this.emitHud();
+      }
+      return;
+    }
+    const avail = this.availableAction();
+    if (!avail) return;
+    if (this.mode === "drive" && Math.abs(this.speed) > 0.25) {
+      this.showToast("Stop the truck first", true);
+      return;
+    }
+    const dur = avail.kind === "lock" ? 2.0
+      : avail.kind === "bars" || avail.kind === "removeBars" ? 1.6
+      : avail.kind === "board" || avail.kind === "removeBoard" ? 2.4
+      : avail.kind === "strap" || avail.kind === "unstrap" ? 2.6 : 1.2;
+    this.action = { ...avail, t: 0, dur };
+    this.audio.clank();
+  }
+
+  private availableAction(): {
+    kind: "lock" | "bars" | "board" | "pickBoard" | "pickBars"
+      | "removeBoard" | "removeBars" | "pickStrap" | "strap" | "unstrap";
+    door: DoorRig; palletId?: number;
+  } | null {
+    if (this.mode === "foot") {
+      for (const door of this.warehouse.doors) {
+        if (!door.def.open || this.isTrap(door.def.num)) continue;
+        const st = this.doorState.get(door.def.num);
+        if (!st) continue;
+        const inTrailer =
+          Math.abs(this.footPos.x - door.def.x) < TRAILER.width / 2 &&
+          (this.footPos.z - doorWallZ(door.def)) * doorDir(door.def) > -0.6 &&
+          (this.footPos.z - doorWallZ(door.def)) * doorDir(door.def) <
+            TRAILER.depth - 0.8;
+        const nearStack = Math.hypot(
+          this.footPos.x - door.boardStack.x, this.footPos.z - door.boardStack.z,
+        ) < 2.1;
+        const nearRack = Math.hypot(
+          this.footPos.x - door.barRack.x, this.footPos.z - door.barRack.z,
+        ) < 2.1;
+        const nearLock = Math.hypot(
+          this.footPos.x - (door.def.x + 2.15), this.footPos.z - doorHallZ(door.def, 1.2),
+        ) < 2.0;
+        if (!st.lock && nearLock) return { kind: "lock", door };
+        // hazmat straps: unstrap inbound before pulling, strap outbound in
+        const hazHere = this.pallets.find(
+          (q) => q.hazmat && q.state === "resting" && q.needsStrap &&
+            Math.abs(q.group.position.x - door.def.x) < TRAILER.width / 2 &&
+            (q.group.position.z - doorWallZ(door.def)) * doorDir(door.def) > 0,
+        );
+        if (hazHere && this.carryingStrapFor === door.def.num && inTrailer &&
+            Math.hypot(this.footPos.x - hazHere.group.position.x,
+              this.footPos.z - hazHere.group.position.z) < 2.2) {
+          return { kind: "strap", door, palletId: hazHere.id };
+        }
+        if (hazHere && this.carryingStrapFor === null &&
+            this.carryingBarsFor === null && this.carryingBoardFor === null &&
+            nearRack) {
+          return { kind: "pickStrap", door, palletId: hazHere.id };
+        }
+        const strappedIn = this.pallets.find(
+          (q) => q.hazmat && q.strapped && q.fromInbound === door.def.num &&
+            (q.state === "staging" || q.state === "resting") &&
+            Math.hypot(this.footPos.x - q.group.position.x,
+              this.footPos.z - q.group.position.z) < 2.2,
+        );
+        if (strappedIn && inTrailer) {
+          return { kind: "unstrap", door, palletId: strappedIn.id };
+        }
+        if (this.isInbound(door.def.num)) {
+          // strip the inbound deck once the deck freight is off it
+          const deckPalletLeft = this.pallets.some(
+            (q) => q.fromInbound === door.def.num && q.group.position.y > 0.9 &&
+              (q.state === "staging" || q.state === "resting"),
+          );
+          if (st.lock && st.board && !deckPalletLeft && inTrailer) {
+            return { kind: "removeBoard", door };
+          }
+          if (st.lock && !st.board && st.barList.length > 0 && inTrailer) {
+            return { kind: "removeBars", door };
+          }
+          continue;
+        }
+        if (st.lock && !st.board && this.carryingBarsFor === door.def.num && inTrailer) {
+          return { kind: "bars", door };
+        }
+        if (st.lock && !st.board && this.carryingBarsFor === null &&
+            this.carryingBoardFor === null && nearRack) {
+          return { kind: "pickBars", door };
+        }
+        if (st.bars && !st.board && this.carryingBoardFor === door.def.num && inTrailer) {
+          return { kind: "board", door };
+        }
+        if (st.bars && !st.board && this.carryingBoardFor === null && nearStack) {
+          return { kind: "pickBoard", door };
+        }
+      }
+      return null;
+    }
+    for (const door of this.warehouse.doors) {
+      if (!door.def.open || this.isTrap(door.def.num)) continue;
+      const st = this.doorState.get(door.def.num);
+      if (!st || st.lock) continue;
+      const dx = this.pos.x - door.def.x;
+      const dz = this.pos.z - doorHallZ(door.def, 2.2);
+      const nearFront = Math.hypot(dx, dz) < 5.2 &&
+        (this.pos.z - doorWallZ(door.def)) * doorDir(door.def) < 1;
+      if (nearFront) return { kind: "lock", door };
+    }
+    return null;
+  }
+
+  /** Nearest E-track rail pair to a z position inside a trailer. */
+  private nearestRail(z: number, def: DoorDef): number {
+    const off = (z - doorWallZ(def)) * doorDir(def);
+    let best = RAIL_ZOFF[0] ?? 1.6;
+    for (const r of RAIL_ZOFF) {
+      if (Math.abs(r - off) < Math.abs(best - off)) best = r;
+    }
+    return best;
+  }
+
+  /** Recompute deck readiness + sync bar/board visuals from barList. */
+  private refreshDeck(door: DoorRig) {
+    const st = this.doorState.get(door.def.num);
+    if (!st) return;
+    const baseOff = [1.6, 3.4, 5.2, 7.0, 8.8, 10.6];
+    door.deckBars.visible = st.barList.length > 0;
+    door.deckBars.children.forEach((c, i) => {
+      const bar = st.barList[i];
+      c.visible = bar !== undefined;
+      if (bar) {
+        c.position.set(0, bar.height - TRAILER.deckY,
+          doorDir(door.def) * (bar.zOff - (baseOff[i] ?? 0)));
+      }
+    });
+    // a deck needs two bars clipped at the same height
+    let pair: { height: number; zAvg: number } | null = null;
+    for (const h of DECK_SLOTS) {
+      const at = st.barList.filter((b) => Math.abs(b.height - h) < 0.01);
+      if (at.length >= 2) {
+        pair = { height: h, zAvg: at.reduce((a, b) => a + b.zOff, 0) / at.length };
+        break;
+      }
+    }
+    st.bars = pair !== null;
+    if (pair) {
+      st.deckY = pair.height;
+      st.deckZ = doorTrailerZ(door.def, pair.zAvg);
+    }
+    door.deckBoard.position.set(
+      0, st.deckY - TRAILER.deckY, st.deckZ - doorTrailerZ(door.def, 3.4),
+    );
+    door.deckBoard.visible = st.board;
+  }
+
+  /** Touch/keyboard: choose the E-track height slot for the next bar. */
+  adjustDeckSlot(dir: number) {
+    this.deckSlotIdx = THREE.MathUtils.clamp(
+      this.deckSlotIdx + dir, 0, DECK_SLOTS.length - 1,
+    );
+    this.emitHud();
+  }
+
+  // ------------------------------------------------------------- world setup
+  private resetWorld() {
+    setSeed(this.shiftSeed || 20261226); // random per shift, shared in co-op
+    this.rollDoorRoles(); // different doors every game
+    this.stats = { flips: 0, decks: 0, straps: 0, scans: 0 };
+    this.doorStatus.clear();
+    if (this.yardTrailers.length > 0) this.resetHostlerJobs();
+    for (const p of this.pallets) this.scene.remove(p.group);
+    this.pallets = [];
+    this.carrying = null;
+    this.pending = null;
+    this.carryingBoardFor = null;
+    this.carriedBoard.visible = false;
+    this.carryingBarsFor = null;
+    this.carriedBars.visible = false;
+    this.carryingStrapFor = null;
+    this.hazmatSecured = 0;
+    this.loadShift = 0;
+    if (this.customer) {
+      this.scene.remove(this.customer.rig.group);
+      this.scene.remove(this.customer.person.group);
+      this.customer = null;
+    }
+    this.customerTimer = 20;
+    // Crew lineup near the dock wall (David): every lift parked in a
+    // row facing the dock, operators on foot beside them, shift clock
+    // starts for everyone at the same moment after the countdown.
+    const slotX = [-8, -4, 0, 4, 8, -12, 12][this.spawnSlot] ?? 0;
+    this.pos.set(slotX, 0, HALL.north + 4.4);
+    this.heading = Math.PI; // forks toward the dock / staging lanes
+    this.mode = "foot";
+    this.footPos.set(slotX + 1.45, 0, HALL.north + 4.1);
+    this.footHeading = Math.PI;
+    this.footSpeed = 0;
+    this.walker.group.visible = true;
+    this.walker.group.position.copy(this.footPos);
+    this.walker.group.rotation.y = Math.PI;
+    this.player.operator.visible = false;
+    this.speed = 0;
+    this.steer = 0;
+    this.forkH = 0.06;
+    this.tilt = 0.06;
+    this.seatbelt = true;
+    this.tipRoll = 0;
+    this.timeLeft = SHIFT_SECONDS;
+    this.safety = 100;
+    this.violations = 0;
+    this.damage = 0;
+    this.myLoads = 0;
+    this.unloaded = 0;
+    this.sorted = 0;
+    this.inboundTimers.clear();
+    this.supState = {
+      x: 0, z: HALL.north + 1.9, dir: 1, phase: 0, pointT: 2.4,
+      mode: "patrol", t: 0, vx: 0, vz: 0, hits: 0, hitCd: 0,
+    };
+    this.activeSup().group.position.set(0, 0, HALL.north + 1.9);
+    // AI teammates lined up at the wall too, on their lifts after a
+    // mounting pause — nobody is already working when you load in
+    this.ais.forEach((ai, i) => {
+      ai.pos.set(i === 0 ? -20 : 20, 0, 12);
+      ai.heading = Math.PI;
+      ai.speed = 0;
+      ai.leg = 0;
+      ai.carryingLeg = false;
+      ai.pauseT = 2.6;
+      ai.loadCooldown = rr(45, 70);
+      ai.rig.group.position.copy(ai.pos);
+      ai.rig.group.rotation.y = Math.PI;
+      ai.palletProp.visible = false;
+    });
+    this.supVape.visible = false;
+    this.supCloud.visible = false;
+    this.activeSup().group.rotation.set(0, 0, 0);
+    this.bryantState = {
+      x: -17.5, z: HALL.north + 3.2, dir: 1, phase: 0, pauseT: 1.2,
+      workT: 0, bumpCd: 0, targetX: 18,
+      label: "lined up at the wall for shift start",
+    };
+    this.bryant.group.position.set(-17.5, 0, HALL.north + 3.2);
+    this.aiHostlerState = {
+      x: 44, z: -61, heading: Math.PI / 2, speed: 0, leg: 0,
+      pauseT: 3, t: 0,
+    };
+    if (this.aiHostlerRig) {
+      this.aiHostlerRig.group.position.set(44, RAMP.yardY, -61);
+      this.aiHostlerRig.group.rotation.y = Math.PI / 2;
+    }
+    this.jonState.x = 18.5;
+    this.jonState.z = HALL.north + 3.4;
+    if (this.jon) this.jon.group.position.set(18.5, 0, HALL.north + 3.4);
+    this.chantelleState = {
+      mode: "stand", t: 14, leg: 0, x: CHANTELLE_HOME.x, z: CHANTELLE_HOME.z,
+      heading: Math.PI, phase: 0, bumpCd: 0, sidestepT: 0,
+      label: "at the dock stand",
+    };
+    this.chantelleCig.visible = false;
+    this.chantelleSmoke.visible = false;
+    this.buildJon();
+    this.score = 0;
+    this.action = null;
+    this.timeWarned.clear();
+    this.officeVisited = false;
+    this.respawnQueue = [];
+    for (const door of this.warehouse.doors) {
+      const st = this.doorState.get(door.def.num);
+      const isTrap = this.isTrap(door.def.num);
+      const isInbound = this.isInbound(door.def.num);
+      // inbound trailers arrive with a built deck inside; outbound start bare
+      if (st) {
+        st.lock = isTrap;
+        st.board = isInbound;
+        st.barList = isInbound
+          ? [1.6, 3.4, 5.2].map((zOff) => ({ zOff, height: TRAILER.deckY }))
+          : [];
+        st.deckY = TRAILER.deckY;
+        st.deckZ = doorTrailerZ(door.def, 3.4);
+      }
+      door.chocks.visible = isTrap;
+      this.refreshDeck(door);
+      const lampMat = door.lockLight.material as THREE.MeshStandardMaterial;
+      lampMat.color.set(isTrap ? 0x117733 : 0xaa1111);
+      lampMat.emissive.set(isTrap ? 0x22cc66 : 0xdd2222);
+    }
+    const slots = [...STAGING_SLOTS].sort(() => rnd() - 0.5);
+    const stagingCount = 5 + Math.floor(rnd() * 4); // 5-8, random
+    for (let i = 0; i < stagingCount; i++) {
+      const slot = slots[i];
+      if (slot) {
+        this.spawnPallet(slot[0], slot[1],
+          i === 0 ? { forceKind: "long" } : {});
+      }
+    }
+    // freight waiting in the trap trailer to be unloaded and sorted
+    const trapDoor = DOORS.find((d) => this.isTrap(d.num));
+    if (trapDoor) {
+      const trapCount = 2 + (rnd() < 0.5 ? 1 : 0);
+      for (let i = 0; i < trapCount; i++) {
+        this.spawnPallet(trapDoor.x, HALL.north - 3.4 - i * 2.9,
+          { fromTrap: true });
+      }
+    }
+    // loaded inbound trailers to break down — freight crosses the
+    // dock from the inbound end to the outbound end opposite
+    for (const num of this.inboundDoors()) this.spawnInbound(num);
+    this.player.group.rotation.set(0, 0, 0);
+  }
+
+  private spawnInbound(doorNum: number) {
+    const door = DOORS.find((d) => d.num === doorNum);
+    if (!door) return;
+    // rear floor pallet under the built deck, deck freight up top, and
+    // two more deep in the trailer behind the deck
+    this.spawnPallet(door.x, HALL.north - 3.3,
+      { fromInbound: doorNum, y: 0.08, maxHeight: 1.35 });
+    // deck freight spotted at the board's rear edge (board spans
+    // north-5.35..north-1.45): skid face flush with the edge so forks
+    // fully engage from the doorway without the mast hitting the
+    // board or the floor pallet underneath
+    this.spawnPallet(door.x, HALL.north - 1.85,
+      { fromInbound: doorNum, y: TRAILER.deckY + 0.08, maxHeight: 1.6 });
+    this.spawnPallet(door.x, HALL.north - 8.6,
+      { fromInbound: doorNum, y: 0.08, maxHeight: 1.7 });
+    this.spawnPallet(door.x, HALL.north - 11.8,
+      { fromInbound: doorNum, y: 0.08, maxHeight: 1.7,
+        forceKind: rnd() < 0.55 ? "long" : undefined });
+  }
+
+  private spawnPallet(
+    x: number, z: number,
+    opts: {
+      fromTrap?: boolean; fromInbound?: number; forceWillCall?: boolean;
+      y?: number; maxHeight?: number; forceKind?: FreightKind;
+    } = {},
+  ) {
+    const fromTrap = opts.fromTrap ?? false;
+    const inTrailer = fromTrap || opts.fromInbound !== undefined;
+    const forceWillCall = opts.forceWillCall ?? false;
+    const hazmatKinds = [
+      { un: "UN1203", cls: "3", name: "Flammable liquid", color: "#c0272d" },
+      { un: "UN1760", cls: "8", name: "Corrosive liquid", color: "#23262b" },
+      { un: "UN1479", cls: "5.1", name: "Oxidizer", color: "#e8a812" },
+    ] as const;
+    const hazmat = !opts.forceKind && !forceWillCall && rnd() < 0.24
+      ? pick(hazmatKinds) : null;
+    const leaking = hazmat !== null && rnd() < 0.14;
+    const kind = opts.forceKind ?? (hazmat
+      ? pick(["drums", "totes"] as const)
+      : pick(["boxes", "boxes", "boxes", "drums", "crate", "crate",
+          "machinery", "tires", "totes", "totes", "flat", "flat",
+          "long", "long"] as const));
+    const height = kind === "flat"
+      ? rr(0.45, 0.9)
+      : kind === "long"
+        ? rr(0.55, 0.95)
+        : rr(0.85, opts.maxHeight ?? rr(1.35, 1.85));
+    const overweight = !forceWillCall && rnd() < 0.13;
+    const weight = overweight
+      ? Math.round(rr(5250, 7200) / 10) * 10
+      : Math.round(rr(240, 4850) / 10) * 10;
+    const willCall = forceWillCall || (!overweight && rnd() < 0.2);
+    // hazmat + barrels ride on the floor — barrels NEVER stack up top.
+    // Flat skids are deck/double-stack freight.
+    const deck = !hazmat && !overweight && !willCall && kind !== "drums" &&
+      kind !== "long" && height < 1.3 && weight < 2700 &&
+      (kind === "flat" ? rnd() < 0.6 : rnd() < 0.38);
+    const dest = willCall ? WILL_CALL : pick(this.destDoors()).num;
+    const group = buildFreight(kind, height);
+    group.traverse((o) => {
+      if (o instanceof THREE.Mesh) o.castShadow = false;
+    });
+    group.position.set(
+      x + (inTrailer ? rr(-0.12, 0.12) : rr(-0.4, 0.4)),
+      opts.y ?? (fromTrap ? 0.1 : 0),
+      z + (inTrailer ? rr(-0.15, 0.15) : rr(-0.4, 0.4)),
+    );
+    group.rotation.y = inTrailer ? rr(-0.03, 0.03) : rr(-0.06, 0.06);
+    // hazmat diamond placards + ratchet straps over the load
+    let strapMesh: THREE.Group | null = null;
+    if (hazmat) {
+      const placardMat = new THREE.MeshStandardMaterial({
+        map: canvasTex(128, 128, (g, w, h) => {
+          g.fillStyle = "#f5f3ec"; g.fillRect(0, 0, w, h);
+          g.save();
+          g.translate(w / 2, h / 2); g.rotate(Math.PI / 4);
+          g.fillStyle = hazmat.color;
+          g.fillRect(-42, -42, 84, 84);
+          g.restore();
+          g.fillStyle = hazmat.cls === "5.1" ? "#111" : "#fff";
+          g.font = "900 34px Arial"; g.textAlign = "center";
+          g.fillText(hazmat.cls, w / 2, h / 2 + 4);
+          g.font = "800 17px Arial";
+          g.fillText(hazmat.un, w / 2, h / 2 + 30);
+        }),
+        roughness: 0.6,
+      });
+      for (const sz of [-1, 1]) {
+        const pl = new THREE.Mesh(new THREE.PlaneGeometry(0.42, 0.42), placardMat);
+        pl.position.set(0, Math.min(height - 0.35, 0.8), sz * 0.5);
+        if (sz < 0) pl.rotation.y = Math.PI;
+        group.add(pl);
+      }
+      strapMesh = new THREE.Group();
+      const strapMat = new THREE.MeshStandardMaterial({
+        color: 0xff6200, roughness: 0.85,
+      });
+      for (const sz of [-0.32, 0.32]) {
+        strapMesh.add(box(1.27, 0.035, 0.09, strapMat, 0, height + 0.02, sz));
+        for (const sx of [-0.615, 0.615]) {
+          strapMesh.add(box(0.035, height, 0.09, strapMat, sx, height / 2 + 0.1, sz));
+        }
+        strapMesh.add(box(0.12, 0.16, 0.14, MAT.darkSteel, 0.65, 0.55, sz));
+      }
+      // inbound hazmat arrives strapped to the rails
+      strapMesh.visible = opts.fromInbound !== undefined;
+      group.add(strapMesh);
+    }
+    group.visible = true;
+    if (dest === WILL_CALL) {
+      // actually mark it (toast always claimed it was marked)
+      const tag = nameSprite("WILL CALL", "#ffb020");
+      tag.position.y = height + 0.55;
+      group.add(tag);
+      const ring = new THREE.Mesh(
+        new THREE.RingGeometry(0.85, 1.02, 32),
+        new THREE.MeshBasicMaterial({
+          color: 0xff6200, transparent: true, opacity: 0.8,
+          side: THREE.DoubleSide, depthWrite: false,
+        }),
+      );
+      ring.rotation.x = -Math.PI / 2;
+      ring.position.y = 0.03;
+      group.add(ring);
+    }
+    this.scene.add(group);
+    this.pallets.push({
+      id: ++this.palletSeq,
+      group, kind, weight, height,
+      dimsIn: kind === "long"
+        ? [Math.round(rr(24, 32)), Math.round(rr(106, 128)),
+            Math.round(height * 39.37)]
+        : [Math.round(rr(40, 52)), Math.round(rr(36, 48)),
+            Math.round(height * 39.37)],
+      dest, deck, overweight,
+      scanned: false, state: "staging",
+      fragile: kind === "boxes" || kind === "totes",
+      fromTrap,
+      fromInbound: opts.fromInbound ?? null,
+      countedUnload: false,
+      hazmat: hazmat ? { ...hazmat } : null,
+      leaking,
+      strapped: hazmat !== null && opts.fromInbound !== undefined,
+      needsStrap: false,
+      strapWarned: false,
+      strapMesh,
+      highlight: group.getObjectByName("forkHighlights") as THREE.Group | null,
+      support: { lat: 0, depth: 1, yawOff: 0, lean: 0, leanDir: 1 },
+      flip: null,
+    });
+  }
+
+  private setupAi() {
+    const mk = (
+      name: string, color: number, look: CharacterLook,
+      route: Array<[number, number]>, phase: number,
+    ): AiDriver => {
+      const rig = buildForklift(
+        new THREE.MeshStandardMaterial({ color, roughness: 0.45, metalness: 0.15 }),
+        name === "MARCUS" ? "118" : "121", look,
+      );
+      rig.group.traverse((o) => {
+        if (o instanceof THREE.Mesh) o.castShadow = false;
+      });
+      rig.beaconLight.visible = false;
+      const label = nameSprite(name, "#ffd27f");
+      label.position.y = 2.85;
+      rig.group.add(label);
+      this.scene.add(rig.group);
+      const palletProp = buildFreight(pick(["boxes", "crate", "totes"] as const), 1.2);
+      this.scene.add(palletProp);
+      const pts = route.map(([x, z]) => new THREE.Vector3(x, 0, z));
+      const start = pts[phase % pts.length] ?? new THREE.Vector3();
+      return {
+        rig, name, route: pts, leg: (phase + 1) % pts.length,
+        pos: start.clone(), heading: 0, speed: 0, pauseT: 0,
+        palletProp, carryingLeg: true, claimDoor: 0,
+        loadCooldown: rr(20, 40), honkCd: 0,
+      };
+    };
+    // Marcus and Sam work outbound doors (claimed, see assignAiDoors).
+    // player. Routes run the
+    // dock aisle, swing through staging, and back into their trailer.
+    this.ais = [
+      mk("MARCUS", 0xe85d04, {
+        vest: 0xd7e021, skin: 0x6b4226, shirt: 0x23262b, pants: 0x2b3440,
+        build: "normal", hat: "cap", hatColor: 0x17181a,
+        hairColor: 0x14100e, hairStyle: "short",
+        beardColor: 0x14100e, beardLength: 0.09,
+        gloves: 0x2b2e33, shoes: 0x1c1d20,
+      }, [
+        [-24, 12], [-18, 16], [-12, 21.5], [-12, 30.5],
+        [-12, 21.5], [-18, 15], [-24, 12],
+      ], 0),
+      mk("SAM", 0x4d148c, {
+        vest: 0xff7a1a, skin: 0x8a5a3b, shirt: 0x2e4057, pants: 0x23262b,
+        build: "heavy", hat: "cap", hatColor: 0x17181a,
+        hairColor: 0x14100e, hairStyle: "short",
+        beardColor: 0x14100e, beardLength: 0.18,
+        gloves: 0x2b2e33, shoes: 0x1c1d20,
+      }, [
+        [24, 12], [18, 16], [12, 21.5], [12, 30.5],
+        [12, 21.5], [18, 15], [24, 12],
+      ], 3),
+    ];
+  }
+
+  // ---------------------------------------------------------------- feedback
+  private bark(kind: keyof typeof BARKS, force = false) {
+    if (!force && this.elapsed < this.barkCd) return;
+    this.barkCd = this.elapsed + 7;
+    const lines = BARKS[kind];
+    const idx = Math.floor(rnd() * lines.length);
+    const text = lines[idx] ?? lines[0] ?? "";
+    this.barkText = { text, id: Date.now() + Math.random() };
+    if (this.supState.mode === "patrol") this.supState.pointT = 2.2;
+    this.events.onBark(text, `${kind}-${idx}`);
+    this.emitHud();
+  }
+
+  private showToast(text: string, bad: boolean) {
+    this.toast = { text, id: Date.now() + Math.random(), bad };
+    this.emitHud();
+  }
+
+  private violate(kind: string, reason: string, points: number, barkKind?: keyof typeof BARKS) {
+    const last = this.violationCd.get(kind) ?? -99;
+    if (this.elapsed - last < 12) return;
+    this.violationCd.set(kind, this.elapsed);
+    this.violations += 1;
+    this.safety = Math.max(0, this.safety - points);
+    this.score = Math.max(0, this.score - points * 4);
+    this.showToast(`OSHA violation: ${reason} (−${points} safety)`, true);
+    if (barkKind) this.bark(barkKind);
+  }
+
+  // ------------------------------------------------------------------- loop
+  // Adaptive quality: step internal resolution down/up to hold
+  // smooth FPS on whatever GPU the player has.
+  private adaptQuality(rawDt: number) {
+    if (this.softwareGL) return;
+    this.qualityT += Math.min(rawDt, 0.1);
+    if (this.qualityT < 2) return;
+    this.qualityT = 0;
+    const ladder = [1.5, 1.25, 1, 0.85, 0.7];
+    const labels = ["High", "High", "Medium", "Medium", "Low"];
+    if (this.fpsEma < 45 && this.qualityStep < ladder.length - 1) {
+      this.qualityStep++;
+    } else if (this.fpsEma > 58 && this.qualityStep > 0) {
+      this.qualityStep--;
+    } else return;
+    const ratio = Math.min(
+      window.devicePixelRatio, ladder[this.qualityStep] ?? 1);
+    this.renderer.setPixelRatio(ratio);
+    this.qualityLabel = labels[this.qualityStep] ?? "Medium";
+    this.resize();
+  }
+
+  private loop = () => {
+    if (this.disposed) return;
+    this.raf = requestAnimationFrame(this.loop);
+    const now = performance.now();
+    const rawDt = (now - this.lastT) / 1000;
+    let dt = Math.min(0.05, rawDt);
+    this.lastT = now;
+    if (rawDt > 0.001 && rawDt < 0.5) {
+      this.fpsEma += (1 / rawDt - this.fpsEma) * 0.05;
+    }
+    this.adaptQuality(rawDt);
+    try {
+      // fixed-ish substeps for stable steering/collision
+      while (dt > 0) {
+        const step = Math.min(dt, 1 / 60);
+        this.update(step);
+        dt -= step;
+      }
+      if (now - this.lastRenderT >= (this.running ? 0 : 66)) {
+        this.lastRenderT = now;
+        this.renderer.render(this.scene, this.camera);
+        this.lastDrawCalls = this.renderer.info.render.calls;
+        this.lastTris = this.renderer.info.render.triangles;
+      }
+    } catch (err) {
+      console.error(err);
+    }
+  };
+
+  private inputAxis() {
+    const k = this.keys;
+    // WASD drives; arrow keys adjust the camera (see updateCamera)
+    const drive =
+      (k.has("w") ? 1 : 0) + (k.has("s") ? -1 : 0) + this.touch.drive;
+    const steer =
+      (k.has("d") ? 1 : 0) + (k.has("a") ? -1 : 0) + this.touch.steer;
+    const fork =
+      (k.has(this.binds.liftUp) ? 1 : 0) + (k.has(this.binds.liftDown) ? -1 : 0) +
+      this.touch.fork;
+    const tilt =
+      (k.has(this.binds.tiltBack) ? 1 : 0) + (k.has(this.binds.tiltFwd) ? -1 : 0) +
+      this.touch.tilt;
+    const side =
+      (k.has(this.binds.sideRight) ? 1 : 0) +
+      (k.has(this.binds.sideLeft) ? -1 : 0) + this.touch.side;
+    return {
+      drive: THREE.MathUtils.clamp(drive, -1, 1),
+      steer: THREE.MathUtils.clamp(steer, -1, 1),
+      fork: THREE.MathUtils.clamp(fork, -1, 1),
+      tilt: THREE.MathUtils.clamp(tilt, -1, 1),
+      side: THREE.MathUtils.clamp(side, -1, 1),
+    };
+  }
+
+  private forward(): THREE.Vector2 {
+    return new THREE.Vector2(-Math.sin(this.heading), -Math.cos(this.heading));
+  }
+
+  private update(dt: number) {
+    this.elapsed += dt;
+    for (const fan of this.warehouse.fans) fan.rotation.y += dt * 0.7;
+    // office doors swing open as Noah approaches on foot
+    for (const doorPivot of this.warehouse.officeDoors) {
+      const px = this.mode === "foot" ? this.footPos.x : this.pos.x;
+      const pz = this.mode === "foot" ? this.footPos.z : this.pos.z;
+      const near = this.mode === "foot" &&
+        Math.hypot(px - doorPivot.position.x, pz - doorPivot.position.z) < 2.1;
+      const target = near ? -1.9 : 0;
+      doorPivot.rotation.y += (target - doorPivot.rotation.y) * Math.min(1, dt * 7);
+    }
+    if (this.mode === "foot" && !this.officeVisited &&
+        this.footPos.x > -42 && this.footPos.x < -28 &&
+        this.footPos.z > 26.4 && this.footPos.z < 38) {
+      this.officeVisited = true;
+      this.showToast("Office — dispatch counter, time clock, break room. Jon and Chantelle offices are in back.", false);
+    }
+    if (this.running && this.countdown > 0) {
+      // lineup countdown: clock held, nobody working yet — mount up.
+      // Foot movement still allowed so you can get on your lift.
+      this.countdown = Math.max(0, this.countdown - dt);
+      if (this.mode === "foot" || this.hostler.onFoot) {
+        if (this.gameMode === "hostler") this.updateFoot(dt);
+        else this.updateFoot(dt);
+      }
+      this.updatePlayerVisuals(dt);
+      this.updateCamera(dt);
+      this.updateMarker(dt);
+      this.hudT -= dt;
+      if (this.hudT <= 0) { this.hudT = 0.1; this.emitHud(); }
+      if (this.countdown === 0) {
+        this.showToast("GO — shift clock's running. Move freight!", false);
+        this.audio.horn();
+      }
+      return;
+    }
+    this.updateSupervisor(dt);
+    this.updateBryant(dt);
+    this.updateChantelle(dt);
+    this.updateJon(dt);
+    this.updateAi(dt);
+    this.updateForkHighlights();
+    this.updatePedestrian(dt);
+    this.updateHonkScatter(dt);
+    if (this.dust) {
+      this.dust.rotation.y += dt * 0.004;
+      this.dust.position.y = Math.sin(performance.now() / 4200) * 0.18;
+    }
+    // ambient dock life: distant clanks/beeps under the action
+    if (this.running) {
+      this.ambientT -= dt;
+      if (this.ambientT <= 0) {
+        this.ambientT = 6 + Math.random() * 9;
+        this.audio.distantDock();
+      }
+    }
+    this.updateRemotes(dt);
+    this.updateAiHostler(dt);
+
+    if (this.running) {
+      this.timeLeft -= dt;
+      for (const warnAt of [120, 60, 30]) {
+        if (this.timeLeft <= warnAt && !this.timeWarned.has(warnAt)) {
+          this.timeWarned.add(warnAt);
+          this.bark("timeWarn", true);
+        }
+      }
+      if (this.timeLeft <= 0) {
+        this.timeLeft = 0;
+        this.endShift("time");
+      }
+      if (this.gameMode === "hostler") {
+        this.updateHostler(dt);
+        this.speed = this.hostler.speed;
+      } else if (this.mode === "foot") {
+        this.updateFoot(dt);
+        this.speed = 0;
+        this.updatePlayerVisuals(dt);
+        this.audio.setEngine(0.12, false);
+      } else {
+        this.updatePlayer(dt);
+      }
+      if (this.gameMode !== "hostler") {
+        this.updateFreight(dt);
+        this.updateAction(dt);
+        this.updateCustomer(dt);
+        this.updateFlipping(dt);
+      }
+    } else {
+      // menu / end backdrop: gentle orbit, beacon flashing
+      this.speed = 0;
+      this.updatePlayerVisuals(dt);
+    }
+    this.updateCamera(dt);
+    this.updateMarker(dt);
+
+    this.hudT -= dt;
+    if (this.hudT <= 0) {
+      this.hudT = 0.12;
+      this.emitHud();
+    }
+  }
+
+  // ------------------------------------------------ fork / skid physics
+  /**
+   * Where the fork blades are relative to the nearest skid. The pallet is a
+   * 2-way stringer skid: blades only enter through the ±Z faces, in the two
+   * channels either side of the centre stringer, at channel height.
+   */
+  private forkEngagement(): {
+    pallet: Pallet; depth: number; depthFrac: number; lat: number;
+    cgRight: number; yawOff: number; bladesIn: number; heightOk: boolean;
+    blocked: string | null; quality: "clean" | "sketchy" | "flip";
+  } | null {
+    if (this.carrying || this.mode !== "drive") return null;
+    const fwd = this.forward();
+    const right = new THREE.Vector2(Math.cos(this.heading), -Math.sin(this.heading));
+    const tipC = new THREE.Vector2(
+      this.pos.x + fwd.x * FORK_TIP, this.pos.z + fwd.y * FORK_TIP,
+    );
+    let best: ReturnType<Game["forkEngagement"]> = null;
+    let bestD = Infinity;
+    for (const p of this.pallets) {
+      if (p.state !== "staging" && p.state !== "resting") continue;
+      const pc = p.group.position;
+      const distC = Math.hypot(pc.x - this.pos.x, pc.z - this.pos.z);
+      if (distC > 7.2) continue;
+      const th = p.group.rotation.y;
+      const toLocal = (wx: number, wz: number) => {
+        const rx = wx - pc.x;
+        const rz = wz - pc.z;
+        return {
+          lx: rx * Math.cos(th) - rz * Math.sin(th),
+          lz: rx * Math.sin(th) + rz * Math.cos(th),
+        };
+      };
+      const tip = toLocal(tipC.x, tipC.y);
+      const heel = toLocal(
+        this.pos.x + fwd.x * FORK_HEEL, this.pos.z + fwd.y * FORK_HEEL,
+      );
+      // entry face: whichever ±Z face the truck is on
+      const entrySign = heel.lz >= 0 ? 1 : -1;
+      const depth = entrySign > 0
+        ? PALLET_D / 2 - tip.lz
+        : tip.lz + PALLET_D / 2;
+      if (depth < -3.1) continue; // forks not approaching this skid yet
+      const sideApproach = Math.abs(heel.lx) > PALLET_W / 2 + 0.25 &&
+        Math.abs(heel.lz) < PALLET_D / 2;
+      // blade tip positions in pallet local space
+      let bladesIn = 0;
+      let bladeBlocked = false;
+      for (const sgn of [-1, 1]) {
+        const off = FORK_OFFSET * sgn + this.sideShift;
+        const bx = this.pos.x + fwd.x * FORK_TIP + right.x * off;
+        const bz = this.pos.z + fwd.y * FORK_TIP + right.y * off;
+        const bl = toLocal(bx, bz);
+        const inChannel =
+          (bl.lx > -0.4225 && bl.lx < -0.1075) || (bl.lx > 0.1075 && bl.lx < 0.4225);
+        const overSkid = Math.abs(bl.lx) < PALLET_W / 2 + 0.04;
+        if (inChannel) bladesIn += 1;
+        else if (overSkid) bladeBlocked = true;
+      }
+      const relForkH = groundY(pc.x, pc.z) + this.forkH - pc.y;
+      const heightOk = relForkH > -0.02 && relForkH < 0.075;
+      let yawOff = th - this.heading;
+      while (yawOff > Math.PI / 2) yawOff -= Math.PI;
+      while (yawOff < -Math.PI / 2) yawOff += Math.PI;
+      const cgRight =
+        (pc.x - (this.pos.x + fwd.x * 1.685)) * right.x +
+        (pc.z - (this.pos.z + fwd.y * 1.685)) * right.y;
+      const lat = tip.lx;
+      let blocked: string | null = null;
+      if (depth > -0.06) {
+        if (sideApproach) blocked = "side";
+        else if (!heightOk) blocked = relForkH >= 0.075 ? "high" : "low";
+        else if (bladeBlocked) blocked = "stringer";
+        else if (Math.abs(yawOff) > 0.22) blocked = "angle";
+        else if (depth > 1.1) blocked = "deep";
+      }
+      const depthFrac = THREE.MathUtils.clamp(depth / PALLET_D, 0, 1.15);
+      // side-shifted hard over = load rides off-centre: sketchy pick
+      const shiftOff = Math.abs(this.sideShift);
+      let quality: "clean" | "sketchy" | "flip" = "clean";
+      if (bladesIn < 2 || depthFrac < 0.42 ||
+          (Math.abs(lat) > 0.13 && depthFrac < 0.78) ||
+          (Math.abs(yawOff) > 0.16 && depthFrac < 0.82)) {
+        quality = "flip";
+      } else if (depthFrac < 0.82 || Math.abs(lat) > 0.07 ||
+                 Math.abs(yawOff) > 0.07 || shiftOff > 0.085) {
+        quality = "sketchy";
+      }
+      // Prefer the skid the forks are actually lined up on at fork
+      // height — e.g. deck freight above a floor pallet: nearest-centre
+      // used to pick the floor skid and block the deck pick as "high".
+      const score = (heightOk ? 0 : 6) + (blocked ? 2 : 0) +
+        Math.abs(depth - 0.45) * 1.2 + distC * 0.15 +
+        (bladesIn < 2 ? 0.8 : 0);
+      if (score < bestD) {
+        best = {
+          pallet: p, depth, depthFrac, lat, cgRight, yawOff,
+          bladesIn, heightOk, blocked, quality,
+        };
+        bestD = score;
+      }
+    }
+    return best;
+  }
+
+  private startFlip(p: Pallet, axis: "roll" | "pitch", dir: number, fromHeight: number) {
+    if (this.carrying === p) this.carrying = null;
+    if (this.pending === p) this.pending = null;
+    p.state = "flipping";
+    this.stats.flips += 1;
+    this.emitPallet(p, "flipping");
+    p.flip = {
+      axis, dir, ang: 0, vel: 0.6,
+      vy: fromHeight > 0.3 ? 0 : 0,
+      restAng: axis === "roll" ? 1.42 : 1.58,
+      baseY: Math.min(p.group.position.y, groundY(p.group.position.x, p.group.position.z) + 0.55),
+    };
+    p.group.rotation.order = "YXZ";
+    this.damage += Math.round(6 + p.weight / 700);
+    this.audio.thud(true);
+    this.audio.clank();
+    this.violate("flip", "flipped a pallet — off-centre pick", 9, "flip");
+    this.showToast("Pallet flipped! Freight wrecked — crew will clear it", true);
+    this.emitHud();
+  }
+
+  private updateFlipping(dt: number) {
+    for (const p of this.pallets) {
+      if (p.state !== "flipping" || !p.flip) continue;
+      const f = p.flip;
+      // gravity torque grows as the load passes its balance point
+      f.vel += (2.2 + Math.sin(Math.min(f.ang, Math.PI / 2)) * 6.5) * dt;
+      f.ang += f.vel * dt;
+      const gY = f.baseY;
+      if (f.ang >= f.restAng) {
+        f.ang = f.restAng;
+        if (f.vel > 1.6) {
+          f.vel = -f.vel * 0.22; // bounce off the floor
+          this.audio.thud(true);
+        } else {
+          p.state = "wrecked";
+          p.flip = null;
+          this.scheduleRespawn(p);
+          continue;
+        }
+      }
+      if (f.axis === "roll") {
+        p.group.rotation.z = -f.dir * f.ang;
+        p.group.position.y = gY + 0.02 +
+          Math.sin(Math.min(f.ang, Math.PI / 2)) * p.height * 0.32;
+      } else {
+        p.group.rotation.x = -f.ang;
+        p.group.position.y = gY + 0.02 +
+          Math.sin(Math.min(f.ang, Math.PI / 2)) * p.height * 0.3;
+      }
+    }
+  }
+
+  // ------------------------------------------------------------ on foot
+  private updateFoot(dt: number) {
+    const input = this.inputAxis();
+    const wantRun = this.keys.has("shift");
+    const carrying = this.carryingBoardFor !== null || this.carryingBarsFor !== null;
+    const maxSpeed = carrying ? 1.3 : wantRun ? 2.75 : 1.6;
+    this.footHeading += -input.steer * 2.1 * dt;
+    const target = input.drive * maxSpeed;
+    this.footSpeed += THREE.MathUtils.clamp(
+      target - this.footSpeed, -dt * 6, dt * 4,
+    );
+    if (Math.abs(this.footSpeed) > 0.02) {
+      const fx = -Math.sin(this.footHeading);
+      const fz = -Math.cos(this.footHeading);
+      this.footPos.x += fx * this.footSpeed * dt;
+      this.footPos.z += fz * this.footSpeed * dt;
+      this.footPhase += dt * Math.abs(this.footSpeed) * 3.6;
+    }
+    this.collideFoot();
+    this.footPos.y = groundY(this.footPos.x, this.footPos.z) +
+      (this.trailerDoorAt(this.footPos.x, this.footPos.z) &&
+       this.gameMode !== "hostler" ? 0.1 : 0);
+    // running on the dock gets a bark from Brendon
+    if (wantRun && Math.abs(this.footSpeed) > 2.1) {
+      this.runWarnT += dt;
+      if (this.runWarnT > 1.4) {
+        this.runWarnT = 0;
+        this.bark("running");
+      }
+    } else {
+      this.runWarnT = Math.max(0, this.runWarnT - dt);
+    }
+    // entering a trailer with no dock lock is a violation
+    if (this.gameMode !== "hostler") {
+      const door = this.trailerDoorAt(this.footPos.x, this.footPos.z);
+      if (door && Math.abs(this.footPos.x - door.x) < 1.4 &&
+          (this.footPos.z - doorWallZ(door)) * doorDir(door) > 0.4 &&
+          !this.doorState.get(door.num)?.lock) {
+        this.violate("footnolock", "entered trailer without dock lock", 8, "noLock");
+      }
+    }
+    // visuals
+    const w = this.walker;
+    w.group.position.set(
+      this.footPos.x,
+      this.footPos.y + Math.abs(Math.sin(this.footPhase)) * 0.035,
+      this.footPos.z,
+    );
+    w.group.rotation.y = this.footHeading;
+    animateWalk(w, this.footPhase, Math.min(1, Math.abs(this.footSpeed) / 1.6));
+    if (carrying) {
+      w.armL.rotation.x = 2.75;
+      w.armR.rotation.x = 2.75;
+      const fx = -Math.sin(this.footHeading);
+      const fz = -Math.cos(this.footHeading);
+      this.carriedBoard.position.set(
+        this.footPos.x + fx * 0.18, this.footPos.y + 1.86, this.footPos.z + fz * 0.18,
+      );
+      this.carriedBoard.rotation.y = this.footHeading;
+      this.carriedBoard.rotation.x = 0.1;
+      this.carriedBars.position.set(
+        this.footPos.x + fx * 0.18, this.footPos.y + 1.72, this.footPos.z + fz * 0.18,
+      );
+      this.carriedBars.rotation.y = this.footHeading;
+      this.carriedBars.rotation.x = 0.06;
+    }
+  }
+
+  private collideFoot() {
+    const r = 0.34;
+    const p = this.footPos;
+    if (this.gameMode === "hostler") {
+      // David on foot in the yard: whole apron, building + office solid
+      p.x = THREE.MathUtils.clamp(p.x, SITE.fenceW + 2, SITE.fenceE - 2);
+      p.z = THREE.MathUtils.clamp(p.z, SITE.fenceN + 2, SITE.fenceS - 2);
+      for (const b of [
+        { minX: -42, maxX: 70, minZ: -26, maxZ: 26 },
+        { minX: -42, maxX: -28, minZ: 26, maxZ: 38 },
+      ]) {
+        const cx = THREE.MathUtils.clamp(p.x, b.minX, b.maxX);
+        const cz = THREE.MathUtils.clamp(p.z, b.minZ, b.maxZ);
+        const dx = p.x - cx;
+        const dz = p.z - cz;
+        const d2 = dx * dx + dz * dz;
+        if (d2 < r * r) {
+          if (d2 > 0.0001) {
+            const d = Math.sqrt(d2);
+            p.x = cx + (dx / d) * r;
+            p.z = cz + (dz / d) * r;
+          } else {
+            p.z = b.minZ - r; // inside the box: step back out north
+          }
+        }
+      }
+      return;
+    }
+    // office + employee parking southwest: walkable on foot (the lift
+    // stays out — its south clamp never lets it through the door)
+    const inOfficeZone = p.z > 25.4 && p.x > -70 && p.x < -26.5;
+    if (inOfficeZone) {
+      p.x = THREE.MathUtils.clamp(p.x, -68, -26.8);
+      p.z = Math.min(p.z, 54.5);
+    } else {
+    // hall / ramp / yard bounds: the ramp wedge's cheeks are solid —
+    // on the slope you stay between the curbs, beside it you stay off
+    if (p.x < RAMP.xTop && p.x > RAMP.xBot) {
+      if (p.z >= RAMP.zMin && p.z <= RAMP.zMax) {
+        p.z = THREE.MathUtils.clamp(p.z, RAMP.zMin + 0.45, RAMP.zMax - 0.45);
+      } else if (p.z > RAMP.zMax && p.z < RAMP.zMax + 0.45) {
+        p.z = RAMP.zMax + 0.45;
+      } else if (p.z < RAMP.zMin && p.z > RAMP.zMin - 0.45) {
+        p.z = RAMP.zMin - 0.45;
+      }
+    }
+    if (p.x <= RAMP.xBot) {
+      p.x = Math.max(p.x, YARD.xMin);
+      p.z = THREE.MathUtils.clamp(p.z, YARD.zMin, YARD.zMax);
+    } else if (p.x < RAMP.xTop) {
+      // outside, beside the ramp: the west wall stops you
+      const inRampMouth = p.z > RAMP.zMin + 0.4 && p.z < RAMP.zMax - 0.4;
+      if (!inRampMouth) p.x = Math.min(p.x, RAMP.xTop - 0.5);
+    } else if (p.x < -HALL.halfW + 0.5) {
+      const inRampMouth = p.z > RAMP.zMin + 0.4 && p.z < RAMP.zMax - 0.4;
+      if (!inRampMouth) p.x = -HALL.halfW + 0.5;
+    }
+    p.x = Math.min(p.x, HALL.halfW - 0.6);
+    // trailer entry on foot, either side: only through open doors
+    for (const side of ["north", "south"] as const) {
+      const wz = side === "south" ? HALL.south : HALL.north;
+      const dir = side === "south" ? 1 : -1;
+      const out = (p.z - wz) * dir; // >0 = beyond the wall (in trailer)
+      if (out <= -0.5) continue;
+      const door = OPEN_DOORS.find(
+        (d) => d.side === side && Math.abs(p.x - d.x) < 1.45);
+      if (door && out > -0.2) {
+        p.x = THREE.MathUtils.clamp(
+          p.x, door.x - TRAILER.width / 2 + 0.32, door.x + TRAILER.width / 2 - 0.32,
+        );
+        const maxOut = TRAILER.depth - 0.6;
+        if (out > maxOut) p.z = wz + dir * maxOut;
+      } else {
+        const nearOpen = OPEN_DOORS.some(
+          (d) => d.side === side && Math.abs(p.x - d.x) < 1.1);
+        if (!nearOpen) p.z = wz - dir * 0.5;
+      }
+    }
+    }
+    for (const c of this.warehouse.colliders) {
+      const cx = THREE.MathUtils.clamp(p.x, c.minX, c.maxX);
+      const cz = THREE.MathUtils.clamp(p.z, c.minZ, c.maxZ);
+      const dx = p.x - cx;
+      const dz = p.z - cz;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < r * r && d2 > 0.0001) {
+        const d = Math.sqrt(d2);
+        p.x = cx + (dx / d) * r;
+        p.z = cz + (dz / d) * r;
+      }
+    }
+    // staged freight + own truck + customer vehicle are solid
+    for (const pal of this.pallets) {
+      if (pal.state !== "staging" && pal.state !== "resting") continue;
+      const dx = p.x - pal.group.position.x;
+      const dz = p.z - pal.group.position.z;
+      const d = Math.hypot(dx, dz);
+      if (d < 0.82 && d > 0.001) {
+        p.x = pal.group.position.x + (dx / d) * 0.82;
+        p.z = pal.group.position.z + (dz / d) * 0.82;
+      }
+    }
+    const td = Math.hypot(p.x - this.pos.x, p.z - this.pos.z);
+    if (td < 1.05 && td > 0.001) {
+      p.x = this.pos.x + ((p.x - this.pos.x) / td) * 1.05;
+      p.z = this.pos.z + ((p.z - this.pos.z) / td) * 1.05;
+    }
+    if (this.customer) {
+      const rect = this.customerRect();
+      const cx = THREE.MathUtils.clamp(p.x, rect.minX, rect.maxX);
+      const cz = THREE.MathUtils.clamp(p.z, rect.minZ, rect.maxZ);
+      const dx = p.x - cx;
+      const dz = p.z - cz;
+      const d = Math.hypot(dx, dz);
+      if (d < r && d > 0.001) {
+        p.x = cx + (dx / d) * r;
+        p.z = cz + (dz / d) * r;
+      }
+    }
+  }
+
+  // ------------------------------------------------------------ customer
+  private customerRect() {
+    const c = this.customer;
+    const z = c ? c.z : CUSTOMER_SPOT.z;
+    return {
+      minX: CUSTOMER_SPOT.x - 1.02, maxX: CUSTOMER_SPOT.x + 1.02,
+      minZ: z - 3.65, maxZ: z + 2.62,
+    };
+  }
+
+  private customerBedZone(): {
+    cx: number; cz: number; halfW: number; halfD: number; floorY: number;
+  } | null {
+    if (!this.customer || this.customer.state !== "waiting") return null;
+    const bed = this.customer.rig.bed;
+    return {
+      cx: CUSTOMER_SPOT.x, cz: this.customer.z + bed.cz,
+      halfW: bed.halfW, halfD: bed.halfD,
+      floorY: RAMP.yardY + bed.floorY,
+    };
+  }
+
+  private spawnCustomer() {
+    this.customerSeq += 1;
+    const useTrailer = this.customerSeq % 2 === 0;
+    const colors = [0x8c2f26, 0x2456a6, 0x37424e, 0xd8d5cd, 0x2e6b46];
+    const rig = useTrailer
+      ? buildCarTrailer(pick(colors))
+      : buildPickup(pick(colors));
+    rig.group.traverse((o) => {
+      if (o instanceof THREE.Mesh) o.castShadow = false;
+    });
+    rig.group.position.set(CUSTOMER_SPOT.x, RAMP.yardY, 27);
+    this.scene.add(rig.group);
+    const person = buildPerson({
+      vest: pick([0x7a3b12, 0x2e4057, 0x595959, 0x2e6b46]),
+      skin: pick([0xe0b08a, 0x8a5a3b, 0xc98e64, 0xf0c39c]),
+      hat: pick(["cap", "none", "beanie"] as const),
+      hatColor: pick([0x23262b, 0x7a1f1f, 0x2e4057]),
+      shirt: pick([0x7a3b12, 0x2e4057, 0x595959, 0x8c2f26]),
+      pants: pick([0x2e4057, 0x3a3a34, 0x23262b]),
+      build: pick(["normal", "heavy", "skinny"] as const),
+      hairColor: pick([0x14100e, 0x4a2c14, 0x8a6a40, 0x595959]),
+      hairStyle: pick(["short", "long", "ponytail"] as const),
+      beardColor: 0x3a2a1a,
+      beardLength: pick([0, 0, 0.12, 0.22]),
+      female: rnd() > 0.55,
+      shoes: 0x2a2118,
+    });
+    person.group.position.set(SAFE_ZONE.x, RAMP.yardY, SAFE_ZONE.z);
+    person.group.visible = false;
+    this.scene.add(person.group);
+    this.customer = {
+      rig, person, state: "arriving", z: 27, waitT: 0, loadedPallet: null,
+    };
+    // make sure their will-call pallet is on the dock somewhere
+    const hasWillCall = this.pallets.some(
+      (p) => p.dest === WILL_CALL && p.group.visible &&
+        p.group.position.z > HALL.north &&
+        (p.state === "staging" || p.state === "resting" || p.state === "carried"),
+    );
+    if (!hasWillCall) {
+      const slot = pick(STAGING_SLOTS);
+      this.spawnPallet(slot[0], slot[1], { forceWillCall: true });
+    }
+    this.showToast("Customer pulling up at will-call — their pallet is marked WILL CALL", false);
+    this.audio.horn();
+  }
+
+  private updateCustomer(dt: number) {
+    if (!this.customer) {
+      if (this.running && this.timeLeft > 40) {
+        this.customerTimer -= dt;
+        if (this.customerTimer <= 0) this.spawnCustomer();
+      }
+      return;
+    }
+    const c = this.customer;
+    const playerNear = Math.hypot(
+      this.pos.x - CUSTOMER_SPOT.x, this.pos.z - c.z,
+    ) < 5 && this.mode === "drive";
+    if (c.state === "arriving") {
+      const dz = CUSTOMER_SPOT.z - c.z;
+      const speed = playerNear ? 0 : Math.min(3.4, Math.abs(dz) * 0.55 + 0.25);
+      c.z -= speed * dt;
+      if (Math.abs(dz) < 0.08) {
+        c.z = CUSTOMER_SPOT.z;
+        c.state = "waiting";
+        c.person.group.visible = true;
+        this.showToast(
+          c.rig.kind === "pickup"
+            ? "Customer's waiting in the safe zone — load their truck bed from the rear"
+            : "Customer's waiting in the safe zone — load their trailer from the rear",
+          false,
+        );
+      }
+    } else if (c.state === "waiting") {
+      c.waitT += dt;
+      c.person.armR.rotation.x = 2.6 + Math.sin(this.elapsed * 5) * 0.45; // waving
+      c.person.group.rotation.y = Math.atan2(
+        -(this.pos.x - SAFE_ZONE.x), -(this.pos.z - SAFE_ZONE.z),
+      ) + Math.PI;
+      if (c.waitT > 260) {
+        c.state = "leaving";
+        c.person.group.visible = false;
+        this.showToast("Customer gave up waiting and left", true);
+        this.score = Math.max(0, this.score - 40);
+      }
+    } else if (c.state === "loaded") {
+      c.waitT += dt;
+      c.person.armR.rotation.x = 0;
+      if (c.waitT > 3.2) {
+        c.state = "leaving";
+        c.person.group.visible = false;
+        this.showToast("Customer strapped down and rolling out", false);
+      }
+    } else if (c.state === "leaving") {
+      if (!playerNear) c.z -= 3.6 * dt;
+      if (c.loadedPallet) {
+        c.loadedPallet.group.position.z =
+          c.z + c.rig.bed.cz;
+      }
+      if (c.z < -17) {
+        this.scene.remove(c.rig.group);
+        this.scene.remove(c.person.group);
+        if (c.loadedPallet) {
+          this.scene.remove(c.loadedPallet.group);
+          this.pallets = this.pallets.filter((q) => q !== c.loadedPallet);
+        }
+        this.customer = null;
+        this.customerTimer = rr(34, 52);
+        return;
+      }
+    }
+    c.rig.group.position.set(CUSTOMER_SPOT.x, RAMP.yardY, c.z);
+    for (const w of c.rig.wheels) {
+      if (c.state === "arriving" || c.state === "leaving") w.rotation.x -= dt * 6;
+    }
+  }
+
+  private updatePlayer(dt: number) {
+    const input = this.inputAxis();
+    const loadFactor = this.carrying
+      ? THREE.MathUtils.clamp(this.carrying.weight / CAPACITY_LB, 0.1, 1.35)
+      : 0;
+    // governed at 8 mph, a touch less with a heavy load on the forks.
+    // Simulator inching: in the precision focus view the last stretch
+    // into the skid creeps — you feather it in, not ram it.
+    let maxFwd = MAX_MPH / 2.237 - loadFactor * 0.3;
+    if (this.autoFpActive && !this.carrying) {
+      const engC = this.forkEngagement();
+      if (engC && engC.depth > -0.9) maxFwd = Math.min(maxFwd, 0.85);
+      else if (engC && engC.depth > -1.8) maxFwd = Math.min(maxFwd, 1.5);
+    }
+    const maxRev = 2.3;
+
+    const prevSpeed = this.speed;
+    if (input.drive > 0) {
+      const accel = (this.speed < -0.1 ? 4.2 : 2.5 - loadFactor * 0.9) * input.drive;
+      this.speed += accel * dt;
+    } else if (input.drive < 0) {
+      const accel = (this.speed > 0.1 ? 4.6 : 2.0 - loadFactor * 0.6) * input.drive;
+      this.speed += accel * dt;
+    } else {
+      const decel = 1.1 * dt;
+      this.speed = Math.abs(this.speed) <= decel ? 0 : this.speed - Math.sign(this.speed) * decel;
+    }
+    this.speed = THREE.MathUtils.clamp(this.speed, -maxRev, maxFwd);
+    const decelRate = dt > 0 ? (prevSpeed - this.speed) / dt : 0;
+
+    // rear-wheel steering: steer axle at the back, so yaw flips in reverse
+    const targetSteer = input.steer * 0.58;
+    const steerRate = 2.6 * dt;
+    this.steer += THREE.MathUtils.clamp(targetSteer - this.steer, -steerRate, steerRate);
+    let yawRate = 0;
+    if (Math.abs(this.speed) > 0.02) {
+      const wheelbase = 1.46;
+      yawRate = (this.speed / wheelbase) * Math.tan(-this.steer);
+      this.heading += yawRate * dt;
+      const lat = Math.abs(this.speed * yawRate);
+      // governed at 8 mph: low travel-height carry does not tip.
+      // Risk only builds carrying way too high.
+      const highFactor = this.forkH > 1.05
+        ? (this.forkH - 1.05) * 1.5 : 0.03;
+      this.tipRisk = THREE.MathUtils.clamp(
+        (lat * highFactor * (0.6 + loadFactor)) / 2.2, 0, 1.4,
+      );
+      if (this.tipRisk > 0.78 && this.carrying) {
+        this.bark("tip");
+        this.tipT += dt;
+        if (this.tipRisk > 1.12 && this.tipT > 0.55) {
+          this.tipOver();
+          return;
+        }
+      } else {
+        this.tipT = Math.max(0, this.tipT - dt * 2);
+      }
+    } else {
+      this.tipRisk = Math.max(0, this.tipRisk - dt * 2);
+    }
+
+    const fwd = this.forward();
+    this.pos.x += fwd.x * this.speed * dt;
+    this.pos.z += fwd.y * this.speed * dt;
+    this.collide(dt);
+
+    // hydraulics: lift slower under load, tilt limited. Forks lower right
+    // to the floor so the blades can slide into a skid's openings; tilted
+    // forward, the tips scrape the floor and hold the heel up a touch.
+    // mouse wheel hydraulics drain at a fine-control rate
+    const tiltStep = THREE.MathUtils.clamp(this.pendingTilt, -0.28 * dt, 0.28 * dt);
+    this.pendingTilt -= tiltStep;
+    this.tilt = THREE.MathUtils.clamp(
+      this.tilt + input.tilt * 0.22 * dt + tiltStep, -0.09, 0.19,
+    );
+    if (this.tilt <= -0.09 || this.tilt >= 0.19) this.pendingTilt = 0;
+    const tipDrop = this.tilt < 0 ? Math.sin(-this.tilt) * 1.27 : 0;
+    const liftRate = input.fork > 0 ? 0.85 - loadFactor * 0.4 : 0.95;
+    const forkStep = THREE.MathUtils.clamp(this.pendingFork, -0.95 * dt, 0.95 * dt);
+    this.pendingFork -= forkStep;
+    this.forkH = THREE.MathUtils.clamp(
+      this.forkH + input.fork * liftRate * dt + forkStep,
+      FORK_MIN_H + tipDrop, 3.05,
+    );
+    if (this.forkH <= FORK_MIN_H + tipDrop + 0.001 || this.forkH >= 3.049) {
+      this.pendingFork = 0;
+    }
+    // side shifter: carriage + both forks slide left/right together.
+    // Works empty and loaded for lining up / placing tight; with the
+    // blades buried it shoves the skid sideways into place.
+    if (input.side !== 0) {
+      const before = this.sideShift;
+      this.sideShift = THREE.MathUtils.clamp(
+        this.sideShift + input.side * dt * (this.carrying ? 0.055 : 0.085),
+        -SIDE_SHIFT_MAX, SIDE_SHIFT_MAX,
+      );
+      const delta = this.sideShift - before;
+      if (delta !== 0 && !this.carrying) {
+        const engNow = this.forkEngagement();
+        if (engNow && engNow.depth > 0.12 && engNow.blocked !== "side") {
+          const rightV = new THREE.Vector2(
+            Math.cos(this.heading), -Math.sin(this.heading));
+          const gp = engNow.pallet.group.position;
+          gp.x += rightV.x * delta * 0.85;
+          gp.z += rightV.y * delta * 0.85;
+          this.emitPallet(engNow.pallet, engNow.pallet.state);
+        }
+      }
+    }
+    if (this.elapsed > this.mouseForkDirT) this.mouseForkDir = 0;
+
+    // ---- pick: blades must be inside the skid, then lift takes the weight
+    const eng = this.forkEngagement();
+    if (eng && eng.depth > 0.16 && (input.fork > 0 || this.mouseForkDir > 0) &&
+        eng.blocked !== "stringer" && eng.blocked !== "side" &&
+        eng.blocked !== "angle" && eng.blocked !== "high" &&
+        eng.blocked !== "low") {
+      const p = eng.pallet;
+      const relForkH = groundY(p.group.position.x, p.group.position.z) +
+        this.forkH - p.group.position.y;
+      if (relForkH >= 0.008 && relForkH < 0.1) {
+        if (p.strapped) {
+          if (this.forkHitCd <= 0) {
+            this.forkHitCd = 3.2;
+            this.bark("hazmat", true);
+            this.showToast(
+              "That hazmat is strapped to the rails — get off and unstrap it first",
+              true,
+            );
+          }
+        } else if (this.claimCheck && !this.claimCheck(`p${p.id}`)) {
+          if (this.forkHitCd <= 0) {
+            this.forkHitCd = 3.2;
+            this.showToast("A teammate already claimed that pallet — grab another one", true);
+          }
+        } else if (eng.depthFrac < 0.3) {
+          // tips only under the edge: the skid rocks and nudges, it
+          // does not fall — drive in deeper before lifting
+          if (this.nudgeCd <= 0) {
+            this.nudgeCd = 2.4;
+            this.showToast(
+              "Fork tips only — skid rocked, not falling. Drive in deeper, then lift",
+              true,
+            );
+            this.audio.clank();
+          }
+          const f2 = this.forward();
+          p.group.position.x += f2.x * 0.03;
+          p.group.position.z += f2.y * 0.03;
+        } else {
+          this.carrying = p;
+          p.state = "carried";
+          this.emitPallet(p, "carried");
+          if ((p.fromInbound !== null || p.fromTrap) && !p.countedUnload) {
+            p.countedUnload = true;
+            this.unloaded += 1;
+            this.score += 20;
+            this.showToast(
+              p.fromInbound !== null
+                ? `Inbound pallet out of Door ${p.fromInbound} +20 — scan it, then sort it`
+                : "Trap pallet out +20 — scan it, then sort it",
+              false,
+            );
+          }
+          p.group.rotation.order = "YXZ";
+          const leanZ = THREE.MathUtils.clamp(
+            -eng.cgRight * 1.5 - (eng.bladesIn < 2 ? Math.sign(eng.cgRight || 1) * 0.13 : 0),
+            -0.34, 0.34,
+          );
+          const pitchX = eng.depthFrac < 0.85
+            ? -(0.85 - eng.depthFrac) * 0.22 : 0;
+          p.support = {
+            lat: eng.cgRight, depth: eng.depthFrac, yawOff: eng.yawOff,
+            lean: leanZ, leanDir: pitchX,
+          };
+          this.pickSideShift = this.sideShift;
+          this.loadShift = eng.quality === "flip" ? 0.58
+            : eng.quality === "sketchy" ? 0.32 : 0;
+          this.audio.clank();
+          if (eng.quality === "flip") {
+            this.bark("sketchy");
+            this.showToast(
+              eng.bladesIn < 2
+                ? "One-blade pick — it's hanging crooked. Set it down NOW and square up"
+                : "Bad pick — load leaning hard. Set it down and re-pick square",
+              true,
+            );
+          } else if (eng.quality === "sketchy") {
+            this.bark("sketchy");
+            this.showToast(
+              eng.depthFrac < 0.65
+                ? "Shallow pick — barely on the fork tips. Set it down and drive in deeper"
+                : Math.abs(this.sideShift) > 0.085
+                  ? "Picked side-shifted hard over — load rides off-centre, centre it up"
+                  : "Crooked pick — load is leaning. Square up or it'll dump",
+              true,
+            );
+          } else if (eng.depthFrac > 0.9 && Math.abs(eng.lat) < 0.05) {
+            this.score += 5;
+            this.showToast(
+              p.kind === "long"
+                ? "Long load on crosswise — forked from the side, turn slow +5"
+                : "Clean pick — both forks home +5",
+              false,
+            );
+          }
+          if (p.overweight && !p.scanned) {
+            this.showToast("That load is squatting the tires…", true);
+          }
+          this.emitHud();
+        }
+      }
+    }
+
+    // ---- carried pallet rides the forks, leaning if the pick was crooked
+    if (this.carrying) {
+      const p = this.carrying;
+      const sup = p.support;
+      // instability builds with speed, turning, braking, height, forward tilt
+      const latAccel = Math.abs(this.speed * yawRate);
+      let stress = 0;
+      // proper pick at travel height: no slide/tip at governor speed.
+      // Only a bad pick (lean/off-centre/shallow) or carrying way
+      // too high builds instability.
+      stress += Math.max(0, Math.abs(sup.lean) - 0.07) *
+        Math.abs(this.speed) * 0.55;
+      if (this.forkH > 1.05 || Math.abs(sup.lat) > 0.13) {
+        stress += latAccel * (0.05 + Math.abs(sup.lat) * 0.9) *
+          (this.forkH > 1.05 ? 1 : 0.35);
+      }
+      if (decelRate > 2.2 && sup.depth < 0.8) stress += (decelRate - 2.2) * 0.14;
+      if (this.forkH > 1.6 && Math.abs(this.speed) > 1.4) stress += 0.12;
+      if (this.tilt < -0.02 && this.forkH > 0.85 &&
+          Math.abs(this.speed) > 1) stress += 0.16;
+      if (p.kind === "long") {
+        // long skinny load: swings wide, hates fast turns
+        stress += latAccel * 0.22;
+      }
+      // load side-shifted off-centre builds stress at speed
+      if (Math.abs(this.sideShift) > 0.07 && Math.abs(this.speed) > 0.8) {
+        stress += (Math.abs(this.sideShift) - 0.07) * Math.abs(this.speed) * 0.7;
+      }
+      const settle = Math.abs(this.speed) < 0.5 && this.forkH < 0.45 && this.tilt > 0.03;
+      this.loadShift = THREE.MathUtils.clamp(
+        this.loadShift + (settle ? -dt * 0.25 : stress * dt), 0, 1.2,
+      );
+      if (this.loadShift >= 1) {
+        const dir = Math.sign(sup.lat) || (yawRate > 0 ? -1 : 1);
+        this.startFlip(p, "roll", dir, this.forkH);
+      } else {
+        const right = new THREE.Vector2(Math.cos(this.heading), -Math.sin(this.heading));
+        const centerDist = Math.min(2.3, 2.755 - sup.depth * PALLET_D);
+        const slide = this.loadShift * 0.14 * (Math.sign(sup.lat) || 1);
+        const shiftDelta = this.sideShift - this.pickSideShift;
+        const palX = this.pos.x + fwd.x * centerDist +
+          right.x * (sup.lat + slide + shiftDelta);
+        const palZ = this.pos.z + fwd.y * centerDist +
+          right.y * (sup.lat + slide + shiftDelta);
+        p.group.position.set(
+          palX,
+          groundY(palX, palZ) + this.forkH + CARRIED_Y_OFF,
+          palZ,
+        );
+        const sway = Math.sin(this.elapsed * 7) * 0.012 * this.loadShift;
+        p.group.rotation.set(
+          sup.leanDir + this.tilt * 0.85 - this.loadShift * 0.05 +
+            this.slopePitch(this.pos.x, this.pos.z, this.heading),
+          this.heading + sup.yawOff,
+          sup.lean * (1 + this.loadShift * 1.6) + sway,
+        );
+        // set-down: lowering onto floor, deck or customer bed
+        if (input.fork < 0 || this.mouseForkDir < 0) {
+          const restY = this.restHeightFor(p);
+          if (groundY(p.group.position.x, p.group.position.z) + this.forkH + CARRIED_Y_OFF <= restY + 0.015) {
+            if (this.loadShift > 0.88 && Math.abs(sup.lean) > 0.16) {
+              this.startFlip(p, "roll", Math.sign(sup.lat) || 1, 0.15);
+            } else {
+              this.setDown(p, restY);
+            }
+          }
+        }
+      }
+    }
+
+    // leaving hazmat unstrapped in a trailer costs safety
+    for (const q of this.pallets) {
+      if (q.needsStrap && !q.strapWarned &&
+          Math.hypot(q.group.position.x - this.pos.x,
+            q.group.position.z - this.pos.z) > 9) {
+        q.strapWarned = true;
+        this.safety = Math.max(0, this.safety - 8);
+        this.violations += 1;
+        this.bark("hazmat", true);
+        this.showToast("⚠ You left hazmat unstrapped in the trailer (−8 safety)", true);
+      }
+    }
+    // pending load completes once the truck backs clear
+    if (this.pending) {
+      const d = Math.hypot(
+        this.pending.group.position.x - this.pos.x,
+        this.pending.group.position.z - this.pos.z,
+      );
+      if (d > 3.1) this.completePending();
+    }
+
+    this.oshaChecks(dt, input);
+    this.updatePlayerVisuals(dt);
+
+    this.audio.setEngine(
+      Math.abs(this.speed) / 3.6 + (input.drive !== 0 ? 0.25 : 0),
+      input.fork !== 0 || input.tilt !== 0,
+    );
+    if (this.speed < -0.35) {
+      this.reverseBeepT -= dt;
+      if (this.reverseBeepT <= 0) {
+        this.reverseBeepT = 0.85;
+        this.audio.reverseBeep();
+      }
+    }
+    if (Math.abs(this.speed) < 0.1 && input.drive === 0) {
+      this.idleT += dt;
+      if (this.idleT > 26) {
+        this.idleT = 0;
+        this.bark("idle");
+      }
+    } else {
+      this.idleT = 0;
+    }
+  }
+
+  private restHeightFor(p: Pallet): number {
+    const px = p.group.position.x;
+    const pz = p.group.position.z;
+    const forkWorldY = groundY(this.pos.x, this.pos.z) + this.forkH;
+    // customer truck bed / utility trailer
+    const bed = this.customerBedZone();
+    if (bed && Math.abs(px - bed.cx) < bed.halfW + 0.55 &&
+        Math.abs(pz - bed.cz) < bed.halfD + 0.55 && forkWorldY > bed.floorY - 0.5) {
+      return bed.floorY;
+    }
+    // double-stack: flat/stable skid onto a resting flat/box/crate
+    // skid (never onto barrels/tires/machinery, barrels never on top)
+    if ((p.kind === "flat" || (p.kind === "boxes" && p.height < 1.25)) &&
+        !p.hazmat) {
+      const support = this.pallets.find((q) =>
+        q !== p && (q.state === "resting" || q.state === "staging" ||
+          q.state === "loaded") &&
+        (q.kind === "flat" || q.kind === "boxes" || q.kind === "crate") &&
+        Math.abs(q.group.position.x - px) < 0.5 &&
+        Math.abs(q.group.position.z - pz) < 0.5 &&
+        forkWorldY > q.group.position.y + q.height - 0.45);
+      if (support) {
+        return support.group.position.y + support.height + 0.02;
+      }
+    }
+    {
+      const door = this.trailerDoorAt(px, pz);
+      if (door && Math.abs(px - door.x) < TRAILER.width / 2) {
+        const st = this.doorState.get(door.num);
+        const overBoard = st !== undefined && Math.abs(pz - st.deckZ) < 1.95;
+        if (st?.bars && st.board && overBoard && forkWorldY > st.deckY - 0.55) {
+          return st.deckY + 0.1; // top of the deck board at the chosen slot
+        }
+        return 0.1; // trailer floor
+      }
+    }
+    return groundY(px, pz) + 0.02;
+  }
+
+  private setDown(p: Pallet, restY: number) {
+    this.carrying = null;
+    this.loadShift = 0;
+    p.group.position.y = restY - 0.02;
+    p.group.rotation.set(0, p.group.rotation.y, 0);
+    p.state = "resting";
+    this.emitPallet(p, "resting");
+    this.audio.thud(false);
+    let px = p.group.position.x;
+    let pz = p.group.position.z;
+    const door = this.trailerDoorAt(px, pz);
+    const onDeck = restY > 0.9;
+    const stackSupport = this.pallets.find((q) =>
+      q !== p && (q.state === "resting" || q.state === "staging" ||
+        q.state === "loaded") &&
+      Math.abs(q.group.position.x - px) < 0.5 &&
+      Math.abs(q.group.position.z - pz) < 0.5 &&
+      Math.abs(restY - (q.group.position.y + q.height + 0.02)) < 0.06);
+    const stacked = !!stackSupport;
+    if (p.kind === "drums" && (onDeck || stacked)) {
+      this.bark("wrongLevel", true);
+      this.showToast(
+        "Barrels never ride up top — floor only, upright. Set 'em down low",
+        true,
+      );
+      return;
+    }
+    // deck freight is spotted where forks can reach it again: face at
+    // the board's rear edge, never buried deep on the deck
+    let deckSpotted = false;
+    if (door && onDeck) {
+      const st0 = this.doorState.get(door.num);
+      if (st0) {
+        const cx = THREE.MathUtils.clamp(px, door.x - 0.75, door.x + 0.75);
+        const cz = THREE.MathUtils.clamp(pz,
+          Math.min(st0.deckZ - doorDir(door) * 1.15, st0.deckZ + doorDir(door) * 1.5),
+          Math.max(st0.deckZ - doorDir(door) * 1.15, st0.deckZ + doorDir(door) * 1.5));
+        deckSpotted = Math.abs(cx - px) > 0.04 || Math.abs(cz - pz) > 0.04;
+        p.group.position.x = cx;
+        p.group.position.z = cz;
+        px = cx;
+        pz = cz;
+      }
+    }
+    const bed = this.customerBedZone();
+    const inBed = bed !== null &&
+      Math.abs(px - bed.cx) < bed.halfW + 0.55 &&
+      Math.abs(pz - bed.cz) < bed.halfD + 0.55 &&
+      restY > bed.floorY - 0.3;
+
+    // ---- customer will-call load
+    if (inBed && bed) {
+      if (p.dest !== WILL_CALL) {
+        this.showToast("That's not the customer's freight — check the label", true);
+        this.bark("wrongDoor");
+        return;
+      }
+      if (!p.scanned) {
+        this.bark("noScan", true);
+        this.showToast("Unscanned freight can't go out the door", true);
+        return;
+      }
+      const offX = Math.abs(px - bed.cx);
+      const offZ = Math.abs(pz - bed.cz);
+      if (offX > bed.halfW + 0.18 || offZ > bed.halfD + 0.18) {
+        // centre of gravity off the bed: it topples to the yard
+        this.startFlip(p, offX > offZ ? "roll" : "pitch",
+          Math.sign(px - bed.cx) || 1, 0.5);
+        return;
+      }
+      const centred = offX < 0.22 && offZ < 0.3;
+      p.state = "pending";
+      this.pending = p;
+      this.showToast(
+        centred
+          ? "Set dead centre. Back clear and they'll strap it down"
+          : "Set, but off-centre — back clear to finish, or re-pick and square it",
+        !centred,
+      );
+      if (centred) this.score += 25;
+      return;
+    }
+
+    if (door) {
+      const st = this.doorState.get(door.num);
+      if (!p.scanned) {
+        this.bark("noScan", true);
+        this.showToast("Unscanned freight can't be loaded", true);
+        return;
+      }
+      if (p.overweight) {
+        this.bark("overweight", true);
+        this.showToast("Overweight — take it to the rework lane", true);
+        return;
+      }
+      if (p.hazmat && p.leaking) {
+        this.bark("hazmat", true);
+        this.showToast("That hazmat is LEAKING — containment pad, not a trailer!", true);
+        return;
+      }
+      if (p.dest === WILL_CALL) {
+        this.showToast("That's will-call freight — it goes to the customer at the ramp", true);
+        return;
+      }
+      if (door.num !== p.dest) {
+        this.bark("wrongDoor", true);
+        this.showToast(`Wrong door — label says Door ${p.dest}`, true);
+        return;
+      }
+      if (stacked && p.kind === "flat") {
+        // double-stacked flat skid: proper loading, scored
+        p.state = "pending";
+        this.pending = p;
+        this.score += 25;
+        this.showToast(
+          "Double-stacked flat skid — that's proper loading +25. Back clear",
+          false,
+        );
+        return;
+      }
+      if (p.deck !== onDeck) {
+        this.bark(p.deck ? "deck" : "wrongLevel", true);
+        this.showToast(
+          p.deck
+            ? "Deck freight must sit on the built deck — bars and board"
+            : "Floor freight goes on the floor",
+          true,
+        );
+        return;
+      }
+      if (!st?.lock) {
+        this.violate("nolock", "entered trailer without dock lock", 8, "noLock");
+      }
+      // segregation: incompatible classes don't ride side by side
+      if (p.hazmat) {
+        const clash = this.pallets.find(
+          (q) => q !== p && q.hazmat &&
+            (q.state === "loaded" || q.state === "pending" || q.state === "resting") &&
+            Math.abs(q.group.position.x - door.x) < TRAILER.width / 2 &&
+            (q.group.position.z - doorWallZ(door)) * doorDir(door) > 0 &&
+            Math.abs(q.group.position.z - pz) < 3.2 &&
+            ((p.hazmat?.cls === "5.1") !== (q.hazmat.cls === "5.1")),
+        );
+        if (clash) {
+          this.bark("hazmat", true);
+          this.showToast(
+            `Segregation! Class ${p.hazmat.cls} can't ride next to Class ${clash.hazmat?.cls} — reposition it`,
+            true,
+          );
+          return;
+        }
+      }
+      if (!p.hazmat && onDeck) {
+        const hazBelow = this.pallets.find(
+          (q) => q.hazmat && q.state !== "carried" &&
+            Math.abs(q.group.position.x - door.x) < TRAILER.width / 2 &&
+            Math.abs(q.group.position.z - pz) < 1.6 &&
+            q.group.position.y < 0.5,
+        );
+        if (hazBelow) {
+          this.bark("hazmat", true);
+          this.showToast("Nothing gets decked over hazmat — move it", true);
+          return;
+        }
+      }
+      if (p.hazmat && !p.strapped) {
+        p.needsStrap = true;
+        p.strapWarned = false;
+        this.bark("hazmat");
+        this.showToast(
+          `Hazmat placed — park, get off, grab straps by Door ${door.num} and strap it to the rails`,
+          false,
+        );
+        this.emitHud();
+        return;
+      }
+      p.state = "pending";
+      this.pending = p;
+      this.showToast(
+        deckSpotted
+          ? "Set at the deck edge so forks can reach it. Back out clear to finish"
+          : "Set. Back out clear to finish the load",
+        false,
+      );
+      return;
+    }
+
+    // leaking hazmat goes to the containment pad, nowhere else
+    if (Math.hypot(px - HAZMAT_PAD.x, pz - HAZMAT_PAD.z) < 3.6) {
+      if (p.hazmat && p.leaking && p.scanned) {
+        p.state = "rework";
+        if (p.fromInbound !== null || p.fromTrap) this.sorted += 1;
+        this.hazmatSecured += 1;
+        this.stats.straps += 1;
+        this.score += 70;
+        this.showToast("Leaking hazmat contained on the pad +70", false);
+        this.scheduleRespawn(p);
+        return;
+      }
+      if (p.hazmat && !p.scanned) {
+        this.showToast("Scan it first — paperwork tells you if it's leaking", true);
+      }
+    }
+    // rework lane drop
+    if (Math.hypot(px - REWORK.x, pz - REWORK.z) < 3.4) {
+      if (p.overweight && p.scanned) {
+        p.state = "rework";
+        if (p.fromInbound !== null || p.fromTrap) this.sorted += 1;
+        this.score += 60;
+        this.bark("rework");
+        this.showToast("Overweight freight sent to rework +60", false);
+        this.scheduleRespawn(p);
+        return;
+      }
+      if (!p.scanned) {
+        this.showToast("Scan it first — you don't know it's overweight yet", true);
+      }
+    }
+    this.emitHud();
+  }
+
+  private completePending() {
+    const p = this.pending;
+    if (!p) return;
+    this.pending = null;
+    p.state = "loaded";
+    if (p.fromInbound !== null || p.fromTrap) this.sorted += 1;
+    this.myLoads += 1;
+    this.emitPallet(p, "loaded");
+    this.score += 100 + Math.round(this.safety / 5) +
+      (p.fromTrap || p.fromInbound !== null ? 20 : 0);
+    this.audio.scanDone();
+    this.bark("goodLoad");
+    if (p.dest === WILL_CALL && this.customer) {
+      this.customer.state = "loaded";
+      this.customer.waitT = 0;
+      this.customer.loadedPallet = p;
+      this.showToast("Customer loaded — nice work. Next one will roll up soon", false);
+    } else {
+      this.showToast(
+        p.fromInbound !== null
+          ? `Inbound freight sorted and loaded on Door ${p.dest} +20`
+          : p.fromTrap
+            ? `Trap freight sorted and loaded on Door ${p.dest} +20`
+            : `Loaded on Door ${p.dest} — nice work`,
+        false,
+      );
+      this.scheduleRespawn(p, true);
+    }
+    this.events.onTeamLoad("me");
+    if (this.myLoads === 3 || this.myLoads === 6 || this.myLoads === 9 ||
+        this.myLoads === 12) {
+      this.jonCelebrate(false);
+    }
+    this.emitHud();
+  }
+
+  private scheduleRespawn(p: Pallet, keepVisible = false) {
+    // loaded pallets stay in the trailer a while, then the trailer "pulls"
+    // and fresh freight arrives (staging or the trap) to keep flowing.
+    this.respawnQueue.push(keepVisible ? 26 : 8);
+    const delay = keepVisible ? 26000 : 7000;
+    setTimeout(() => {
+      this.scene.remove(p.group);
+      this.pallets = this.pallets.filter((q) => q !== p);
+    }, delay);
+  }
+
+  private updateFreight(dt: number) {
+    // emptied + stripped inbound trailer pulls, a fresh loaded one spots
+    if (this.running) {
+      for (const num of this.inboundDoors()) {
+        const left = this.pallets.some(
+          (q) => q.fromInbound === num &&
+            (q.state === "staging" || q.state === "resting"),
+        );
+        const st = this.doorState.get(num);
+        if (!left && st && st.barList.length === 0 && !st.board) {
+          const t = (this.inboundTimers.get(num) ?? 22) - dt;
+          if (t <= 0) {
+            this.inboundTimers.delete(num);
+            st.board = true;
+            st.barList = [1.6, 3.4, 5.2].map(
+              (zOff) => ({ zOff, height: TRAILER.deckY }),
+            );
+            st.deckY = TRAILER.deckY;
+            st.deckZ = HALL.north - 3.4; // inbound = north side
+            const rig = this.warehouse.doors.find((d) => d.def.num === num);
+            if (rig) this.refreshDeck(rig);
+            this.spawnInbound(num);
+            this.showToast(`Door ${num}: fresh inbound spotted — loaded, deck built. Break it down`, false);
+            this.bark("idle");
+          } else {
+            this.inboundTimers.set(num, t);
+          }
+        } else {
+          this.inboundTimers.delete(num);
+        }
+      }
+    }
+    // respawn staging freight
+    for (let i = this.respawnQueue.length - 1; i >= 0; i--) {
+      const t = (this.respawnQueue[i] ?? 0) - dt;
+      if (t <= 0) {
+        this.respawnQueue.splice(i, 1);
+        const free = STAGING_SLOTS.filter(
+          ([sx, sz]) => !this.pallets.some(
+            (p) => p.state === "staging" &&
+              Math.hypot(p.group.position.x - sx, p.group.position.z - sz) < 2.4,
+          ),
+        );
+        const trapDoor = DOORS.find((d) => this.isTrap(d.num));
+        const trapCount = this.pallets.filter(
+          (q) => q.fromTrap && q.state === "staging",
+        ).length;
+        if (trapDoor && trapCount < 2 && rnd() < 0.45) {
+          this.spawnPallet(trapDoor.x, HALL.north - rr(3.2, 6.4), { fromTrap: true });
+        } else {
+          const slot = free.length ? pick(free) : pick(STAGING_SLOTS);
+          this.spawnPallet(slot[0], slot[1]);
+        }
+      } else {
+        this.respawnQueue[i] = t;
+      }
+    }
+
+    // dimension scanner
+    const c = this.carrying;
+    this.scanCd -= dt;
+    if (c && !c.scanned) {
+      // drive-THROUGH dimensioner: roll through the arch at yard
+      // speed and it scans on the pass — no stopping on the scale
+      const inZone =
+        Math.abs(c.group.position.x - SCANNER.x) < 1.7 &&
+        Math.abs(c.group.position.z - SCANNER.z) < 2.6;
+      if (inZone) {
+        this.scanT += dt * (Math.abs(this.speed) < 0.4 ? 1.5 : 1.15);
+        this.warehouse.scannerLasers.visible = true;
+        if (this.scanT > 0.2 && this.scanT < 0.3) this.audio.beep();
+        if (this.scanT >= 0.55) {
+          this.scanT = 0;
+          this.warehouse.scannerLasers.visible = false;
+          c.scanned = true;
+          this.stats.scans += 1;
+          this.emitPallet(c, "carried");
+          const label = c.group.getObjectByName("proLabel");
+          if (label) label.visible = true;
+          this.audio.scanDone();
+          this.score += 15;
+          if (c.hazmat && c.leaking && c.scanned) {
+      return {
+        text: `LEAKING ${c.hazmat.un} — set it on the yellow HAZMAT CONTAINMENT pad, upright`,
+        target: new THREE.Vector3(HAZMAT_PAD.x, 0, HAZMAT_PAD.z),
+      };
+    }
+    if (c.overweight) {
+            this.bark("overweight", true);
+            this.showToast(
+              `OVERWEIGHT: ${c.weight.toLocaleString()} lb > ${CAPACITY_LB.toLocaleString()} lb capacity`,
+              true,
+            );
+          } else {
+            this.bark("scan");
+            this.showToast(
+              c.hazmat && c.leaking
+                ? `⚠ ${c.hazmat.un} Class ${c.hazmat.cls} ${c.hazmat.name} — LEAKING. Containment pad!`
+                : c.hazmat
+                  ? `${c.hazmat.un} · Class ${c.hazmat.cls} ${c.hazmat.name} · ${c.weight.toLocaleString()} lb • Door ${c.dest} — strap it in`
+                  : c.dest === WILL_CALL
+                ? `${c.weight.toLocaleString()} lb • ${c.dimsIn.join("×")} in • WILL CALL — customer pickup`
+                : `${c.weight.toLocaleString()} lb • ${c.dimsIn.join("×")} in • Door ${c.dest}${c.deck ? " • DECK" : ""}`,
+              false,
+            );
+          }
+          this.emitHud();
+        }
+      } else {
+        this.scanT = Math.max(0, this.scanT - dt * 2);
+        this.warehouse.scannerLasers.visible = false;
+      }
+    } else {
+      this.warehouse.scannerLasers.visible = false;
+      this.scanT = 0;
+    }
+  }
+
+  private updateAction(dt: number) {
+    if (!this.action) return;
+    if (this.mode === "drive" && Math.abs(this.speed) > 0.4) {
+      this.action = null;
+      this.showToast("Action cancelled — truck moved", true);
+      return;
+    }
+    if (this.mode === "foot" && Math.abs(this.footSpeed) > 0.7) {
+      this.action = null;
+      this.showToast("Action cancelled — stand still to work", true);
+      return;
+    }
+    this.action.t += dt;
+    const { kind, door } = this.action;
+    if (this.action.t < this.action.dur) return;
+    const actionPalletId = this.action.palletId;
+    this.action = null;
+    const st = this.doorState.get(door.def.num);
+    if (!st) return;
+    if (kind === "lock") {
+      st.lock = true;
+      door.chocks.visible = true;
+      const lampMat = door.lockLight.material as THREE.MeshStandardMaterial;
+      lampMat.color.set(0x117733);
+      lampMat.emissive.set(0x22cc66);
+      this.audio.lockClunk();
+      this.score += 10;
+      this.bark("lock");
+      this.showToast(`Door ${door.def.num}: dock lock engaged, wheels chocked`, false);
+    } else if (kind === "pickStrap") {
+      this.carryingStrapFor = door.def.num;
+      this.audio.clank();
+      this.showToast("Ratchet straps in hand — hook them into the rails over the hazmat", false);
+    } else if (kind === "strap" || kind === "unstrap") {
+      const pal = this.pallets.find((q) => q.id === actionPalletId) ??
+        this.pallets.find((q) => q.hazmat && q.needsStrap);
+      if (pal) {
+        if (kind === "strap") {
+          pal.strapped = true;
+          pal.needsStrap = false;
+          if (pal.strapMesh) pal.strapMesh.visible = true;
+          this.carryingStrapFor = null;
+          this.hazmatSecured += 1;
+        this.stats.straps += 1;
+          this.score += 30;
+          pal.state = "pending";
+          this.pending = pal;
+          this.showToast("Hazmat strapped to the rails and tensioned +30 — back clear to finish", false);
+        } else {
+          pal.strapped = false;
+          if (pal.strapMesh) pal.strapMesh.visible = false;
+          this.score += 15;
+          this.showToast("Straps off — now pull that hazmat out, keep it upright", false);
+        }
+      }
+      this.audio.clank();
+    } else if (kind === "pickBars") {
+      this.carryingBarsFor = door.def.num;
+      this.carriedBars.visible = true;
+      this.audio.clank();
+      this.showToast("Bars on your shoulder — carry them into the trailer and slot them in", false);
+    } else if (kind === "removeBoard") {
+      st.board = false;
+      this.refreshDeck(door);
+      this.audio.thud(false);
+      this.score += 15;
+      this.showToast(
+        `Door ${door.def.num}: deck board stripped and stacked by the door. Now pull the bars`,
+        false,
+      );
+    } else if (kind === "removeBars") {
+      // pull the bar nearest where you're standing out of the rails
+      const rail = this.nearestRail(this.footPos.z, door.def);
+      let idx = st.barList.findIndex((b) => b.zOff === rail);
+      if (idx < 0) idx = st.barList.length - 1;
+      st.barList.splice(idx, 1);
+      this.refreshDeck(door);
+      this.audio.clank();
+      this.score += 8;
+      this.showToast(
+        st.barList.length === 0
+          ? `Door ${door.def.num}: last bar out of the rails. Trailer's clear — go deep`
+          : `Bar out of the rails — ${st.barList.length} left in Door ${door.def.num}`,
+        false,
+      );
+    } else if (kind === "bars") {
+      // clip the carried bar into the nearest rail pair at the chosen slot
+      const rail = this.nearestRail(this.footPos.z, door.def);
+      const height = DECK_SLOTS[this.deckSlotIdx] ?? TRAILER.deckY;
+      const existing = st.barList.find((b) => b.zOff === rail);
+      if (existing) existing.height = height;
+      else st.barList.push({ zOff: rail, height });
+      this.carryingBarsFor = null;
+      this.carriedBars.visible = false;
+      this.refreshDeck(door);
+      this.audio.clank();
+      this.score += 8;
+      const warn = height < 1.25
+        ? " That's low — it'll crush tall floor freight under it."
+        : height > 1.55
+          ? " That's high — deck freight may kiss the roof."
+          : "";
+      this.showToast(
+        st.bars
+          ? `Bar clipped in at ${Math.round(height * 39.37)}″ — deck's ready for a board.${warn}`
+          : `Bar clipped into the rails at ${rail.toFixed(1)}m in, ${Math.round(height * 39.37)}″ high. One more at the same height.${warn}`,
+        warn !== "",
+      );
+    } else if (kind === "pickBoard") {
+      this.carryingBoardFor = door.def.num;
+      this.carriedBoard.visible = true;
+      this.audio.clank();
+      this.showToast("Board on your shoulder — carry it into the trailer and lay it on the bars", false);
+    } else {
+      st.board = true;
+      this.refreshDeck(door);
+      this.carryingBoardFor = null;
+      this.carriedBoard.visible = false;
+      this.audio.thud(false);
+      this.score += 25;
+      this.stats.decks += 1;
+      this.bark("deckBuilt");
+      this.showToast(`Door ${door.def.num}: deck built. Get back on the lift and load up top`, false);
+    }
+    this.emitDoor(door.def.num, st.lock ? "loading" : "waiting on hostler");
+    this.emitHud();
+  }
+
+  private oshaChecks(dt: number, input: { drive: number }) {
+    // truck is governed at 8 mph; no speed nagging, the rest still counts
+    if (this.carrying && Math.abs(this.speed) > 1.5 && this.forkH > 0.55) {
+      this.forkWarnT += dt;
+      if (this.forkWarnT > 1.6) {
+        this.forkWarnT = 0;
+        this.violate("forks", "traveling with load raised", 6, "forksHigh");
+      }
+    } else this.forkWarnT = Math.max(0, this.forkWarnT - dt);
+
+    if (this.carrying && Math.abs(this.speed) > 1.15 && this.tilt < -0.03) {
+      this.violate("tilt", "traveling tilted forward", 4, "tiltFwd");
+    }
+
+    if (!this.seatbelt && Math.abs(this.speed) > 0.6) {
+      this.beltWarnT += dt;
+      if (this.beltWarnT > 2) {
+        this.beltWarnT = 0;
+        this.violate("belt", "operating without seatbelt", 7, "seatbelt");
+      }
+    } else this.beltWarnT = 0;
+
+    // pedestrian proximity
+    if (this.pedState.active) {
+      const d = Math.hypot(
+        this.pedestrian.group.position.x - this.pos.x,
+        this.pedestrian.group.position.z - this.pos.z,
+      );
+      if (d < 4.2 && Math.abs(this.speed) > 1.3 &&
+        this.elapsed - this.lastHornAt > 3.5) {
+        this.violate("ped", "no horn near pedestrian", 8, "pedestrian");
+      }
+      if (d < 1.35 && Math.abs(this.speed) > 0.4) {
+        this.violate("pedhit", "struck pedestrian zone", 15, "pedestrian");
+        this.speed = 0;
+        this.audio.thud(true);
+        this.pedState.x += this.pedState.dir * 2.2; // worker jumps clear
+      }
+    }
+    // customer standing in the safe zone at will-call
+    if (this.customer && this.customer.person.group.visible) {
+      const d = Math.hypot(SAFE_ZONE.x - this.pos.x, SAFE_ZONE.z - this.pos.z);
+      if (d < 3.2 && Math.abs(this.speed) > 1.6) {
+        this.violate("custzone", "too fast near customer safe zone", 8, "pedestrian");
+      }
+    }
+    void input;
+  }
+
+  private tipOver() {
+    this.running = false;
+    this.ended = "incident";
+    this.safety = Math.max(0, this.safety - 40);
+    this.audio.thud(true);
+    this.bark("incident", true);
+    this.emitHud();
+  }
+
+  private collide(dt: number) {
+    const r = 0.88;
+    const impact = (nx: number, nz: number) => {
+      const into = -(this.forward().x * nx + this.forward().y * nz) * this.speed;
+      if (into > 1.6) {
+        this.damage += Math.round(into * 2);
+        this.audio.thud(into > 2.6);
+        this.violate("crash", "collision with structure/freight", into > 2.6 ? 6 : 3, "collision");
+      } else if (into > 0.7) {
+        this.audio.thud(false);
+      }
+      if (into > 0.25) this.speed *= 0.25;
+    };
+    // hall / ramp / yard bounds: curbs + rails keep you on the slope,
+    // the solid cheeks keep you off it from the yard side
+    if (this.pos.x < RAMP.xTop && this.pos.x > RAMP.xBot) {
+      if (this.pos.z >= RAMP.zMin && this.pos.z <= RAMP.zMax) {
+        const zc = THREE.MathUtils.clamp(
+          this.pos.z, RAMP.zMin + 0.85, RAMP.zMax - 0.85,
+        );
+        if (zc !== this.pos.z) {
+          this.pos.z = zc;
+          if (Math.abs(this.speed) > 1.2) this.audio.clank();
+          this.speed *= 0.6;
+        }
+      } else if (this.pos.z > RAMP.zMax && this.pos.z < RAMP.zMax + 0.85) {
+        this.pos.z = RAMP.zMax + 0.85;
+        impact(0, 1);
+      } else if (this.pos.z < RAMP.zMin && this.pos.z > RAMP.zMin - 0.85) {
+        this.pos.z = RAMP.zMin - 0.85;
+        impact(0, -1);
+      }
+    }
+    if (this.pos.x <= RAMP.xBot) {
+      this.pos.x = Math.max(this.pos.x, YARD.xMin);
+      this.pos.z = THREE.MathUtils.clamp(this.pos.z, YARD.zMin, YARD.zMax);
+    } else if (this.pos.x < RAMP.xTop) {
+      // in the yard beside the ramp: west wall is solid outside the mouth
+      const inRampMouth = this.pos.z > RAMP.zMin + 0.7 && this.pos.z < RAMP.zMax - 0.7;
+      if (!inRampMouth && this.pos.x > RAMP.xTop - 1.4) {
+        this.pos.x = RAMP.xTop - 1.4;
+        impact(-1, 0);
+      }
+    } else if (this.pos.x < -HALL.halfW + 1.4) {
+      const inRampMouth = this.pos.z > RAMP.zMin + 0.7 && this.pos.z < RAMP.zMax - 0.7;
+      if (!inRampMouth) {
+        this.pos.x = -HALL.halfW + 1.4;
+        impact(1, 0);
+      }
+    }
+    this.pos.x = Math.min(this.pos.x, HALL.halfW - 1.6);
+    // trailer entry: only through open doors, walls clamp inside —
+    // north inbound side and south outbound side alike
+    for (const side of ["north", "south"] as const) {
+      const wz = side === "south" ? HALL.south : HALL.north;
+      const dir = side === "south" ? 1 : -1;
+      const out = (this.pos.z - wz) * dir;
+      if (out <= -0.9 || this.pos.x <= -HALL.halfW) continue;
+      const door = OPEN_DOORS.find(
+        (d) => d.side === side && Math.abs(this.pos.x - d.x) < 1.5);
+      if (door && out > -0.2) {
+        this.pos.x = THREE.MathUtils.clamp(
+          this.pos.x, door.x - TRAILER.width / 2 + 0.62,
+          door.x + TRAILER.width / 2 - 0.62,
+        );
+        const maxOut = TRAILER.depth - 2.5;
+        if (out > maxOut) {
+          this.pos.z = wz + dir * maxOut;
+          impact(0, dir);
+        }
+        // inbound trailer with its deck still built: the mast can't
+        // get past the bars/board — strip the deck on foot to go deep
+        const dst = this.doorState.get(door.num);
+        if (this.isInbound(door.num) &&
+            ((dst?.barList.length ?? 0) > 0 || dst?.board) && out > 4.9) {
+          this.pos.z = wz + dir * 4.9;
+          if (this.forkHitCd <= 0) {
+            this.forkHitCd = 3.2;
+            this.audio.clank();
+            this.showToast(
+              "Deck's still built in there — pull the deck freight, then strip the board + bars on foot to go deep",
+              true,
+            );
+          }
+          this.speed *= 0.3;
+        }
+      } else {
+        const nearOpen = OPEN_DOORS.some(
+          (d) => d.side === side && Math.abs(this.pos.x - d.x) < 1.05);
+        if (!nearOpen) {
+          this.pos.z = wz - dir * 0.9;
+          impact(0, -dir);
+        }
+      }
+    }
+    // AABB colliders (inside the hall only)
+    if (this.pos.x > -HALL.halfW - 1) {
+      for (const c of this.warehouse.colliders) {
+        const cx = THREE.MathUtils.clamp(this.pos.x, c.minX, c.maxX);
+        const cz = THREE.MathUtils.clamp(this.pos.z, c.minZ, c.maxZ);
+        const dx = this.pos.x - cx;
+        const dz = this.pos.z - cz;
+        const d2 = dx * dx + dz * dz;
+        if (d2 < r * r && d2 > 0.0001) {
+          const d = Math.sqrt(d2);
+          const nx = dx / d;
+          const nz = dz / d;
+          this.pos.x = cx + nx * r;
+          this.pos.z = cz + nz * r;
+          impact(nx, nz);
+        }
+      }
+    }
+    // ---- fork blades vs skid: a light tap NUDGES the skid — it
+    // slides/rotates a little so you can bump it square like the real
+    // dock. It does not fall. Only a hard/fast ram or spearing the
+    // freight up high damages or tips it.
+    this.forkHitCd -= dt;
+    this.nudgeCd = Math.max(0, this.nudgeCd - dt);
+    const eng = this.forkEngagement();
+    if (eng && eng.blocked && eng.depth > -0.02 && this.speed > 0.05) {
+      const fwd = this.forward();
+      const right = new THREE.Vector2(Math.cos(this.heading), -Math.sin(this.heading));
+      const pal = eng.pallet;
+      const spd = this.speed;
+      const spearing = eng.blocked === "high" &&
+        (groundY(pal.group.position.x, pal.group.position.z) + this.forkH -
+          pal.group.position.y) > 0.2;
+      if (spd > 2.85 && (spearing || pal.height > 1.15 || pal.fragile)) {
+        // full-speed ram into freight: that one can dump it
+        this.damage += 6;
+        this.speed = 0;
+        this.startFlip(pal, "pitch", 1, 0.1);
+      } else if (spd > 2.1 || (spearing && spd > 1.5)) {
+        // hard hit: shove + damage + bark, skid stays upright
+        pal.group.position.x += fwd.x * 0.22;
+        pal.group.position.z += fwd.y * 0.22;
+        pal.group.rotation.y += rr(-0.07, 0.07);
+        this.damage += 3;
+        this.speed *= 0.2;
+        this.audio.thud(true);
+        this.violate("freight", "rammed staged freight", 4, "collision");
+        if (this.forkHitCd <= 0) {
+          this.forkHitCd = 3.2;
+          this.showToast("Hard hit — freight shoved, not flipped. Ease into it", true);
+        }
+      } else {
+        // light/medium contact: bump the skid into place. It slides
+        // forward a touch, centres toward your line, and squares up.
+        const push = Math.min(0.09, spd * dt * 1.4 + 0.008);
+        pal.group.position.x += fwd.x * push + right.x * eng.lat * dt * 0.55;
+        pal.group.position.z += fwd.y * push + right.y * eng.lat * dt * 0.55;
+        pal.group.rotation.y -= eng.yawOff * Math.min(1, dt * (1.1 + spd * 1.6));
+        this.emitPallet(pal, pal.state);
+        // truck eases off instead of stopping dead
+        this.speed *= Math.max(0, 1 - dt * (spd > 1.15 ? 5.5 : 2.6));
+        if (spd > 1.15) this.audio.clank();
+        if (this.nudgeCd <= 0) {
+          this.nudgeCd = 3.5;
+          this.showToast(
+            eng.blocked === "high"
+              ? "Nudged the skid — forks too high to enter, lower fully"
+              : eng.blocked === "stringer"
+                ? "Blade tapped the stringer — skid nudged. Centre on the openings (side shift " +
+                  this.binds.sideLeft.toUpperCase() + "/" + this.binds.sideRight.toUpperCase() + ")"
+                : eng.blocked === "side"
+                  ? "Nudged it sideways — forks only enter front or back"
+                  : eng.blocked === "deep"
+                    ? "Forks are home — that's as deep as they go"
+                    : eng.blocked === "low"
+                      ? "Forks dragging under the skid — raise them a touch"
+                      : "Nudged the skid square — bump it into place, then slide in",
+            false,
+          );
+        }
+      }
+      // residual penetration: keep blade tips out of the wood
+      const eng2 = this.forkEngagement();
+      if (eng2 && eng2.blocked && eng2.blocked !== "deep" && eng2.depth > 0.035) {
+        const back = eng2.depth - 0.035;
+        this.pos.x -= fwd.x * back;
+        this.pos.z -= fwd.y * back;
+      }
+    } else if (eng && !eng.blocked && eng.depth > 0.25 && Math.abs(this.speed) > 0.1) {
+      // steering with blades buried drags the skid around
+      if (Math.abs(this.steer) > 0.34) {
+        const right = new THREE.Vector2(Math.cos(this.heading), -Math.sin(this.heading));
+        const drag = this.steer * this.speed * dt * 0.22;
+        eng.pallet.group.position.x += right.x * drag;
+        eng.pallet.group.position.z += right.y * drag;
+        eng.pallet.group.rotation.y += this.steer * dt * 0.1 * Math.sign(this.speed);
+      }
+    }
+    // staging pallets are solid to the truck body
+    for (const p of this.pallets) {
+      if (p.state !== "staging" && p.state !== "resting") continue;
+      if (p.group.position.y > 0.6) continue;
+      if (eng && eng.pallet === p && eng.depth > 0) continue;
+      const dx = this.pos.x - p.group.position.x;
+      const dz = this.pos.z - p.group.position.z;
+      const d = Math.hypot(dx, dz);
+      if (d < 1.12 && d > 0.001) {
+        const awayX = -dx / d;
+        const awayZ = -dz / d;
+        if (Math.abs(this.speed) <= 1.25) {
+          // light body tap: the skid slides a little, stays upright
+          const shove = (1.12 - d) * 0.75;
+          p.group.position.x += awayX * shove;
+          p.group.position.z += awayZ * shove;
+          p.group.rotation.y += awayX * 0.01;
+          this.emitPallet(p, p.state);
+          if (this.nudgeCd <= 0) {
+            this.nudgeCd = 3.5;
+            this.showToast("Bumped the skid — it slid, no harm. Nudge it where you want it", false);
+          }
+          this.speed *= Math.max(0, 1 - dt * 2.2);
+        } else {
+          this.pos.x = p.group.position.x + (dx / d) * 1.12;
+          this.pos.z = p.group.position.z + (dz / d) * 1.12;
+          if (Math.abs(this.speed) > 2.1) {
+            this.damage += 3;
+            p.group.position.x += awayX * 0.18;
+            p.group.position.z += awayZ * 0.18;
+            this.audio.thud(false);
+            this.violate("freight", "struck staged freight", 4, "collision");
+          }
+          this.speed *= 0.3;
+        }
+      }
+    }
+    // customer vehicle is solid — don't bend their truck
+    if (this.customer && this.customer.state !== "leaving") {
+      const rect = this.customerRect();
+      const cx = THREE.MathUtils.clamp(this.pos.x, rect.minX, rect.maxX);
+      const cz = THREE.MathUtils.clamp(this.pos.z, rect.minZ, rect.maxZ);
+      const dx = this.pos.x - cx;
+      const dz = this.pos.z - cz;
+      const d = Math.hypot(dx, dz);
+      const vr = 0.62;
+      if (d < vr && d > 0.001) {
+        const nx = dx / d;
+        const nz = dz / d;
+        this.pos.x = cx + nx * vr;
+        this.pos.z = cz + nz * vr;
+        if (Math.abs(this.speed) > 0.9) {
+          this.damage += 5;
+          this.audio.thud(true);
+          this.violate("custveh", "hit the customer's vehicle", 8, "collision");
+          this.showToast("You hit the customer's vehicle!", true);
+        }
+        if (Math.abs(this.speed) > 0.25) this.speed *= 0.2;
+      }
+    }
+    // AI trucks
+    for (const ai of this.ais.slice(0, this.aiCount)) {
+      const d = Math.hypot(ai.pos.x - this.pos.x, ai.pos.z - this.pos.z);
+      if (d < 2.0 && d > 0.001) {
+        const push = (2.0 - d) / 2;
+        this.pos.x += ((this.pos.x - ai.pos.x) / d) * push;
+        this.pos.z += ((this.pos.z - ai.pos.z) / d) * push;
+        if (Math.abs(this.speed) > 1.5) {
+          this.damage += 4;
+          this.audio.thud(true);
+          this.violate("aitruck", "collision with teammate's truck", 7, "collision");
+        }
+        this.speed *= 0.3;
+      }
+    }
+  }
+
+  /** Pitch from the ground under the front vs rear axle (ramp slope). */
+  private slopePitch(x: number, z: number, heading: number): number {
+    const fx = -Math.sin(heading);
+    const fz = -Math.cos(heading);
+    const gF = groundY(x + fx * 0.54, z + fz * 0.54);
+    const gR = groundY(x - fx * 0.92, z - fz * 0.92);
+    return Math.asin(THREE.MathUtils.clamp((gF - gR) / 1.46, -0.3, 0.3));
+  }
+
+  private updatePlayerVisuals(dt: number) {
+    const rig = this.player;
+    rig.group.position.copy(this.pos);
+    if (this.ended === "incident") {
+      this.tipRoll = Math.min(1.25, this.tipRoll + dt * 1.6);
+    }
+    // ride the ramp: height/pitch/roll from the ground under the axles,
+    // so the truck eases over the crest and toe instead of clipping
+    const fwd = this.forward();
+    const right = new THREE.Vector2(Math.cos(this.heading), -Math.sin(this.heading));
+    const gF = groundY(this.pos.x + fwd.x * 0.54, this.pos.z + fwd.y * 0.54);
+    const gR = groundY(this.pos.x - fwd.x * 0.92, this.pos.z - fwd.y * 0.92);
+    const pitch = Math.asin(THREE.MathUtils.clamp((gF - gR) / 1.46, -0.3, 0.3));
+    const gRight = groundY(this.pos.x + right.x * 0.55, this.pos.z + right.y * 0.55);
+    const gLeft = groundY(this.pos.x - right.x * 0.55, this.pos.z - right.y * 0.55);
+    const roll = Math.asin(THREE.MathUtils.clamp((gRight - gLeft) / 1.1, -0.3, 0.3));
+    rig.group.rotation.order = "YXZ";
+    rig.group.rotation.set(pitch, this.heading, this.tipRoll + roll);
+    rig.group.position.y = gR + (gF - gR) * (0.92 / 1.46) + this.tipRoll * 0.35;
+    // mast tilt (+ back = top toward operator)
+    rig.mast.rotation.x = this.tilt;
+    rig.carriage.position.y = CARRIAGE_BASE_Y + this.forkH;
+    rig.carriage.position.x = this.sideShift; // side shifter
+    const fgL = rig.forkGroups[0];
+    const fgR = rig.forkGroups[1];
+    if (fgL) fgL.position.x = -FORK_OFFSET;
+    if (fgR) fgR.position.x = FORK_OFFSET;
+    // wheels
+    const spin = this.speed * dt;
+    for (const w of rig.frontWheels) w.rotation.x -= spin / 0.34;
+    for (const pivot of rig.rearWheels) {
+      pivot.rotation.y = this.steer; // rear-steer: wheels angle opposite the turn
+      const wheelMesh = pivot.children[0];
+      if (wheelMesh) wheelMesh.rotation.x -= spin / 0.27;
+    }
+    rig.steerWheel.rotation.z = -this.steer * 2.4;
+    // operator leans / looks into turns, checks behind in reverse
+    rig.operator.rotation.y = this.speed < -0.3 ? 0.85 : -this.steer * 0.35;
+    rig.operator.rotation.z = THREE.MathUtils.clamp(this.tipRisk, 0, 1) * 0.08;
+    // beacon strobe
+    const phase = (this.elapsed * 1.6) % 1;
+    const on = phase < 0.14;
+    rig.beaconLight.intensity = on ? 26 : 0;
+    (rig.beacon.material as THREE.MeshStandardMaterial).emissiveIntensity = on ? 3.2 : 0.5;
+  }
+
+  private updateAi(dt: number) {
+    this.claimTimer -= dt;
+    if (this.claimTimer <= 0) {
+      this.claimTimer = 2;
+      this.assignAiDoors();
+    }
+    for (const ai of this.ais.slice(0, this.aiCount)) {
+      ai.loadCooldown -= dt;
+      ai.honkCd -= dt;
+      const target = ai.route[ai.leg] ?? ai.pos;
+      const dx = target.x - ai.pos.x;
+      const dz = target.z - ai.pos.z;
+      const dist = Math.hypot(dx, dz);
+      // stop for the player
+      const playerDist = Math.hypot(this.pos.x - ai.pos.x, this.pos.z - ai.pos.z);
+      const blocked = this.running && playerDist < 4.2;
+      if (blocked && ai.honkCd <= 0 && Math.abs(this.speed) < 0.4) {
+        ai.honkCd = 9;
+        this.audio.horn();
+        this.showToast(`${ai.name} is waiting on you — clear the aisle`, true);
+      }
+      if (ai.pauseT > 0) {
+        ai.pauseT -= dt;
+        ai.speed = Math.max(0, ai.speed - dt * 3);
+      } else if (dist < 0.85) {
+        // arrived at waypoint
+        const atTrailer = target.z > HALL.south + 3;
+        const atStaging = target.z <= 14;
+        if (atTrailer && ai.carryingLeg) {
+          ai.carryingLeg = false;
+          ai.pauseT = 2.6;
+          if (this.running && ai.loadCooldown <= 0) {
+            ai.loadCooldown = rr(48, 72);
+            this.events.onTeamLoad("ai");
+            this.bark("aiLoad");
+            this.showToast(`${ai.name} loaded a pallet`, false);
+          }
+        } else if (atStaging && !ai.carryingLeg) {
+          ai.carryingLeg = true;
+          ai.pauseT = 2.2;
+        }
+        ai.leg = (ai.leg + 1) % ai.route.length;
+      } else {
+        const desired = Math.atan2(-dx, -dz);
+        let diff = desired - ai.heading;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        ai.heading += THREE.MathUtils.clamp(diff, -dt * 1.5, dt * 1.5);
+        const targetSpeed = blocked ? 0 : Math.abs(diff) > 0.7 ? 0.8 : 2.5;
+        ai.speed += THREE.MathUtils.clamp(targetSpeed - ai.speed, -dt * 2.4, dt * 1.6);
+        ai.pos.x += -Math.sin(ai.heading) * ai.speed * dt;
+        ai.pos.z += -Math.cos(ai.heading) * ai.speed * dt;
+      }
+      // visuals
+      ai.rig.group.position.copy(ai.pos);
+      ai.rig.group.rotation.y = ai.heading;
+      const forkTarget = ai.carryingLeg ? 0.32 : 0.08;
+      ai.rig.carriage.position.y +=
+        (CARRIAGE_BASE_Y + forkTarget - ai.rig.carriage.position.y) * Math.min(1, dt * 3);
+      ai.rig.mast.rotation.x = 0.1;
+      for (const w of ai.rig.frontWheels) w.rotation.x -= (ai.speed * dt) / 0.34;
+      const beaconOn = (this.elapsed * 1.6 + (ai.name === "MARCUS" ? 0.5 : 0)) % 1 < 0.14;
+      ai.rig.beaconLight.intensity = beaconOn ? 18 : 0;
+      ai.palletProp.visible = ai.carryingLeg;
+      if (ai.carryingLeg) {
+        const fx = -Math.sin(ai.heading);
+        const fz = -Math.cos(ai.heading);
+        ai.palletProp.position.set(ai.pos.x + fx * 1.685, 0.32 + CARRIED_Y_OFF, ai.pos.z + fz * 1.685);
+        ai.palletProp.rotation.y = ai.heading;
+      }
+    }
+  }
+
+  private buildJon() {
+    // Plant Manager Jon — no dancing, no outfit rotation. He watches
+    // the dock from the center, clipboard in hand; if a player picks
+    // Brendon, Jon steps in as supervisor (see setCharacter).
+    if (this.jon) this.scene.remove(this.jon.group);
+    this.jon = buildPerson({
+      vest: 0x4d148c, skin: 0xe8b48f, hat: "cap", hatColor: 0xff6200,
+      shirt: 0x4d148c, pants: 0x3a3f45,
+      hairColor: 0x6e5638, hairStyle: "short",
+      beardColor: 0x6e5638, beardLength: 0.06,
+      shoes: 0x2b2e33,
+    });
+    const label = nameSprite("PLANT MANAGER JON", "#7fd0ff");
+    label.position.y = 2.1;
+    this.jon.group.add(label);
+    const clipboard = box(0.24, 0.32, 0.02,
+      new THREE.MeshStandardMaterial({ color: 0x8a6a45, roughness: 0.8 }),
+      0, -0.28, -0.06);
+    this.jon.armL.add(clipboard);
+    this.jon.group.position.set(this.jonState.x, 0, this.jonState.z);
+    this.scene.add(this.jon.group);
+    this.jonState.outfit = "";
+    this.jonState.celebrateT = 0;
+    this.jonState.spinT = 0;
+    this.jonState.banner = null;
+  }
+
+  /**
+   * Bryant works the staging lanes on foot: walks the lane line, stops to
+   * check / straighten freight, Bud Light in hand.
+   * He keeps out of the travel aisle and sidesteps the player's truck.
+   */
+  private updateBryant(dt: number) {
+    const b = this.bryantState;
+    const rig = this.bryant;
+    b.bumpCd = Math.max(0, b.bumpCd - dt);
+    const px = this.mode === "foot" ? this.footPos.x : this.pos.x;
+    const pz = this.mode === "foot" ? this.footPos.z : this.pos.z;
+    const pDist = Math.hypot(px - b.x, pz - b.z);
+    const pSpeed = this.mode === "foot" ? Math.abs(this.footSpeed) : Math.abs(this.speed);
+    if (this.running && b.bumpCd <= 0 && pDist < 1.3 && pSpeed > 0.6) {
+      b.bumpCd = 6;
+      b.pauseT = 1.6;
+      b.x += (b.x - px) * 0.8;
+      b.z += (b.z - pz) * 0.8;
+      this.safety = Math.max(0, this.safety - 3);
+      this.bark("pedestrian");
+      this.showToast("You clipped Bryant — he stumbled, kept his Bud Light upright (−3 safety)", true);
+    }
+    if (b.pauseT > 0) {
+      // stopped at a pallet: bends, checks the label, straightens a corner
+      b.pauseT -= dt;
+      b.workT += dt;
+      b.label = "checking freight in the staging lanes";
+      rig.group.position.set(b.x, 0, b.z);
+      rig.group.rotation.y = b.dir > 0 ? Math.PI : 0; // face the freight (south)
+      const bend = Math.sin(Math.min(1, b.workT / 1.2) * Math.PI) * 0.34;
+      rig.torso.rotation.x = -bend;
+      rig.armL.rotation.x = 0.55 + bend * 0.8;
+      rig.armR.rotation.x = 0.3;
+      rig.armL.position.z = -bend * 0.32;
+      rig.armR.position.z = -bend * 0.32;
+      rig.head.position.z = -bend * 0.42;
+      rig.head.position.y = 1.62 - bend * 0.18;
+      rig.legL.rotation.x = 0.12;
+      rig.legR.rotation.x = -0.12;
+      rig.head.rotation.x = -bend * 0.7;
+      if (b.pauseT <= 0) b.workT = 0;
+      return;
+    }
+    rig.torso.rotation.x = -0.06; // tired shuffle posture
+    rig.head.rotation.x = -0.12;
+    rig.armL.position.z = 0;
+    rig.armR.position.z = 0;
+    rig.head.position.set(0, 1.62, 0);
+    // sidestep the truck instead of getting flattened
+    let targetZ = 15.2;
+    if (pDist < 3.2) targetZ = pz > b.z ? 13.9 : 16.4;
+    const speed = pDist < 2.2 ? 0.35 : 1.25;
+    b.x += b.dir * speed * dt;
+    b.z += (targetZ - b.z) * Math.min(1, dt * 2.2);
+    b.phase += dt * speed * 4.6;
+    b.label = "working the staging lanes";
+    if (b.x > 25) { b.dir = -1; b.pauseT = 3.2; }
+    if (b.x < -25) { b.dir = 1; b.pauseT = 3.2; }
+    // regular work stops along the lanes
+    if (Math.abs(((b.x + 27) % 9) - 4.5) < speed * dt * 0.6 && pDist > 3.5) {
+      b.pauseT = 2.6 + rnd() * 1.6;
+    }
+    rig.group.position.set(b.x, Math.abs(Math.sin(b.phase)) * 0.025, b.z);
+    rig.group.rotation.y = b.dir > 0 ? -Math.PI / 2 : Math.PI / 2;
+    animateWalk(rig, b.phase, 0.85);
+    rig.armR.rotation.x *= 0.35; // Bud Light hand stays steadier
+  }
+
+  /**
+   * Chantelle runs the dock from the center stand — typing, radio,
+   * clipboard, watching the doors — then, all the time, slips out to
+   * the ramp for a smoke and walks back.
+   */
+  private updateChantelle(dt: number) {
+    const c = this.chantelleState;
+    const rig = this.chantelle;
+    c.bumpCd = Math.max(0, c.bumpCd - dt);
+    c.sidestepT = Math.max(0, c.sidestepT - dt);
+    const px = this.mode === "foot" ? this.footPos.x : this.pos.x;
+    const pz = this.mode === "foot" ? this.footPos.z : this.pos.z;
+    const pDist = Math.hypot(px - c.x, pz - c.z);
+    const pSpeed = this.mode === "foot" ? Math.abs(this.footSpeed) : Math.abs(this.speed);
+    if (this.running && c.bumpCd <= 0 && c.mode !== "stand" && pDist < 1.25 && pSpeed > 0.6) {
+      c.bumpCd = 7;
+      c.sidestepT = 1.1;
+      c.x += (c.x - px) * 0.7;
+      c.z += (c.z - pz) * 0.7;
+      this.safety = Math.max(0, this.safety - 2);
+      this.showToast("Chantelle sidestepped your truck — \"Watch it, Noah.\" (−2 safety)", true);
+    }
+
+    if (c.mode === "stand") {
+      c.label = "at the dock stand";
+      c.t -= dt;
+      c.phase += dt;
+      rig.group.position.set(CHANTELLE_HOME.x, DOCK_STAND.platformY, CHANTELLE_HOME.z);
+      // faces south over the dock, glancing door to door
+      rig.group.rotation.y = Math.PI + Math.sin(c.phase * 0.45) * 0.55;
+      rig.legL.rotation.x = 0.05;
+      rig.legR.rotation.x = -0.05;
+      rig.torso.rotation.x = -0.08;
+      const cycle = c.phase % 11;
+      if (cycle > 8.2) {
+        // radio check
+        rig.armR.rotation.x = 2.25;
+        rig.armL.rotation.x = 0.7;
+        rig.head.rotation.z = 0.16;
+      } else if (cycle > 5.6) {
+        // clipboard check
+        rig.armL.rotation.x = 1.05;
+        rig.armR.rotation.x = 0.55 + Math.sin(c.phase * 7) * 0.08;
+        rig.head.rotation.x = -0.32;
+        rig.head.rotation.z = 0;
+      } else {
+        // typing at the monitor
+        rig.armL.rotation.x = 0.92 + Math.sin(c.phase * 11) * 0.07;
+        rig.armR.rotation.x = 0.92 + Math.cos(c.phase * 12.3) * 0.07;
+        rig.head.rotation.x = -0.1;
+        rig.head.rotation.z = Math.sin(c.phase * 0.8) * 0.05;
+      }
+      this.chantelleCig.visible = false;
+      this.chantelleSmoke.visible = false;
+      if (c.t <= 0 && this.running) {
+        c.mode = "toSmoke";
+        c.leg = 1;
+        c.label = "heading out to the ramp";
+        this.showToast("Chantelle's off to the ramp for a smoke — again", false);
+      }
+      return;
+    }
+
+    if (c.mode === "smoke") {
+      c.label = "smoking at the ramp";
+      c.t -= dt;
+      c.phase += dt;
+      rig.group.position.set(SMOKE_SPOT.x, groundY(SMOKE_SPOT.x, SMOKE_SPOT.z), SMOKE_SPOT.z);
+      rig.group.rotation.y = -Math.PI / 2 + Math.sin(c.phase * 0.4) * 0.25; // faces the dock
+      rig.legL.rotation.x = 0.14;
+      rig.legR.rotation.x = -0.1;
+      rig.torso.rotation.x = -0.05;
+      rig.torso.rotation.z = 0.06; // leaning on the rail
+      const drag = (c.phase % 4.2) < 1.15;
+      rig.armR.rotation.x = drag ? 2.05 : 0.85;
+      rig.armR.rotation.z = drag ? -0.25 : 0;
+      rig.armL.rotation.x = 0.45;
+      rig.head.rotation.x = drag ? 0.18 : -0.05;
+      this.chantelleCig.visible = true;
+      this.chantelleSmoke.visible = !drag;
+      if (!drag) {
+        const grow = ((c.phase % 4.2) - 1.15) / 3.05;
+        this.chantelleSmoke.scale.setScalar(0.55 + grow * 1.15);
+        this.chantelleSmoke.position.y = 1.68 + grow * 0.35;
+      }
+      if (c.t <= 0) {
+        c.mode = "return";
+        c.leg = CHANTELLE_PATH.length - 2;
+        c.label = "heading back to the stand";
+        this.chantelleCig.visible = false;
+        this.chantelleSmoke.visible = false;
+      }
+      return;
+    }
+
+    // walking the path out or back
+    const target = CHANTELLE_PATH[c.leg];
+    if (!target) {
+      c.mode = "stand";
+      c.t = 16 + rnd() * 8;
+      return;
+    }
+    const dx = target[0] - c.x;
+    const dz = target[1] - c.z;
+    const dist = Math.hypot(dx, dz);
+    const speed = c.sidestepT > 0 ? 0.7 : 1.68;
+    if (dist < 0.32) {
+      if (c.mode === "toSmoke") {
+        c.leg += 1;
+        if (c.leg >= CHANTELLE_PATH.length) {
+          c.mode = "smoke";
+          c.t = 11;
+          c.x = SMOKE_SPOT.x;
+          c.z = SMOKE_SPOT.z;
+        }
+      } else {
+        c.leg -= 1;
+        if (c.leg < 0) {
+          c.mode = "stand";
+          c.t = 15 + rnd() * 9;
+          c.x = CHANTELLE_HOME.x;
+          c.z = CHANTELLE_HOME.z;
+        }
+      }
+      return;
+    }
+    c.x += (dx / dist) * speed * dt;
+    c.z += (dz / dist) * speed * dt;
+    const desired = Math.atan2(-dx, -dz);
+    let diff = desired - c.heading;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    c.heading += THREE.MathUtils.clamp(diff, -dt * 5, dt * 5);
+    c.phase += dt * speed * 5.2;
+    // step down off the platform at the start, back up at the end
+    const nearStand = Math.hypot(c.x - DOCK_STAND.x, c.z - DOCK_STAND.z) < 2.1;
+    const y = nearStand
+      ? DOCK_STAND.platformY * Math.max(0, 1 - Math.hypot(c.x - CHANTELLE_HOME.x, c.z - CHANTELLE_HOME.z) / 2.1)
+      : groundY(c.x, c.z);
+    rig.group.position.set(c.x, y + Math.abs(Math.sin(c.phase)) * 0.03, c.z);
+    rig.group.rotation.y = c.heading;
+    rig.torso.rotation.x = -0.04;
+    rig.head.rotation.x = 0;
+    rig.head.rotation.z = 0;
+    animateWalk(rig, c.phase, 1);
+    rig.armL.rotation.x *= 0.4; // clipboard hand
+  }
+
+  private jonCelebrate(goal: boolean) {
+    this.jonState.celebrateT = 4.2;
+    this.jonState.banner = {
+      text: goal
+        ? "🎉 Jon: “We made cutoff! I'm vanilla baby! I'm vanilla baby!”"
+        : "🎉 Jon: “Great work, team! I'm vanilla baby!”",
+      id: Date.now() + Math.random(),
+    };
+    this.events.onJon(goal ? "jon-1" : "jon-0");
+    this.emitHud();
+  }
+
+  private updateJon(dt: number) {
+    const jon = this.jon;
+    if (!jon) return;
+    const js = this.jonState;
+    js.phase += dt;
+    js.celebrateT = Math.max(0, js.celebrateT - dt);
+    // stands the center dock watching the sort, clipboard checks,
+    // sidesteps trucks. (When Brendon is picked, Jon is supervisor
+    // and this rig is hidden — patrol logic drives him instead.)
+    if (this.supIsJon) { jon.group.visible = false; return; }
+    jon.group.visible = true;
+    const px = this.mode === "foot" ? this.footPos.x : this.pos.x;
+    const pz = this.mode === "foot" ? this.footPos.z : this.pos.z;
+    const near = Math.hypot(px - js.x, pz - js.z) < 3;
+    const sway = Math.sin(js.phase * 0.8) * 0.02;
+    jon.group.position.set(js.x, 0, js.z);
+    jon.group.rotation.set(0, near
+      ? Math.atan2(-(px - js.x), -(pz - js.z)) + Math.PI
+      : Math.sin(js.phase * 0.25) * 0.6, sway);
+    const check = Math.max(0, Math.sin(js.phase * 0.45)) ** 3;
+    jon.armL.rotation.x = 0.35 + check * 0.55; // clipboard up
+    jon.armR.rotation.x = 0.08;
+    jon.armL.rotation.z = 0.08;
+    jon.armR.rotation.z = -0.08;
+    jon.legL.rotation.x = 0.05;
+    jon.legR.rotation.x = -0.05;
+    jon.head.rotation.x = check * 0.28; // glances at the board
+    jon.head.rotation.z = 0;
+  }
+
+  private hitBrendon(fromX: number, fromZ: number, power: number) {
+    const s = this.supState;
+    if (s.hitCd > 0 || s.mode === "stumble") return;
+    s.hits += 1;
+    s.hitCd = 7;
+    s.mode = "stumble";
+    s.t = 0;
+    s.pointT = 0;
+    const dx = s.x - fromX;
+    const dz = s.z - fromZ;
+    const d = Math.max(0.2, Math.hypot(dx, dz));
+    const kick = Math.min(3.2, 1.4 + power * 0.55);
+    s.vx = (dx / d) * kick;
+    s.vz = (dz / d) * kick;
+    // big, escalating safety hit — this is the supervisor, not a bollard
+    const penalty = Math.min(45, 18 + (s.hits - 1) * 9);
+    this.violations += 1;
+    this.safety = Math.max(0, this.safety - penalty);
+    this.score = Math.max(0, this.score - penalty * 5);
+    this.audio.thud(true);
+    this.audio.clank();
+    this.bark("hitBrendon", true);
+    this.showToast(
+      s.hits === 1
+        ? `⚠ STRUCK SUPERVISOR — major safety violation (−${penalty} safety). Write-up #1`
+        : `⚠ STRUCK SUPERVISOR AGAIN — write-up #${s.hits} (−${penalty} safety)`,
+      true,
+    );
+    this.emitHud();
+  }
+
+  private updateSupervisor(dt: number) {
+    const s = this.supState;
+    s.hitCd = Math.max(0, s.hitCd - dt);
+    const sup = this.activeSup();
+
+    // ---- can the player hit him? truck body/forks, or a shove on foot
+    if (this.running && s.hitCd <= 0 && s.mode !== "stumble") {
+      if (this.mode === "drive") {
+        const fwd = this.forward();
+        const tipX = this.pos.x + fwd.x * 1.9;
+        const tipZ = this.pos.z + fwd.y * 1.9;
+        const dBody = Math.hypot(this.pos.x - s.x, this.pos.z - s.z);
+        const dTip = Math.hypot(tipX - s.x, tipZ - s.z);
+        if ((dBody < 1.45 || dTip < 0.55) && Math.abs(this.speed) > 0.35) {
+          this.hitBrendon(this.pos.x, this.pos.z, Math.abs(this.speed));
+          this.speed *= 0.35;
+        }
+      } else {
+        const d = Math.hypot(this.footPos.x - s.x, this.footPos.z - s.z);
+        if (d < 0.72 && Math.abs(this.footSpeed) > 0.75) {
+          this.hitBrendon(this.footPos.x, this.footPos.z, Math.abs(this.footSpeed));
+        }
+      }
+    }
+
+    if (s.mode === "stumble") {
+      // knocked staggering, arms windmilling, hair everywhere
+      s.t += dt;
+      s.x += s.vx * dt;
+      s.z += s.vz * dt;
+      s.vx *= Math.max(0, 1 - dt * 2.6);
+      s.vz *= Math.max(0, 1 - dt * 2.6);
+      s.x = THREE.MathUtils.clamp(s.x, -38, 38);
+      s.z = THREE.MathUtils.clamp(s.z, -24.5, 24);
+      const wob = Math.sin(s.t * 11) * Math.max(0, 0.5 - s.t * 0.32);
+      sup.group.position.set(s.x, Math.abs(Math.sin(s.t * 9)) * 0.05, s.z);
+      sup.group.rotation.z = wob;
+      sup.group.rotation.x = Math.sin(s.t * 7) * 0.18;
+      sup.armL.rotation.x = -2.6 + Math.sin(s.t * 13) * 0.7;
+      sup.armR.rotation.x = -2.6 - Math.sin(s.t * 13) * 0.7;
+      sup.legL.rotation.x = Math.sin(s.t * 10) * 0.6;
+      sup.legR.rotation.x = -Math.sin(s.t * 10) * 0.6;
+      if (s.t > 1.5) {
+        s.mode = "vape";
+        s.t = 0;
+        sup.group.rotation.set(0, sup.group.rotation.y, 0);
+        this.supVape.visible = !this.supIsJon;
+      }
+      return;
+    }
+    if (s.mode === "vape") {
+      // glares at you, takes a huge rip, blows a cloud
+      s.t += dt;
+      const px = this.mode === "foot" ? this.footPos.x : this.pos.x;
+      const pz = this.mode === "foot" ? this.footPos.z : this.pos.z;
+      sup.group.position.set(s.x, 0, s.z);
+      sup.group.rotation.y = Math.atan2(-(px - s.x), -(pz - s.z)) + Math.PI;
+      sup.armR.rotation.x = s.t < 1.1 ? 1.95 : 1.1; // vape to mouth, then down
+      sup.armL.rotation.x = 0.5;
+      sup.head.rotation.x = s.t < 1.1 ? 0.22 : -0.08;
+      sup.legL.rotation.x = 0.12;
+      sup.legR.rotation.x = -0.12;
+      const cloudT = (s.t - 1.05) / 1.5;
+      if (cloudT > 0) {
+        this.supCloud.visible = true;
+        const grow = Math.min(1, cloudT);
+        this.supCloud.scale.setScalar(0.4 + grow * 1.5);
+        this.supCloud.position.y = 1.62 + grow * 0.45;
+        this.supCloud.rotation.y = sup.group.rotation.y;
+      }
+      if (s.t > 2.7) {
+        s.mode = "storm";
+        s.t = 0;
+        this.supVape.visible = false;
+        this.supCloud.visible = false;
+        s.dir = px > s.x ? -1 : 1; // storms off away from you
+      }
+      return;
+    }
+    if (s.mode === "storm") {
+      s.t += dt;
+      s.x += s.dir * dt * 2.6;
+      s.z += (-20.5 - s.z) * Math.min(1, dt * 1.6);
+      if (s.x > 16) s.dir = -1;
+      if (s.x < -14) s.dir = 1;
+      s.phase += dt * 9;
+      sup.group.position.set(s.x, Math.abs(Math.sin(s.phase)) * 0.04, s.z);
+      sup.group.rotation.y = s.dir > 0 ? -Math.PI / 2 : Math.PI / 2;
+      animateWalk(sup, s.phase, 1);
+      sup.armL.rotation.x = 0.85;
+      sup.head.rotation.x = -0.1;
+      if (s.t > 3.2) s.mode = "patrol";
+      return;
+    }
+    if (s.pointT > 0) {
+      s.pointT -= dt;
+      // stops, points at you, yells
+      sup.armR.rotation.x = 1.5;
+      sup.armL.rotation.x = 0.5;
+      const dx = this.pos.x - s.x;
+      const dz = this.pos.z - s.z;
+      sup.group.position.set(s.x, 0, s.z);
+      sup.group.rotation.y = Math.atan2(-dx, -dz) + Math.PI;
+      sup.head.rotation.x = Math.sin(this.elapsed * 9) * 0.07;
+      return;
+    }
+    s.x += s.dir * dt * 1.05;
+    s.z += (-20.5 - s.z) * Math.min(1, dt * 1.2);
+    if (s.x > 16) s.dir = -1;
+    if (s.x < -14) s.dir = 1;
+    s.phase += dt * 5.2;
+    sup.group.position.set(s.x, Math.abs(Math.sin(s.phase)) * 0.03, s.z);
+    sup.group.rotation.y = s.dir > 0 ? -Math.PI / 2 : Math.PI / 2;
+    animateWalk(sup, s.phase, 0.75);
+    sup.armL.rotation.x = 0.85; // clipboard up
+    sup.head.rotation.x = 0;
+  }
+
+  private updatePedestrian(dt: number) {
+    const p = this.pedState;
+    if (!p.active) {
+      p.t -= dt;
+      if (p.t <= 0 && this.running) {
+        p.active = true;
+        p.dir = rnd() > 0.5 ? 1 : -1;
+        p.x = p.dir > 0 ? -10 : 10;
+        this.pedestrian.group.visible = true;
+      }
+      return;
+    }
+    p.x += p.dir * dt * 1.35;
+    p.phase += dt * 6;
+    this.pedestrian.group.position.set(p.x, Math.abs(Math.sin(p.phase)) * 0.035, 12.4);
+    this.pedestrian.group.rotation.y = p.dir > 0 ? -Math.PI / 2 : Math.PI / 2;
+    animateWalk(this.pedestrian, p.phase, 1);
+    if (Math.abs(p.x) > 11) {
+      p.active = false;
+      p.t = rr(24, 44);
+      this.pedestrian.group.visible = false;
+    }
+  }
+
+  private updateRemotes(dt: number) {
+    for (const remote of this.remotes.values()) {
+      const active = remote.mode === "hostler"
+        ? remote.hostlerRig.group
+        : remote.mode === "foot"
+          ? remote.walker.group
+          : remote.rig.group;
+      remote.rig.group.visible = remote.mode === "drive";
+      remote.hostlerRig.group.visible = remote.mode === "hostler";
+      remote.walker.group.visible = remote.mode === "foot";
+      active.position.lerp(remote.target, Math.min(1, dt * 5));
+      let diff = remote.heading - active.rotation.y;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      active.rotation.y += diff * Math.min(1, dt * 5);
+      remote.rig.carriage.position.y = CARRIAGE_BASE_Y + remote.forkH;
+      if (remote.palletProp.visible) {
+        const h = remote.rig.group.rotation.y;
+        remote.palletProp.position.set(
+          remote.rig.group.position.x - Math.sin(h) * 1.685,
+          groundY(remote.rig.group.position.x, remote.rig.group.position.z) +
+            remote.forkH + CARRIED_Y_OFF,
+          remote.rig.group.position.z - Math.cos(h) * 1.685,
+        );
+        remote.palletProp.rotation.y = h;
+      }
+      if (remote.emoteSprite.visible) {
+        remote.emoteSprite.position.set(
+          active.position.x, active.position.y + 3.3, active.position.z,
+        );
+      }
+      // funny low-speed bump between lifts: honk + tiny safety ding
+      if (this.running && this.gameMode === "dock" && this.mode === "drive" &&
+          remote.mode === "drive") {
+        const d = Math.hypot(
+          this.pos.x - active.position.x, this.pos.z - active.position.z,
+        );
+        if (d < 1.7 && Math.abs(this.speed) > 0.7 && this.elapsed > this.barkCd) {
+          this.horn();
+          this.safety = Math.max(0, this.safety - 1);
+          this.showToast("Bumped a teammate's lift — honk first, −1 safety", true);
+          this.bark("collision");
+        }
+      }
+    }
+  }
+
+  private objectiveInfo(): { text: string; target: THREE.Vector3 | null } {
+    const c = this.carrying;
+    if (!this.running) return { text: "", target: null };
+    if (this.mode === "foot") {
+      if (this.carryingBoardFor !== null) {
+        const door = DOORS.find((d) => d.num === this.carryingBoardFor);
+        return {
+          text: `Carry the board into Door ${this.carryingBoardFor} and lay it on the bars`,
+          target: door ? new THREE.Vector3(door.x, 0, doorTrailerZ(door, 3.6)) : null,
+        };
+      }
+      if (this.carryingBarsFor !== null) {
+        const door = DOORS.find((d) => d.num === this.carryingBarsFor);
+        return {
+          text: `Carry the bars into Door ${this.carryingBarsFor} and slot them into the posts`,
+          target: door ? new THREE.Vector3(door.x, 0, doorTrailerZ(door, 3.6)) : null,
+        };
+      }
+      // nearest door still needing deck work
+      for (const door of this.warehouse.doors) {
+        if (!door.def.open || this.isTrap(door.def.num)) continue;
+        const st = this.doorState.get(door.def.num);
+        if (!st) continue;
+        const near = Math.hypot(this.footPos.x - door.def.x,
+          this.footPos.z - doorWallZ(door.def)) < 16;
+        if (!near) continue;
+        if (this.isInbound(door.def.num)) {
+          if (st.lock && st.board) {
+            return {
+              text: `Door ${door.def.num} inbound: strip the deck board, then the bars, to go deep`,
+              target: new THREE.Vector3(door.def.x, 0, doorTrailerZ(door.def, 3.6)),
+            };
+          }
+          if (st.lock && st.bars) {
+            return {
+              text: `Door ${door.def.num} inbound: pull the decking bars out`,
+              target: new THREE.Vector3(door.def.x, 0, doorTrailerZ(door.def, 3.6)),
+            };
+          }
+          continue;
+        }
+        if (st.lock && !st.bars) {
+          return {
+            text: `Grab decking bars from the rack beside Door ${door.def.num}`,
+            target: new THREE.Vector3(door.barRack.x, 0, door.barRack.z),
+          };
+        }
+        if (st.bars && !st.board) {
+          return {
+            text: `Grab a deck board from the stack beside Door ${door.def.num}`,
+            target: new THREE.Vector3(door.boardStack.x, 0, door.boardStack.z),
+          };
+        }
+      }
+      return {
+        text: "On foot — build a deck, or walk back to your lift and get on",
+        target: this.pos.clone(),
+      };
+    }
+    if (this.pending) {
+      return { text: "Back clear to finish the load", target: null };
+    }
+    const custWaiting = this.customer?.state === "waiting";
+    if (!c) {
+      const unstrapped = this.pallets.find((q) => q.needsStrap && q.state === "resting");
+      if (unstrapped) {
+        const dnum = unstrapped.dest;
+        const d = DOORS.find((x) => x.num === dnum);
+        return {
+          text: `Hazmat in Door ${dnum} is UNSTRAPPED — park, get off, strap it to the rails`,
+          target: d ? new THREE.Vector3(d.x + 3.35, 0, doorHallZ(d, 1.65)) : null,
+        };
+      }
+      // customer waiting: go get their will-call pallet first
+      if (custWaiting) {
+        const wc = this.pallets.find(
+          (p) => p.dest === WILL_CALL && (p.state === "staging" || p.state === "resting"),
+        );
+        if (wc) {
+          return {
+            text: wc.fromTrap
+              ? `Customer waiting — their will-call pallet is in the trap trailer, Door ${this.trapDoorNum()}`
+              : "Customer waiting at will-call — pick their pallet and scan it",
+            target: wc.group.position.clone(),
+          };
+        }
+      }
+      // cross-dock core work: break down inbound trailers first
+      for (const num of this.inboundDoors()) {
+        const door = DOORS.find((d) => d.num === num);
+        const st = this.doorState.get(num);
+        if (!door || !st) continue;
+        const left = this.pallets.filter(
+          (q) => q.fromInbound === num &&
+            (q.state === "staging" || q.state === "resting"),
+        );
+        if (left.length === 0) continue;
+        const eng = this.forkEngagement();
+        if (eng && eng.depth > -0.5 && eng.pallet.fromInbound !== null) break;
+        if (!st.lock) {
+          return {
+            text: `Door ${num} INBOUND spotted loaded — stop out front, engage dock lock + chocks`,
+            target: new THREE.Vector3(door.x, 0, doorHallZ(door, 3.4)),
+          };
+        }
+        const rearLeft = left.some((q) => q.group.position.z > HALL.north - 5.4); // north inbound
+        if (rearLeft) {
+          return {
+            text: `Break down Door ${num} inbound — pull the rear pallet and the deck freight up top`,
+            target: new THREE.Vector3(door.x, 0, doorTrailerZ(door, 3.4)),
+          };
+        }
+        if (st.bars || st.board) {
+          return {
+            text: `Door ${num}: deck's in the way — park, get off, strip board + bars on foot`,
+            target: new THREE.Vector3(door.x, 0, doorHallZ(door, 3.4)),
+          };
+        }
+        return {
+          text: `Door ${num} inbound: go deep and pull the rest out`,
+          target: new THREE.Vector3(door.x, 0, doorTrailerZ(door, 8)),
+        };
+      }
+      let best: Pallet | null = null;
+      let bestD = Infinity;
+      for (const p of this.pallets) {
+        if (p.state !== "staging" && p.state !== "resting") continue;
+        const d = Math.hypot(p.group.position.x - this.pos.x, p.group.position.z - this.pos.z);
+        if (d < bestD) { bestD = d; best = p; }
+      }
+      if (best) {
+        const eng = this.forkEngagement();
+        if (eng && eng.depth > -0.5) {
+          return {
+            text: eng.blocked === "high"
+              ? "Lower the forks fully, then drive straight into the skid openings"
+              : eng.blocked
+                ? "Centre the blades on the skid openings and square up"
+                : eng.depthFrac < 0.85
+                  ? "Drive in deeper — get both forks all the way under, then lift"
+                  : "Forks are home — lift it",
+            target: best.group.position.clone(),
+          };
+        }
+        return {
+          text: best.fromInbound !== null
+            ? `Unload Door ${best.fromInbound} inbound — forks into the skid, lift, back out`
+            : best.fromTrap
+              ? `Unload the trap trailer at Door ${this.trapDoorNum()} — forks low, slide in, lift`
+              : "Pick a pallet — lower forks fully, slide into the skid, then lift",
+          target: best.group.position.clone(),
+        };
+      }
+      return { text: "Wait for the next pallet to hit staging", target: null };
+    }
+    if (!c.scanned) {
+      return {
+        text: "Drive THROUGH the dimensioner arch — it scans on the pass, no stopping",
+        target: new THREE.Vector3(SCANNER.x, 0, SCANNER.z),
+      };
+    }
+    if (c.overweight) {
+      return {
+        text: `OVERWEIGHT ${c.weight.toLocaleString()} lb — set it down in the red REWORK lane`,
+        target: new THREE.Vector3(REWORK.x, 0, REWORK.z),
+      };
+    }
+    if (c.dest === WILL_CALL) {
+      const bed = this.customerBedZone();
+      if (bed) {
+        return {
+          text: "Customer at the bottom of the ramp — drive down slow and load their bed from the rear",
+          target: new THREE.Vector3(bed.cx, 0, bed.cz),
+        };
+      }
+      return {
+        text: "Will-call freight — customer hasn't pulled up yet; stage it by the ramp",
+        target: new THREE.Vector3(-38, 0, 10),
+      };
+    }
+    const door = DOORS.find((d) => d.num === c.dest);
+    const st = this.doorState.get(c.dest);
+    if (door && !st?.lock) {
+      return {
+        text: `Door ${c.dest}: stop out front and engage the dock lock + chocks`,
+        target: new THREE.Vector3(door.x, 0, doorHallZ(door, 3.4)),
+      };
+    }
+    if (door && c.deck && !st?.bars) {
+      return {
+        text: `Door ${c.dest}: set this down, get off, clip two bars into the rails at the same height (rack by the door)`,
+        target: new THREE.Vector3(door.x, 0, doorHallZ(door, 3.4)),
+      };
+    }
+    if (door && c.deck && !st?.board) {
+      return {
+        text: `Door ${c.dest}: bars are in — get off, fetch a deck board and lay it on the bars`,
+        target: new THREE.Vector3(door.x - 2.6, 0, doorHallZ(door, 1.6)),
+      };
+    }
+    if (door) {
+      return {
+        text: c.deck
+          ? `Door ${c.dest}: raise to deck height and set it on the board`
+          : `Door ${c.dest}: drive in and set it on the trailer floor`,
+        target: new THREE.Vector3(door.x, 0, doorTrailerZ(door, 4)),
+      };
+    }
+    return { text: "", target: null };
+  }
+
+  private updateMarker(dt: number) {
+    const { target } = this.objectiveInfo();
+    if (!target || !this.running) {
+      this.marker.visible = false;
+      return;
+    }
+    this.marker.visible = true;
+    this.marker.position.set(target.x, 0, target.z);
+    const chev = this.marker.getObjectByName("chev");
+    if (chev) {
+      chev.position.y = 3.0 + Math.sin(this.elapsed * 3.2) * 0.22;
+      chev.rotation.y += dt * 2.2;
+    }
+  }
+
+  private updateCamera(dt: number) {
+    const aspect = this.camera.aspect;
+    const portrait = aspect < 0.85;
+    if (!this.running && this.ended === "") {
+      // character preview: chosen crew member full-body beside the
+      // lift, slowly turning with an idle sway (drag to spin faster)
+      this.previewPhase += dt * 2.2;
+      this.previewSpin += dt * 0.55;
+      this.walker.group.visible = true;
+      this.player.operator.visible = true; // seated look in menu too
+      this.walker.group.position.set(this.pos.x + 2.6, 0, this.pos.z - 0.6);
+      this.walker.group.rotation.y = this.previewSpin;
+      animateWalk(this.walker, this.previewPhase, 0.12);
+      // framed so lift + preview character sit right of the menu
+      // panel (desktop) / above it (portrait), gentle sway
+      const sway = Math.sin(this.elapsed * 0.16) * 1.6;
+      if (portrait) {
+        this.camPos.set(this.pos.x + 1.3 + sway * 0.4, 3.4, this.pos.z + 10.5);
+        this.camera.position.lerp(this.camPos, Math.min(1, dt * 2.5));
+        this.camera.lookAt(this.pos.x + 0.6, 0.1, this.pos.z - 0.6);
+      } else {
+        this.camPos.set(this.pos.x + 2.6 + sway, 2.5, this.pos.z + 7.6);
+        this.camera.position.lerp(this.camPos, Math.min(1, dt * 2.5));
+        this.camera.lookAt(this.pos.x - 2.2, 1.05, this.pos.z - 0.6);
+      }
+      return;
+    }
+    const onFoot = this.mode === "foot" || this.hostler.onFoot;
+    const hostlerCam = this.gameMode === "hostler" && !this.hostler.onFoot;
+    // operator view: never render your own body/arm/legs or name tag
+    // into the lens (David's screenshot: giant purple arm, no forks)
+    const operatorView = (this.cameraMode === 2 || this.autoFpActive) &&
+      !onFoot && !hostlerCam && this.gameMode !== "hostler";
+    this.player.operator.visible = !operatorView && this.mode !== "foot";
+    if (this.playerTag) this.playerTag.visible = !operatorView;
+    // arrow keys adjust the camera (David): Left/Right orbit around
+    // the vehicle/character, Up/Down raise/lower the angle. Smooth
+    // while held; counts as manual override for the auto approach cam.
+    if (this.keys.has("arrowleft") || this.keys.has("arrowright") ||
+        this.keys.has("arrowup") || this.keys.has("arrowdown")) {
+      if (this.autoFpActive) {
+        this.autoFpActive = false;
+        this.autoFpOverride = true;
+      } else if (this.autoFp) {
+        this.autoFpOverride = true;
+      }
+      if (this.gameMode === "hostler") this.hostlerManualT = 4;
+      else if (this.speed < -0.25) this.reverseOverride = true;
+      if (this.keys.has("arrowleft")) this.camYaw += dt * 1.7;
+      if (this.keys.has("arrowright")) this.camYaw -= dt * 1.7;
+      if (this.keys.has("arrowup")) {
+        this.camPitch = THREE.MathUtils.clamp(this.camPitch + dt * 1.1, 0.08, 1.25);
+      }
+      if (this.keys.has("arrowdown")) {
+        this.camPitch = THREE.MathUtils.clamp(this.camPitch - dt * 1.1, 0.08, 1.25);
+      }
+    }
+    if (this.gameMode === "hostler" && !onFoot &&
+        (this.cameraMode === 0 || this.cameraMode === 1)) {
+      // ------- semi camera (rig-aware; the forklift reverse look-back
+      // never touches this) -------
+      const h = this.hostler;
+      const t = h.coupled;
+      this.hostlerManualT = Math.max(0, this.hostlerManualT - dt);
+      const manual = this.hostlerManualT > 0;
+      // smoothed rig heading: no flips when the tractor swings
+      let dh = h.heading - this.hostlerCamHeading;
+      while (dh > Math.PI) dh -= Math.PI * 2;
+      while (dh < -Math.PI) dh += Math.PI * 2;
+      this.hostlerCamHeading += dh * (1 - Math.exp(-2.6 * dt));
+      const hh = this.hostlerCamHeading;
+      const fx = -Math.sin(hh);
+      const fz = -Math.cos(hh);
+      const rx = Math.cos(hh);
+      const rz = -Math.sin(hh);
+      const zoom = Math.min(1.7, Math.max(0.55, this.camDist / 9.5));
+      const job = this.hostlerJobs[h.jobIdx];
+      // coupling approach? bobtail with a kingpin near
+      let coupleTarget: { x: number; z: number } | null = null;
+      if (!t) {
+        const fw0 = this.fifthWheelPos();
+        let best = 1e9;
+        for (const tr of this.yardTrailers) {
+          const kp = this.trailerKingpin(tr);
+          const d = Math.hypot(fw0.x - kp.x, fw0.z - kp.z);
+          if (d < best) { best = d; coupleTarget = kp; }
+        }
+        if (best > 9) coupleTarget = null;
+      }
+      const wantBacking = !manual && !!t && h.speed < -0.12 ? 1 : 0;
+      const wantCouple = !manual && !!coupleTarget &&
+        (h.speed < -0.05 ||
+          Math.hypot(h.x - coupleTarget.x, h.z - coupleTarget.z) < 7) ? 1 : 0;
+      const ease = 1 - Math.exp(-2.2 * dt);
+      this.backingBlend += (wantBacking - this.backingBlend) * ease;
+      this.coupleBlend += (wantCouple - this.coupleBlend) * ease;
+      const bb = this.backingBlend;
+      const cb = this.coupleBlend;
+      const rear = t ? this.trailerPoint(t, 0, VAN.halfLen) : { x: h.x, z: h.z };
+      const rigCx = t ? h.x * 0.32 + rear.x * 0.68 : h.x;
+      const rigCz = t ? h.z * 0.32 + rear.z * 0.68 : h.z;
+      const high = this.cameraMode === 1;
+      // forward chase: behind + above with a slight side offset so the
+      // articulation reads; backing blends to a high front-quarter view
+      // of the trailer rear + target; coupling frames fifth wheel and
+      // kingpin from the side
+      const chaseDist = (t ? 24 : 15.5) * zoom * (high ? 1.35 : 1);
+      const chaseH = (t ? 10.5 : 7.5) * (high ? 1.5 : 1);
+      let desired = new THREE.Vector3(
+        rigCx - fx * chaseDist + rx * 3.2,
+        RAMP.yardY + chaseH,
+        rigCz - fz * chaseDist + rz * 3.2);
+      let look = new THREE.Vector3(
+        rigCx + fx * 4, RAMP.yardY + 1.4, rigCz + fz * 4);
+      if (bb > 0.01 && t) {
+        const tgt = job && h.coupled === this.yardTrailers[job.trailer]
+          ? { x: job.x, z: job.z } : rear;
+        const backPos = new THREE.Vector3(
+          rear.x + fx * 17 + rx * 10.5,
+          RAMP.yardY + 11.5,
+          rear.z + fz * 17 + rz * 10.5);
+        const backLook = new THREE.Vector3(
+          rear.x * 0.55 + tgt.x * 0.45, RAMP.yardY + 1.2,
+          rear.z * 0.55 + tgt.z * 0.45);
+        desired.lerp(backPos, bb);
+        look.lerp(backLook, bb);
+      }
+      if (cb > 0.01 && coupleTarget) {
+        const fw = this.fifthWheelPos();
+        const mid = {
+          x: (fw.x + coupleTarget.x) / 2,
+          z: (fw.z + coupleTarget.z) / 2,
+        };
+        const couplePos = new THREE.Vector3(
+          mid.x + rx * 8.5 + fx * 3.5,
+          RAMP.yardY + 6.2,
+          mid.z + rz * 8.5 + fz * 3.5);
+        const coupleLook = new THREE.Vector3(mid.x, RAMP.yardY + 1.0, mid.z);
+        desired.lerp(couplePos, cb);
+        look.lerp(coupleLook, cb);
+      }
+      if (manual) {
+        // drag/arrow orbit around the rig centre; zoom scales distance
+        const yaw = hh + Math.PI + this.camYaw;
+        const pitch = Math.min(1.15, Math.max(0.12, this.camPitch));
+        desired = new THREE.Vector3(
+          rigCx + Math.sin(yaw) * Math.cos(pitch) * chaseDist,
+          RAMP.yardY + 1.5 + Math.sin(pitch) * chaseDist,
+          rigCz + Math.cos(yaw) * Math.cos(pitch) * chaseDist);
+        look = new THREE.Vector3(rigCx, RAMP.yardY + 1.4, rigCz);
+      }
+      // never inside the building, the trailer, or the ground
+      if (desired.x > -44 && desired.x < 72 &&
+          desired.z > HALL.north - 1 && desired.z < HALL.south + 1 &&
+          desired.y < 11) {
+        desired.y = 12.5;
+      }
+      if (t) {
+        const dx = desired.x - t.x;
+        const dz = desired.z - t.z;
+        const lx = dx * Math.cos(t.heading) - dz * Math.sin(t.heading);
+        const lz = dx * Math.sin(t.heading) + dz * Math.cos(t.heading);
+        if (Math.abs(lx) < 2.4 && Math.abs(lz) < VAN.halfLen + 1 &&
+            desired.y < RAMP.yardY + 5) {
+          desired.y = RAMP.yardY + 6.5;
+        }
+      }
+      desired.y = Math.max(desired.y, RAMP.yardY + 2.2);
+      desired.x = Math.min(SITE.fenceE - 1, Math.max(SITE.fenceW + 1, desired.x));
+      desired.z = Math.min(SITE.fenceS - 1, Math.max(SITE.fenceN + 1, desired.z));
+      this.camPos.lerp(desired, 1 - Math.exp(-3.4 * dt));
+      this.camLook.lerp(look, 1 - Math.exp(-4.2 * dt));
+      this.camera.position.copy(this.camPos);
+      this.camera.lookAt(this.camLook);
+      this.updateMastGhost(dt, false);
+      return;
+    }
+    const focus = onFoot
+      ? this.footPos
+      : hostlerCam
+        ? new THREE.Vector3(this.hostler.x, RAMP.yardY, this.hostler.z)
+        : this.pos;
+    const focusHeading = onFoot
+      ? this.footHeading
+      : hostlerCam ? this.hostler.heading : this.heading;
+    const focusY = groundY(focus.x, focus.z) + (onFoot ? 1.35 : hostlerCam ? 2.0 : 1.15);
+    this.updateMastGhost(dt,
+      (this.cameraMode === 2 || this.autoFpActive) && !onFoot && !hostlerCam);
+    if (this.cameraMode === 3) {
+      // Terminal overhead: the whole site like the satellite reference —
+      // long cross-dock, doors both sides, office SW, trailer rows,
+      // employee parking, pond NE, woods south/east.
+      const desired = new THREE.Vector3(-98, 152, 122);
+      this.camPos.lerp(desired, Math.min(1, dt * 2.6));
+      this.camera.position.copy(this.camPos);
+      this.camera.lookAt(15, 0, -6);
+      return;
+    }
+    // auto operator view (David likes the angle): triggers while
+    // APPROACHING freight — lined up, blades in the channels, fork
+    // height right, closing in — so alignment is visible going in,
+    // not only at full engagement. Fork tips just barely in frame.
+    // Reverts when backing away/withdrawn or after the load is placed
+    // and he backs clear; C / drag / reset override for that approach.
+    if (this.autoFp && this.running && !onFoot && !hostlerCam && this.cameraMode !== 3) {
+      const eng = this.carrying ? null : this.forkEngagement();
+      // Lineup view kicks in while APPROACHING a skid face — lined up
+      // or not. Misaligned is exactly when you need to see both fork
+      // tips against both openings. Forks roughly at skid height,
+      // facing the entry face, closing in (or already tapping it).
+      const facingSkid = !!eng && Math.abs(eng.yawOff) < 0.62 &&
+        Math.abs(eng.lat) < 0.85 && eng.blocked !== "side" &&
+        eng.blocked !== "high";
+      const approaching = facingSkid && eng.depth >= -2.9 &&
+        (this.speed > 0.08 || eng.depth > -0.35);
+      if (approaching && !this.autoFpActive && !this.autoFpOverride) {
+        this.autoFpActive = true;
+        this.focusYaw = 0;
+        this.focusPitch = 0;
+        this.alignedToastDone = false;
+        this.showToast(
+          "Loading focus — forks + highlighted openings. Right-click drag adjusts the angle; side shift/tilt/lift as needed. C or left-drag exits.",
+          false,
+        );
+      }
+      if (this.autoFpActive && eng) {
+        const aligned = eng.bladesIn >= 2 && eng.blocked !== "stringer" &&
+          Math.abs(eng.yawOff) < 0.1 && eng.depth > -1.6;
+        if (aligned && !this.alignedToastDone) {
+          this.alignedToastDone = true;
+          this.audio.beep();
+          this.showToast(
+            "Lined up — both blades in the green. Creep in and seat it.", false);
+        }
+        if (eng.depth < -1.8) this.alignedToastDone = false;
+      }
+      if (this.carrying && this.autoFpActive) {
+        // skid is on the forks: camera is FREE again — back to the
+        // player's own view, no locked operator shot while carrying
+        this.autoFpActive = false;
+        this.showToast(
+          "Load on — camera's yours. Drag, arrows or scroll anytime.",
+          false,
+        );
+      }
+      if (!this.carrying && this.autoFpActive &&
+          (!eng || (eng.depth < -0.3 && this.speed < -0.2) ||
+           eng.depth < -3.1)) {
+        this.autoFpActive = false;
+      }
+      if (!eng || eng.depth < -3.1) this.autoFpOverride = false;
+    } else if (onFoot) {
+      this.autoFpActive = false;
+      this.autoFpOverride = false;
+    }
+    if (this.cameraMode === 2 && hostlerCam && !this.hostler.onFoot) {
+      // cab view: seated at the driver's head (left of centre, behind
+      // the wheel), over the hood; reversing checks down the left side
+      // of the trailer instead of through the van
+      const h = this.hostler;
+      const fx = -Math.sin(h.heading);
+      const fz = -Math.cos(h.heading);
+      const rx = Math.cos(h.heading);
+      const rz = -Math.sin(h.heading);
+      const eye = new THREE.Vector3(
+        h.x + fx * 0.95 - rx * 0.38, RAMP.yardY + 2.78,
+        h.z + fz * 0.95 - rz * 0.38);
+      const look = h.speed < -0.15 && h.coupled
+        ? (() => {
+            const side = this.trailerPoint(h.coupled, -2.6, VAN.halfLen);
+            return new THREE.Vector3(side.x, RAMP.yardY + 1.5, side.z);
+          })()
+        : new THREE.Vector3(h.x + fx * 18, RAMP.yardY + 1.15, h.z + fz * 18);
+      this.camera.position.copy(eye);
+      this.camPos.copy(eye);
+      this.camLook.lerp(look, 1 - Math.exp(-8 * dt));
+      this.camera.lookAt(this.camLook);
+      this.hostlerRig.operator.visible = false; // no head in the lens
+      this.updateMastGhost(dt, false);
+      return;
+    }
+    if ((this.cameraMode === 2 || this.autoFpActive) && !onFoot && !hostlerCam) {
+      // OPERATOR EYE (David: "the angle i get trying to put my forks
+      // in — i cant see what im doing"). The old shot sat beside his
+      // right arm looking diagonally across the dash/levers, own body
+      // filling the frame, fork tips nowhere. Now: eye at seated head
+      // height (head top ~1.92), leaned in over the wheel and a touch
+      // right of the centre lift cylinder, looking straight forward
+      // through the ghosted mast. Aim sits on the skid's highlighted
+      // openings with both hi-vis tips just under centre, so lining
+      // up, side-shifting and seating the blades all read clearly.
+      // Own body/tag are hidden above; dash + levers fall to the
+      // bottom edge of frame where they belong.
+      const fwd = this.forward();
+      const gy = groundY(this.pos.x, this.pos.z);
+      const rightX = Math.cos(this.heading);
+      const rightZ = -Math.sin(this.heading);
+      const engC = this.carrying ? null : this.forkEngagement();
+      const focusT = engC
+        ? THREE.MathUtils.clamp((engC.depth + 1.2) / 1.8, 0, 1) : 0;
+      // lean in a little as the blades enter, like craning to watch
+      const eyeFwd = 0.22 + focusT * 0.1;
+      const eye = new THREE.Vector3(
+        this.pos.x + fwd.x * eyeFwd + rightX * 0.14,
+        gy + 1.94 - focusT * 0.04,
+        this.pos.z + fwd.y * eyeFwd + rightZ * 0.14,
+      );
+      // aim: openings centred, tips just below centre. Blend pallet
+      // centre with carriage centre so a misaligned approach still
+      // shows tips-vs-openings honestly instead of chasing the skid.
+      let aimFwd = 2.9;
+      let aimRight = this.sideShift;
+      let aimY = gy + this.forkH + 0.18;
+      if (engC) {
+        const pc = engC.pallet.group.position;
+        const relX = pc.x - this.pos.x;
+        const relZ = pc.z - this.pos.z;
+        const pFwd = relX * fwd.x + relZ * fwd.y;
+        const pRight = relX * rightX + relZ * rightZ;
+        aimFwd = THREE.MathUtils.clamp(pFwd, 2.45, 3.6);
+        aimRight = THREE.MathUtils.clamp(
+          pRight * 0.65 + this.sideShift * 0.35, -0.85, 0.85);
+        aimY = pc.y + 0.18;
+      } else if (this.carrying) {
+        // placing a load (trailer/deck): watch the freight + fork
+        // heels settle, still straight over the ghosted mast
+        aimFwd = 3.15;
+        aimY = gy + this.forkH + 0.4;
+      }
+      const look = new THREE.Vector3(
+        this.pos.x + fwd.x * aimFwd + rightX * aimRight,
+        aimY,
+        this.pos.z + fwd.y * aimFwd + rightZ * aimRight,
+      );
+      // right-click drag adjusts the angle within this view
+      if (this.focusYaw !== 0 || this.focusPitch !== 0) {
+        const dir = look.clone().sub(eye);
+        dir.applyAxisAngle(new THREE.Vector3(0, 1, 0), this.focusYaw);
+        dir.y += this.focusPitch * aimFwd;
+        look.copy(eye).add(dir);
+      }
+      const targetFov = (portrait ? 73 : 64) - focusT * 4;
+      if (Math.abs(this.camera.fov - targetFov) > 0.1) {
+        this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 6);
+        this.camera.updateProjectionMatrix();
+      }
+      // swing in smoothly from chase, then ride the eye exactly (no
+      // lag while inching); look eases so alignment shifts don't snap
+      if (this.camPos.distanceTo(eye) > 1.1) {
+        this.camPos.lerp(eye, Math.min(1, dt * 5.5));
+        this.camLook.lerp(look, Math.min(1, dt * 5.5));
+      } else {
+        this.camPos.copy(eye);
+        this.camLook.lerp(look, 1 - Math.exp(-14 * dt));
+      }
+      this.camera.position.copy(this.camPos);
+      this.camera.lookAt(this.camLook);
+      return;
+    }
+    // adjustable orbit: drag rotates yaw/pitch, wheel/pinch sets distance.
+    // Dock view is the same orbit pulled way back and up.
+    // reverse look-back (David): reversing swings the camera around
+    // to look behind the lift, panning left-right like the operator
+    // checking around him; he twists in the seat to look back too.
+    // Approach camera takes priority; drag/arrows override.
+    if (this.speed >= -0.1) this.reverseOverride = false;
+    const wantReverse = this.reverseLook && !onFoot && !hostlerCam &&
+      this.speed < -0.3 && !this.autoFpActive && !this.reverseOverride;
+    this.reverseBlend += ((wantReverse ? 1 : 0) - this.reverseBlend) *
+      Math.min(1, dt * 2.4);
+    if (this.reverseBlend < 0.001) this.reverseBlend = 0;
+    const revPan = Math.sin(this.elapsed * 1.35) * 0.42;
+    this.player.operator.rotation.y =
+      this.reverseBlend * (2.45 + Math.sin(this.elapsed * 1.35) * 0.45);
+    if (Math.abs(this.camera.fov - 56) > 0.1) {
+      this.camera.fov += (56 - this.camera.fov) * Math.min(1, dt * 6);
+      this.camera.updateProjectionMatrix();
+    }
+    const dist = this.cameraMode === 1 && (onFoot || hostlerCam)
+      ? Math.max(this.camDist, 16)
+      : hostlerCam
+        ? Math.max(this.camDist, this.hostler.coupled ? 21 : 15)
+        : this.camDist * (portrait ? 1.12 : 1);
+    const pitch = this.cameraMode === 1 && (onFoot || hostlerCam)
+      ? Math.max(this.camPitch, 0.85) : this.camPitch;
+    const behind = focusHeading +
+      this.camYaw * (1 - this.reverseBlend) +
+      (Math.PI + revPan) * this.reverseBlend;
+    const desired = new THREE.Vector3(
+      focus.x + Math.sin(behind) * dist * Math.cos(pitch),
+      focusY + dist * Math.sin(pitch),
+      focus.z + Math.cos(behind) * dist * Math.cos(pitch),
+    );
+    if (hostlerCam || focus.z < HALL.north - 6 || focus.z > HALL.south + 6) {
+      desired.x = THREE.MathUtils.clamp(desired.x, SITE.fenceW - 4, SITE.fenceE + 4);
+      desired.z = THREE.MathUtils.clamp(desired.z, SITE.fenceN - 4, SITE.fenceS - 4);
+    } else {
+      desired.x = THREE.MathUtils.clamp(desired.x, YARD.xMin - 2, HALL.halfW - 0.8);
+      desired.z = THREE.MathUtils.clamp(
+        desired.z, HALL.north - TRAILER.depth, HALL.south + TRAILER.depth,
+      );
+    }
+    if (!hostlerCam) {
+      // inside a dock trailer (either side): keep camera in the box
+      const tDoor = this.trailerDoorAt(focus.x, focus.z);
+      if (tDoor) {
+        desired.x = THREE.MathUtils.clamp(
+          desired.x, tDoor.x - TRAILER.width / 2 + 0.35,
+          tDoor.x + TRAILER.width / 2 - 0.35,
+        );
+        const wz = doorWallZ(tDoor);
+        const dir = doorDir(tDoor);
+        const lo = Math.min(wz + dir * (TRAILER.depth - 0.6), wz - dir * 3.2);
+        const hi = Math.max(wz + dir * (TRAILER.depth - 0.6), wz - dir * 3.2);
+        desired.z = THREE.MathUtils.clamp(desired.z, lo, hi);
+        desired.y = Math.min(desired.y, TRAILER.height - 0.25);
+      }
+    }
+    // keep the orbit camera out of the walls when the focus is inside
+    // the hall (crew spawns at the north wall — camera used to sit
+    // inside the corrugated steel)
+    if (!hostlerCam && focus.z > HALL.north && focus.z < HALL.south &&
+        Math.abs(focus.x) < HALL.halfW) {
+      desired.z = Math.max(desired.z, HALL.north + 0.7);
+      desired.z = Math.min(desired.z, HALL.south - 0.7);
+      desired.x = THREE.MathUtils.clamp(
+        desired.x, -HALL.halfW + 0.7, HALL.halfW - 0.7);
+    }
+    desired.y = THREE.MathUtils.clamp(
+      desired.y, groundY(desired.x, desired.z) + 0.7,
+      hostlerCam ? 26 : focus.x < -HALL.halfW ? 9 : 8.4,
+    );
+    this.camPos.lerp(desired, Math.min(1, dt * 4.2));
+    this.camera.position.copy(this.camPos);
+    const lookHeading = focusHeading +
+      (Math.PI + revPan * 0.7) * this.reverseBlend;
+    const fwd = new THREE.Vector2(-Math.sin(lookHeading), -Math.cos(lookHeading));
+    const lookAhead = onFoot ? 0 : 2.2;
+    const lookScale = Math.cos(this.camYaw * (1 - this.reverseBlend));
+    this.camera.lookAt(
+      focus.x + fwd.x * lookAhead * lookScale,
+      focusY,
+      focus.z + fwd.y * lookAhead * lookScale,
+    );
+  }
+
+
+  // ------------------------------------------------------------ hostler
+  /** Yard hostler job: David drives a semi tractor, backing 53' vans
+   *  between yard rows and dock doors. Solo or co-op role. */
+  setGameMode(mode: "dock" | "hostler") {
+    this.gameMode = mode;
+    this.hostlerRig.group.visible = mode === "hostler";
+    this.player.group.visible = mode !== "hostler";
+    if (mode === "hostler") this.aiHostlerRig.group.visible = false;
+  }
+  setAiCount(n: number) {
+    this.ais.forEach((ai, i) => {
+      const on = i < n;
+      ai.rig.group.visible = on;
+      ai.palletProp.visible = on && ai.carryingLeg;
+    });
+    this.aiCount = n;
+  }
+  private aiCount = 2;
+  setAiHostler(on: boolean) {
+    this.aiHostlerOn = on && this.gameMode !== "hostler";
+    this.aiHostlerRig.group.visible = this.aiHostlerOn;
+  }
+  setCharacter(id: string, vestIdx: number) {
+    this.characterId = id;
+    this.previewSpin = 0.6;
+    if (this.bryant) this.bryant.group.visible = id !== "bryant";
+    // Brendon picked -> Jon takes his place as supervisor; the
+    // supervisor Brendon NPC steps off the dock.
+    this.supIsJon = id === "brendon";
+    if (this.supIsJon && !this.jonSupervisor) {
+      this.jonSupervisor = buildPerson({
+        vest: 0xff6200, skin: 0xe8b48f, hat: "cap", hatColor: 0xff6200,
+        shirt: 0x4d148c, pants: 0x3a3f45,
+        hairColor: 0x6e5638, hairStyle: "short",
+        beardColor: 0x6e5638, beardLength: 0.06,
+        shoes: 0x2b2e33,
+      });
+      const label = nameSprite("SUPERVISOR JON", "#ffb020");
+      label.position.y = 2.1;
+      this.jonSupervisor.group.add(label);
+      const clipboard = box(0.24, 0.32, 0.02,
+        new THREE.MeshStandardMaterial({ color: 0x8a6a45, roughness: 0.8 }),
+        0, -0.28, -0.06);
+      this.jonSupervisor.armL.add(clipboard);
+      this.scene.add(this.jonSupervisor.group);
+    }
+    if (this.supervisor) this.supervisor.group.visible = !this.supIsJon;
+    if (this.jonSupervisor) {
+      this.jonSupervisor.group.visible = this.supIsJon;
+      if (this.supIsJon) {
+        this.jonSupervisor.group.position.copy(
+          this.supervisor.group.position);
+      }
+    }
+    if (this.supIsJon) {
+      this.showToast(
+        "You're Brendon — Jon's running the dock as supervisor tonight.",
+        false);
+    }
+    const look = characterLook(id, vestIdx);
+    // seated operator swap
+    const oldOp = this.player.operator;
+    this.player.group.remove(oldOp);
+    const op = buildOperator(look);
+    op.position.set(0, 1.08, 0.34);
+    this.player.group.add(op);
+    (this.player as { operator: THREE.Group }).operator = op;
+    // on-foot walker swap
+    const wasVisible = this.walker.group.visible;
+    this.scene.remove(this.walker.group);
+    this.walker = buildPerson({
+      ...look, badge: true,
+      budLight: id === "bryant",
+      hoodie: id === "bryant",
+    });
+    const label = nameSprite(id.toUpperCase(), "#ffd27f");
+    label.position.y = 2.15;
+    this.walker.group.add(label);
+    this.walker.group.visible = wasVisible;
+    this.scene.add(this.walker.group);
+    // hostler is a role, not a person: whoever is chosen sits in the
+    // semi too (AI fill-in rig stays David)
+    if (this.hostlerRig) {
+      const oldSemiOp = this.hostlerRig.operator;
+      const wasSemiVisible = oldSemiOp.visible;
+      this.hostlerRig.group.remove(oldSemiOp);
+      const semiOp = buildOperator(look);
+      semiOp.position.set(0, 1.84, -0.72);
+      semiOp.scale.setScalar(0.96);
+      semiOp.visible = wasSemiVisible;
+      this.hostlerRig.group.add(semiOp);
+      (this.hostlerRig as { operator: THREE.Group }).operator = semiOp;
+      const sprites = this.hostlerRig.group.children.filter(
+        (c) => c instanceof THREE.Sprite);
+      for (const sp of sprites) this.hostlerRig.group.remove(sp);
+      const tag = nameSprite(id.toUpperCase(), "#ffd27f");
+      tag.position.y = 4.15;
+      this.hostlerRig.group.add(tag);
+    }
+    // forklift name tag follows too
+    const liftSprites = this.player.group.children.filter(
+      (c) => c instanceof THREE.Sprite);
+    for (const sp of liftSprites) this.player.group.remove(sp);
+    const liftTag = nameSprite(id.toUpperCase(), "#ffd27f");
+    liftTag.position.y = 2.85;
+    this.player.group.add(liftTag);
+    this.playerTag = liftTag;
+  }
+  setClaimCheck(fn: ((key: string) => boolean) | null) {
+    this.claimCheck = fn;
+  }
+  applyRemotePallet(p: {
+    palletKey: string; state: string; x: number; z: number;
+    heading: number; scanned: boolean;
+  }) {
+    const id = Number(p.palletKey.replace(/^p/, ""));
+    const pallet = this.pallets.find((q) => q.id === id);
+    if (!pallet || this.carrying === pallet) return;
+    if (p.state === "loaded" || p.state === "done") {
+      pallet.state = "loaded";
+      pallet.group.visible = false;
+      return;
+    }
+    if (p.state === "carried" || p.state === "claimed") {
+      pallet.group.visible = false; // teammate has it on their forks
+      return;
+    }
+    pallet.group.visible = true;
+    if (p.state === "staging" || p.state === "resting") {
+      pallet.state = p.state;
+      pallet.group.position.x = p.x;
+      pallet.group.position.z = p.z;
+      pallet.group.rotation.y = p.heading;
+      pallet.scanned = p.scanned;
+    }
+  }
+  applyRemoteDoor(d: {
+    doorNum: number; lock: boolean; bars: boolean; board: boolean;
+    status: string;
+  }) {
+    const door = this.warehouse.doors.find((q) => q.def.num === d.doorNum);
+    const st = this.doorState.get(d.doorNum);
+    if (!door || !st) return;
+    st.lock = d.lock;
+    door.chocks.visible = d.lock;
+    const lampMat = door.lockLight.material as THREE.MeshStandardMaterial;
+    lampMat.color.set(d.lock ? 0x117733 : 0xaa1111);
+    lampMat.emissive.set(d.lock ? 0x22cc66 : 0xdd2222);
+    if (d.bars && st.barList.length === 0) {
+      st.barList = [1.6, 3.4, 5.2].map((zOff) => ({ zOff, height: TRAILER.deckY }));
+    }
+    if (!d.bars) st.barList = [];
+    st.board = d.board;
+    this.refreshDeck(door);
+    this.doorStatus.set(d.doorNum, d.status);
+  }
+  /** Live yard board: every numbered spot and the trailer in it. */
+  private yardBoard(): Array<{ spot: string; trailer: string }> {
+    const rows: Array<{ spot: string; trailer: string }> = [];
+    SITE.northRowX.forEach((_, i) => {
+      const spot = `N${i + 1}`;
+      const t = this.yardTrailers.find((v) => v.spot === `Yard ${spot}`);
+      rows.push({ spot, trailer: t ? t.num : "— empty —" });
+    });
+    SITE.eastRowZ.forEach((_, i) => {
+      rows.push({ spot: `E${i + 1}`, trailer: `P-24${10 + i}` });
+    });
+    for (const t of this.yardTrailers) {
+      if (!t.spot.startsWith("Yard")) {
+        rows.push({ spot: t.spot === "coupled" ? "Coupled" : t.spot, trailer: t.num });
+      }
+    }
+    return rows;
+  }
+  /** Door a human is working right now (priority claim): the dest
+   *  door of the load on their forks, or a door they're up against. */
+  private humanClaimDoor(): number {
+    if (this.carrying && this.carrying.scanned &&
+        this.doorRoles.get(this.carrying.dest) === "outbound") {
+      return this.carrying.dest;
+    }
+    if (this.pos.z > 12) {
+      const d = OPEN_DOORS.find(
+        (dd) => dd.side === "south" && Math.abs(dd.x - this.pos.x) < 5);
+      if (d) return d.num;
+    }
+    return 0;
+  }
+  private remoteClaimDoors(): Map<number, string> {
+    const claims = new Map<number, string>();
+    for (const r of this.remotes.values()) {
+      if (r.target.z > 12) {
+        const d = OPEN_DOORS.find(
+          (dd) => dd.side === "south" && Math.abs(dd.x - r.target.x) < 5);
+        if (d && !claims.has(d.num)) claims.set(d.num, r.name);
+      }
+    }
+    return claims;
+  }
+  /** Each AI claims its own outbound door; nobody piles onto a door
+   *  a human (priority) or another AI already has. Re-routes live. */
+  private assignAiDoors(force = false) {
+    const out = this.destDoors();
+    if (out.length === 0) return;
+    const taken = new Set<number>();
+    const human = this.humanClaimDoor();
+    if (human) taken.add(human);
+    for (const num of this.remoteClaimDoors().keys()) taken.add(num);
+    this.ais.slice(0, this.aiCount).forEach((ai, i) => {
+      if (!force && ai.claimDoor && !taken.has(ai.claimDoor) &&
+          out.some((d) => d.num === ai.claimDoor)) {
+        taken.add(ai.claimDoor);
+        return;
+      }
+      const free = out.filter((d) => !taken.has(d.num));
+      const door = free[i % Math.max(1, free.length)] ??
+        out[i % out.length];
+      if (!door) return;
+      if (ai.claimDoor !== door.num) {
+        const had = ai.claimDoor;
+        ai.claimDoor = door.num;
+        for (const pt of ai.route) {
+          if (pt.z > 20) pt.x = door.x;
+        }
+        if (had && this.running) {
+          this.showToast(
+            `${ai.name} rerouted to Door ${door.num} — no piling up`, false);
+        }
+      }
+      taken.add(door.num);
+    });
+  }
+  private claimTimer = 0;
+
+  doorBoard(): Array<{ num: number; status: string }> {
+    return OPEN_DOORS.map((d) => {
+      const st = this.doorState.get(d.num);
+      const role = this.isInbound(d.num) ? "INBOUND"
+        : this.isTrap(d.num) ? "TRAP"
+        : d.side === "south" ? "OUTBOUND" : "CLOSED";
+      let status = `${role} · ` + (this.doorStatus.get(d.num) ??
+        (this.isInbound(d.num) || this.isTrap(d.num) ? "unloading"
+          : d.side !== "south" ? "no trailer"
+          : st?.lock ? "loading" : "waiting on hostler"));
+      const who = this.humanClaimDoor() === d.num ? "You"
+        : this.remoteClaimDoors().get(d.num)
+        ?? this.ais.slice(0, this.aiCount)
+          .find((ai) => ai.claimDoor === d.num)?.name;
+      if (who) status += ` · ${who}`;
+      return { num: d.num, status };
+    });
+  }
+  private emitPallet(p: Pallet, state: string) {
+    this.events.onPalletState?.(
+      `p${p.id}`, state,
+      p.group.position.x, p.group.position.z, p.group.rotation.y,
+      p.dest, p.scanned,
+    );
+  }
+  private emitDoor(num: number, status: string) {
+    const st = this.doorState.get(num);
+    this.doorStatus.set(num, status);
+    this.events.onDoorState?.(
+      num, st?.lock ?? false, (st?.barList.length ?? 0) > 0,
+      st?.board ?? false, false, status,
+    );
+  }
+
+  private setupHostler() {
+    const davidLook = characterLook("david", 0);
+    this.hostlerRig = buildHostler(davidLook, "DAVID");
+    this.hostlerRig.group.visible = false;
+    this.scene.add(this.hostlerRig.group);
+    this.aiHostlerRig = buildHostler(davidLook, "DAVID (AI)");
+    this.aiHostlerRig.group.visible = false;
+    this.scene.add(this.aiHostlerRig.group);
+    // movable 53' vans in the north yard row, nose-out to the aisle
+    const spots: Array<[number, string]> = SITE.northRowX.map(
+      (x, i) => [x, `N${i + 1}`] as [number, string],
+    );
+    spots.forEach(([x, spot], i) => {
+      const t = buildYardTrailer(i, `FL-${4100 + i * 37}`);
+      t.x = x;
+      t.z = SITE.northRowZ;
+      t.heading = Math.PI;
+      t.spot = `Yard ${spot}`;
+      t.group.position.set(x, RAMP.yardY, SITE.northRowZ);
+      t.group.rotation.y = Math.PI;
+      this.scene.add(t.group);
+      this.yardTrailers.push(t);
+    });
+    // glowing target outline for the current spot + rear guide lines
+    const guideMat = new THREE.MeshBasicMaterial({
+      color: 0xf5c518, transparent: true, opacity: 0.85,
+    });
+    const guide = new THREE.Group();
+    const gw = 3.0;
+    const gl = VAN.halfLen * 2 + 0.6;
+    for (const [w, d, gx, gz] of [
+      [gw, 0.16, 0, -gl / 2], [gw, 0.16, 0, gl / 2],
+      [0.16, gl, -gw / 2, 0], [0.16, gl, gw / 2, 0],
+    ] as const) {
+      const bar = new THREE.Mesh(new THREE.BoxGeometry(w, 0.05, d), guideMat);
+      bar.position.set(gx, 0.06, gz);
+      guide.add(bar);
+    }
+    guide.visible = false;
+    this.scene.add(guide);
+    this.spotGuide = guide;
+    for (const sgn of [-1, 1]) {
+      const line = new THREE.Mesh(
+        new THREE.BoxGeometry(0.07, 0.04, 7),
+        new THREE.MeshBasicMaterial({
+          color: 0x38b6ff, transparent: true, opacity: 0.55,
+        }),
+      );
+      line.visible = false;
+      line.userData.side = sgn;
+      this.scene.add(line);
+      this.rearGuides.push(line);
+    }
+    // destination beacon: light pillar over the target trailer, then
+    // the destination spot/door, findable at a glance across the yard
+    const beacon = new THREE.Group();
+    const pillar = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.5, 1.5, 26, 20, 1, true),
+      new THREE.MeshBasicMaterial({
+        color: 0xff6200, transparent: true, opacity: 0.16,
+        side: THREE.DoubleSide, depthWrite: false,
+      }),
+    );
+    pillar.position.y = 13;
+    beacon.add(pillar);
+    const beaconRing = new THREE.Mesh(
+      new THREE.RingGeometry(1.7, 2.15, 36),
+      new THREE.MeshBasicMaterial({
+        color: 0xff6200, transparent: true, opacity: 0.85,
+        side: THREE.DoubleSide, depthWrite: false,
+      }),
+    );
+    beaconRing.rotation.x = -Math.PI / 2;
+    beaconRing.position.y = 0.07;
+    beacon.add(beaconRing);
+    beacon.visible = false;
+    this.scene.add(beacon);
+    this.destBeacon = beacon;
+    this.resetHostlerJobs();
+  }
+  private resetHostlerJobs() {
+    this.hostler = {
+      x: -34, z: -61, heading: -Math.PI / 2, speed: 0, steer: 0,
+      coupled: null, onFoot: false, moves: 0, pullUps: 0,
+      gear: 0, rpm: 900,
+      square: 0, damage: 0, jobIdx: 0, lastDir: 0,
+      beepT: 0, crashCd: 0, prevSpeed: 0,
+    };
+    // dispatch queue randomized every shift: which trailers, which
+    // south-side doors (48-51, the other side's 40s row), which yard
+    // spots, in what order
+    const doorZ = HALL.south + 0.34 + VAN.halfLen;
+    const doorX = (num: number) => 18 + (num - 48) * 6;
+    const shuffledNums = (n: number) =>
+      Array.from({ length: n }, (_, i) => i).sort(() => rnd() - 0.5);
+    const trailerOrder = shuffledNums(6);
+    const doorOrder = [48, 49, 50, 51].sort(() => rnd() - 0.5);
+    const spotOrder = shuffledNums(6);
+    const t0 = trailerOrder[0] ?? 2;
+    const t1 = trailerOrder[1] ?? 4;
+    const t2 = trailerOrder[2] ?? 0;
+    const t3 = trailerOrder[3] ?? 5;
+    const d0 = doorOrder[0] ?? 49;
+    const d1 = doorOrder[1] ?? 51;
+    const d2 = doorOrder[2] ?? 48;
+    const d3 = doorOrder[3] ?? 50;
+    const s0 = spotOrder[0] ?? 2;
+    const s1 = spotOrder[1] ?? 4;
+    this.hostlerJobs = [
+      { trailer: t0, toLabel: `Door ${d0}`, x: doorX(d0), z: doorZ, heading: Math.PI, kind: "spot" },
+      { trailer: t1, toLabel: `Door ${d1}`, x: doorX(d1), z: doorZ, heading: Math.PI, kind: "spot" },
+      { trailer: t0, toLabel: `Yard N${s0 + 1}`, x: SITE.northRowX[s0] ?? -10, z: SITE.northRowZ, heading: Math.PI, kind: "pull" },
+      { trailer: t2, toLabel: `Door ${d2}`, x: doorX(d2), z: doorZ, heading: Math.PI, kind: "spot" },
+      { trailer: t3, toLabel: `Door ${d3}`, x: doorX(d3), z: doorZ, heading: Math.PI, kind: "spot" },
+      { trailer: t1, toLabel: `Yard N${s1 + 1}`, x: SITE.northRowX[s1] ?? 20, z: SITE.northRowZ, heading: Math.PI, kind: "pull" },
+    ];
+    const spots: Array<[number, string]> = SITE.northRowX.map(
+      (x, i) => [x, `N${i + 1}`] as [number, string],
+    );
+    this.yardTrailers.forEach((t, i) => {
+      const sp = spots[i];
+      if (!sp) return;
+      t.coupled = false;
+      t.tugTested = false;
+      t.gearDown = true;
+      t.gladHands = false;
+      t.chocked = true;
+      t.sealed = true;
+      t.sealChecked = false;
+      t.x = sp[0];
+      t.z = SITE.northRowZ;
+      t.heading = Math.PI;
+      t.spot = `Yard ${sp[1]}`;
+      t.group.position.set(t.x, RAMP.yardY, t.z);
+      t.group.rotation.y = t.heading;
+      this.syncTrailerVisual(t);
+    });
+  }
+  /** Gear legs/feet, chocks and seal tag follow the procedure state. */
+  private syncTrailerVisual(t: YardTrailer) {
+    const lift = t.gearDown ? 0 : 0.55;
+    for (const name of ["gearL", "gearR"]) {
+      const leg = t.group.getObjectByName(name);
+      if (leg) leg.position.y = 0.62 + lift;
+    }
+    for (const name of ["gearFootL", "gearFootR"]) {
+      const foot = t.group.getObjectByName(name);
+      if (foot) foot.position.y = 0.03 + lift;
+    }
+    const crank = t.group.getObjectByName("gearCrank");
+    if (crank) crank.position.y = 0.95 + lift * 0.4;
+    for (const name of ["chockL", "chockR"]) {
+      const chock = t.group.getObjectByName(name);
+      if (chock) chock.visible = t.chocked;
+    }
+    const seal = t.group.getObjectByName("sealTag");
+    if (seal) seal.visible = t.sealed;
+  }
+  private hostlerJobLabel(): string {
+    const job = this.hostlerJobs[this.hostler.jobIdx];
+    const t = job ? this.yardTrailers[job.trailer] : undefined;
+    if (!job || !t) return "queue clear";
+    return `${t.num} ${t.spot} → ${job.toLabel}`;
+  }
+  private hostlerNextLabel(): string {
+    const job = this.hostlerJobs[this.hostler.jobIdx + 1];
+    const t = job ? this.yardTrailers[job.trailer] : undefined;
+    if (!job || !t) return "";
+    return `next: ${t.num} → ${job.toLabel}`;
+  }
+  /** Current procedure step, short form for the HUD chip. */
+  private hostlerStep(): string {
+    const h = this.hostler;
+    const t = h.coupled;
+    if (!t) return "hook up";
+    if (!t.tugTested) return "tug test";
+    if (t.gearDown && !t.gladHands) return "crank gear up";
+    if (!t.gladHands) return "glad hands";
+    if (t.chocked) return "pull chocks";
+    if (t.gearDown) return "gear still down!";
+    return "ready to roll";
+  }
+  hostlerObjective(): string {
+    const job = this.hostlerJobs[this.hostler.jobIdx];
+    if (!job) return `All moves done — nice backing, ${this.hostlerName()}. Free roam the yard in the semi.`;
+    const t = this.yardTrailers[job.trailer];
+    if (!t) return "";
+    const h = this.hostler;
+    const mount = this.binds.mount.toUpperCase();
+    if (h.coupled === t) {
+      if (!t.tugTested) return `Fifth wheel locked on ${t.num} — tug test [SPACE] before anything else`;
+      if (t.gearDown && !t.gladHands) {
+        return h.onFoot
+          ? `Crank the landing gear up on ${t.num} [SPACE by the crank]`
+          : `Tug test passed — get out [${mount}], crank ${t.num}'s landing gear up`;
+      }
+      if (!t.gladHands) {
+        return h.onFoot
+          ? `Connect glad hands + light cord at ${t.num}'s nose [SPACE]`
+          : `Gear up — get out [${mount}] and hook glad hands + light cord on ${t.num}`;
+      }
+      if (t.chocked) return `Pull the chocks on ${t.num} [SPACE by the rear wheels]`;
+      if (t.gearDown) return `Landing gear is still down on ${t.num} — crank it up before you roll`;
+      // backing guidance: offset + angle in the target's frame
+      const dx = t.x - job.x;
+      const dz = t.z - job.z;
+      const lat = dx * Math.cos(job.heading) - dz * Math.sin(job.heading);
+      const lon = dx * Math.sin(job.heading) + dz * Math.cos(job.heading);
+      let dh = t.heading - job.heading;
+      while (dh > Math.PI) dh -= Math.PI * 2;
+      while (dh < -Math.PI) dh += Math.PI * 2;
+      const deg = Math.abs(THREE.MathUtils.radToDeg(dh));
+      const off = Math.hypot(dx, dz);
+      if (off < 0.55 && deg < 2.6) {
+        return `${t.num} is square at ${job.toLabel} ✓ — set brakes, get out [${mount}]: gear down, disconnect, chock, seal check`;
+      }
+      const side = Math.abs(lat) < 0.3 ? "centred" : lat > 0 ? `${lat.toFixed(1)}m right` : `${(-lat).toFixed(1)}m left`;
+      return `Back ${t.num} into ${job.toLabel}: ${Math.abs(lon).toFixed(1)}m out, ${side}, ${deg.toFixed(0)}° crooked — slow, watch the swing`;
+    }
+    if (h.coupled) return `You're hooked to ${h.coupled.num} — dispatch wants ${t.num} in ${t.spot} → ${job.toLabel}`;
+    if (h.onFoot) return `On foot — crank / glad hands / chocks / seal [SPACE], back in the cab [${mount}]`;
+    const fw = this.fifthWheelPos();
+    const kp = this.trailerKingpin(t);
+    const kd = Math.hypot(fw.x - kp.x, fw.z - kp.z);
+    if (kd < 9) {
+      const lat = (fw.x - kp.x) * Math.cos(t.heading) -
+        (fw.z - kp.z) * Math.sin(t.heading);
+      return Math.abs(lat) < 0.35
+        ? `Lined up on ${t.num}'s kingpin ✓ — back straight under, [SPACE] at the clunk (${kd.toFixed(1)}m)`
+        : `Kingpin ${kd.toFixed(1)}m out, ${Math.abs(lat).toFixed(1)}m ${lat > 0 ? "right" : "left"} of centre — line the fifth wheel up on it`;
+    }
+    return `Dispatch: ${t.num} in ${t.spot} → ${job.toLabel}. Back the semi under its nose, [SPACE] to couple`;
+  }
+  /** World position of a trailer-local point (forward = -Z local). */
+  private trailerPoint(t: YardTrailer, lx: number, lz: number) {
+    const c = Math.cos(t.heading);
+    const s = Math.sin(t.heading);
+    return { x: t.x + lx * c + lz * s, z: t.z - lx * s + lz * c };
+  }
+  private hostlerAction(): { label: string; run: () => void } | null {
+    const h = this.hostler;
+    const job = this.hostlerJobs[h.jobIdx];
+    if (h.onFoot) {
+      // procedure zones around the coupled van (or any van for seal)
+      const targets = h.coupled ? [h.coupled] : this.yardTrailers;
+      let best: { label: string; run: () => void; d: number } | null = null;
+      const consider = (d: number, label: string, run: () => void) => {
+        if (d < 2.7 && (!best || d < best.d)) best = { label, run, d };
+      };
+      for (const t of targets) {
+        const nose = this.trailerPoint(t, 0, -VAN.halfLen);
+        const crank = this.trailerPoint(t, 1.35, -6.2);
+        const wheels = this.trailerPoint(t, 1.1, 6.3);
+        const rear = this.trailerPoint(t, 0, VAN.halfLen);
+        const dNose = Math.hypot(this.footPos.x - nose.x, this.footPos.z - nose.z);
+        const dCrank = Math.hypot(this.footPos.x - crank.x, this.footPos.z - crank.z);
+        const dWheel = Math.hypot(this.footPos.x - wheels.x, this.footPos.z - wheels.z);
+        const dRear = Math.hypot(this.footPos.x - rear.x, this.footPos.z - rear.z);
+        if (h.coupled === t) {
+          // ONE combined stop: hook-up (gear up + glad hands + pull
+          // chocks) or drop (gear down + disconnect + chock) — no
+          // separate prompts blocking each other. Works from the
+          // crank or the nose, whichever side you're on.
+          const dHook = Math.min(dCrank, dNose);
+          const hookupLeft = t.gearDown || !t.gladHands || t.chocked;
+          const dropLeft = !t.gearDown || t.gladHands || !t.chocked;
+          consider(dHook, hookupLeft
+            ? `Hook up ${t.num}: gear up + glad hands + chocks`
+            : `Drop ${t.num}: gear down + disconnect + chock`, () => {
+            if (hookupLeft) {
+              t.gearDown = false;
+              t.gladHands = true;
+              t.chocked = false;
+              this.audio.crank();
+              this.audio.clank();
+              this.audio.airBrake();
+              this.syncTrailerVisual(t);
+              this.showToast(
+                `${t.num} hooked: gear up, air + light cord on, chocks pulled — roll when ready.`,
+                false);
+            } else if (dropLeft) {
+              t.gearDown = true;
+              t.gladHands = false;
+              t.chocked = true;
+              this.audio.crank();
+              this.audio.clank();
+              this.syncTrailerVisual(t);
+              this.showToast(
+                `${t.num} dropped: gear down taking weight, lines stowed, chocked — pull the release.`,
+                false);
+            }
+          });
+        }
+        consider(dRear, t.sealChecked
+          ? `Seal verified on ${t.num} ✓`
+          : `Check seal + dock lock (${t.num})`, () => {
+          t.sealChecked = true;
+          this.audio.clank();
+          this.showToast(
+            `Seal intact on ${t.num}, dock lock ${job && job.kind === "spot" ? "engaged" : "clear"} ✓`,
+            false,
+          );
+        });
+      }
+      return best;
+    }
+    if (Math.abs(h.speed) > 0.4) return null;
+    if (h.coupled) {
+      const t = h.coupled;
+      if (!t.tugTested) {
+        return {
+          label: `Tug test ${t.num} — prove the lock`,
+          run: () => {
+            t.tugTested = true;
+            this.audio.lockClunk();
+            this.audio.airBrake();
+            // nudge forward against the trailer brakes
+            h.x += -Math.sin(h.heading) * 0.22;
+            h.z += -Math.cos(h.heading) * 0.22;
+            this.showToast(`Tug test passed — ${t.num} is locked on. Gear up, glad hands on.`, false);
+          },
+        };
+      }
+      const missing: string[] = [];
+      if (!t.gearDown) missing.push("crank gear down");
+      if (t.gladHands) missing.push("disconnect glad hands");
+      if (!t.chocked) missing.push("chock wheels");
+      if (!t.sealChecked) missing.push("seal check");
+      if (missing.length > 0) {
+        return {
+          label: `Uncouple ${t.num} — first: ${missing.join(", ")}`,
+          run: () => {
+            this.showToast(
+              `Not yet, ${this.hostlerName()} — ${missing.join(", ")} before you pull the release.`,
+              true,
+            );
+          },
+        };
+      }
+      return {
+        label: `Pull fifth-wheel release — uncouple ${t.num}`,
+        run: () => this.uncoupleHostler(),
+      };
+    }
+    // couple: fifth wheel under a kingpin, semi roughly in line
+    const fw = this.fifthWheelPos();
+    for (const t of this.yardTrailers) {
+      const kp = this.trailerKingpin(t);
+      const d = Math.hypot(fw.x - kp.x, fw.z - kp.z);
+      if (d < 1.7) {
+        let dh = h.heading - t.heading;
+        while (dh > Math.PI) dh -= Math.PI * 2;
+        while (dh < -Math.PI) dh += Math.PI * 2;
+        if (Math.abs(dh) > 0.5) {
+          return {
+            label: `Too angled to couple ${t.num} — straighten the semi`,
+            run: () => this.showToast(
+              "Fifth wheel won't take it at that angle — pull up and back in straight.",
+              true,
+            ),
+          };
+        }
+        if (d < 1.05) {
+          return {
+            label: `Couple to ${t.num} — lock + tug test`,
+            run: () => {
+              h.coupled = t;
+              t.coupled = true;
+              // seat the apron right over the fifth wheel: shift the
+              // van so its kingpin sits exactly on the wheel, nose
+              // just behind the cab with the correct gap
+              const fwNow = this.fifthWheelPos();
+              const kpNow = this.trailerKingpin(t);
+              t.x += fwNow.x - kpNow.x;
+              t.z += fwNow.z - kpNow.z;
+              t.group.position.set(t.x, RAMP.yardY + 0.06, t.z);
+              t.tugTested = true; // tug test in the same flow
+              t.sealChecked = false;
+              t.gladHands = false;
+              t.chocked = true;
+              t.spot = "coupled";
+              this.audio.lockClunk();
+              this.audio.airBrake();
+              h.x += -Math.sin(h.heading) * 0.18;
+              h.z += -Math.cos(h.heading) * 0.18;
+              this.horn();
+              this.showToast(`Locked + tug-tested on ${t.num} — hop out, one stop at the crank does gear + glad hands + chocks.`, false);
+              if (job && job.trailer === t.id) {
+                this.events.onRadio?.(`${this.hostlerName()} hooked ${t.num}, heading for ${job.toLabel}`);
+              }
+            },
+          };
+        }
+      }
+    }
+    return null;
+  }
+  private uncoupleHostler() {
+    const h = this.hostler;
+    const t = h.coupled;
+    if (!t) return;
+    const job = this.hostlerJobs[h.jobIdx];
+    t.coupled = false;
+    t.tugTested = false;
+    t.gladHands = false;
+    t.gearDown = true;
+    t.chocked = true;
+    h.coupled = null;
+    t.group.position.y = RAMP.yardY;
+    this.syncTrailerVisual(t);
+    this.audio.clank();
+    this.audio.airBrake();
+    if (job && job.trailer === t.id) {
+      const dx = t.x - job.x;
+      const dz = t.z - job.z;
+      let dh = t.heading - job.heading;
+      while (dh > Math.PI) dh -= Math.PI * 2;
+      while (dh < -Math.PI) dh += Math.PI * 2;
+      const off = Math.hypot(dx, dz);
+      const square = off < 0.55 && Math.abs(dh) < 0.045;
+      const close = off < 1.6 && Math.abs(dh) < 0.14;
+      if (square || close) {
+        h.moves += 1;
+        if (square) h.square += 1;
+        t.spot = job.toLabel;
+        t.sealed = true;
+        this.syncTrailerVisual(t);
+        this.showToast(square
+          ? `Square spot at ${job.toLabel} ✓ — flush and straight. Chantelle approves.`
+          : `Spotted at ${job.toLabel} — a little crooked, Brendon noticed.`, !square);
+        this.bark(square ? "goodLoad" : "collision");
+        this.events.onRadio?.(
+          `${this.hostlerName()} spotted ${t.num} at ${job.toLabel}${square ? " — square ✓" : " (crooked)"}`);
+        if (job.kind === "spot") {
+          const doorNum = Number(job.toLabel.replace("Door ", ""));
+          if (DOORS.some((d) => d.num === doorNum)) this.emitDoor(doorNum, "spotted — ready to work");
+        }
+        h.jobIdx += 1;
+      } else {
+        t.spot = "yard (mis-spotted)";
+        this.showToast(
+          `Too crooked for ${job.toLabel} — ${off.toFixed(1)}m off. Re-spot it straight, ${this.hostlerName()}.`, true);
+        this.bark("collision");
+      }
+    } else {
+      t.spot = "yard";
+      this.showToast(`${t.num} dropped — gear down, chocked, sealed.`, false);
+    }
+  }
+  private fifthWheelPos() {
+    const h = this.hostler;
+    // fifth wheel sits over the tandems, behind the cab (+Z local)
+    return {
+      x: h.x + Math.sin(h.heading) * SEMI.fifthWheelZ,
+      z: h.z + Math.cos(h.heading) * SEMI.fifthWheelZ,
+    };
+  }
+  private trailerKingpin(t: YardTrailer) {
+    return this.trailerPoint(t, 0, -VAN.kingpin);
+  }
+  private hostlerCrash(what: string) {
+    const h = this.hostler;
+    if (this.elapsed < h.crashCd) return;
+    h.crashCd = this.elapsed + 2.5;
+    h.damage += 1;
+    this.audio.thud(true);
+    this.bark("collision");
+    this.showToast(what, true);
+  }
+  private updateHostler(dt: number) {
+    const h = this.hostler;
+    const rig = this.hostlerRig;
+    if (h.onFoot) {
+      this.updateFoot(dt);
+      rig.operator.visible = false;
+    } else {
+      rig.operator.visible = true;
+      const input = this.inputAxis();
+      const t = h.coupled;
+      const ready = !t || (t.gladHands && !t.gearDown && !t.chocked && t.tugTested);
+      // semi feel: heavy, slow yard speeds, creep only until the
+      // coupling procedure is done (air brakes hold her otherwise)
+      const maxF = t ? (ready ? 3.6 : 0.55) : 4.5;
+      const maxR = t ? (ready ? 1.8 : 0.55) : 2.2;
+      const target = input.drive > 0 ? input.drive * maxF : input.drive * maxR;
+      // automated multi-gear box: low gears pull hard, rpm climbs
+      // and drops at each shift point (HUD gear + engine pitch)
+      const gearTops = [0.75, 1.45, 2.25, 3.15, 4.2, 5.6];
+      const spd = Math.abs(h.speed);
+      let gear = 1;
+      while (gear < 6 && spd > (gearTops[gear - 1] ?? 9)) gear += 1;
+      const gearBase = gear === 1 ? 0 : (gearTops[gear - 2] ?? 0);
+      const gearTop = gearTops[gear - 1] ?? 5.6;
+      const frac = THREE.MathUtils.clamp(
+        (spd - gearBase) / Math.max(0.01, gearTop - gearBase), 0, 1);
+      h.gear = h.speed < -0.05 ? -1 : spd < 0.05 && input.drive === 0 ? 0 : gear;
+      h.rpm = Math.round(850 + frac * 1250 +
+        (Math.abs(input.drive) > 0.05 && spd < 0.4 ? 350 : 0));
+      const torque = [1.5, 1.25, 1.05, 0.9, 0.78, 0.68][gear - 1] ?? 1;
+      const accel = (t ? 1.05 : 1.7) * torque;
+      const braking = Math.sign(target) !== Math.sign(h.speed) && h.speed !== 0;
+      h.speed += THREE.MathUtils.clamp(
+        target - h.speed, -dt * (braking ? 3.8 : accel), dt * accel,
+      );
+      if (Math.abs(input.drive) < 0.05) {
+        h.speed -= h.speed * Math.min(1, dt * 1.9);
+        if (Math.abs(h.speed) < 0.03) h.speed = 0;
+      }
+      if (t && !ready && Math.abs(h.speed) > 0.5 && this.elapsed > this.barkCd) {
+        this.showToast(
+          !t.tugTested ? `Tug test first, ${this.hostlerName()} — [SPACE]`
+            : t.gearDown ? "Landing gear is down — crank it up before you drag it"
+            : !t.gladHands ? "No air to the trailer — glad hands on, brakes are locked"
+            : `Chocks are still in, ${this.hostlerName()}`,
+          true,
+        );
+        this.barkCd = this.elapsed + 6;
+      }
+      // speed-sensitive steering on the long wheelbase
+      const steerMax = SEMI.steerMax / (1 + Math.abs(h.speed) * 0.16);
+      h.steer += (input.steer * steerMax - h.steer) * Math.min(1, dt * 5.5);
+      const dir = Math.abs(h.speed) > 0.4 ? Math.sign(h.speed) : 0;
+      if (dir !== 0) {
+        const job = this.hostlerJobs[h.jobIdx];
+        const nearTarget = job !== undefined &&
+          Math.hypot(h.x - job.x, h.z - job.z) < 30;
+        if (h.lastDir === -1 && dir === 1 && t && t.gladHands && nearTarget) {
+          h.pullUps += 1; // meaningful pull-up to straighten the van
+        }
+        h.lastDir = dir;
+      }
+      // reverse beeper + air-brake hiss on a firm stop
+      if (h.speed < -0.2) {
+        h.beepT -= dt;
+        if (h.beepT <= 0) {
+          this.audio.reverseBeep();
+          h.beepT = 0.9;
+        }
+      }
+      if (Math.abs(h.prevSpeed) > 1.6 && Math.abs(h.speed) < 0.12) {
+        this.audio.airBrake();
+      }
+      h.prevSpeed = h.speed;
+      const prev = { x: h.x, z: h.z, heading: h.heading };
+      // front-wheel steering: press right (steer>0) = turn right.
+      // Heading decreases turning right in this frame (forward is
+      // (-sin h, -cos h)), hence tan(-steer) — same sign as forklift.
+      h.heading += (h.speed / SEMI.wheelbase) * Math.tan(-h.steer) * dt;
+      h.x += -Math.sin(h.heading) * h.speed * dt;
+      h.z += -Math.cos(h.heading) * h.speed * dt;
+      h.x = THREE.MathUtils.clamp(h.x, SITE.fenceW + 2, SITE.fenceE - 2);
+      h.z = THREE.MathUtils.clamp(h.z, SITE.fenceN + 2, SITE.fenceS - 2);
+      // building + office are solid: push the semi out on the short axis
+      for (const b of [
+        { minX: -42, maxX: 70, minZ: -26, maxZ: 26 },
+        { minX: -42, maxX: -28, minZ: 26, maxZ: 38 },
+      ]) {
+        const pad = 1.7;
+        if (h.x > b.minX - pad && h.x < b.maxX + pad &&
+            h.z > b.minZ - pad && h.z < b.maxZ + pad) {
+          const pushes = [
+            { d: h.x - (b.minX - pad), x: b.minX - pad, z: h.z },
+            { d: (b.maxX + pad) - h.x, x: b.maxX + pad, z: h.z },
+            { d: h.z - (b.minZ - pad), x: h.x, z: b.minZ - pad },
+            { d: (b.maxZ + pad) - h.z, x: h.x, z: b.maxZ + pad },
+          ].sort((a, c) => a.d - c.d);
+          const push = pushes[0];
+          if (push) {
+            h.x = push.x;
+            h.z = push.z;
+          }
+          if (Math.abs(h.speed) > 1.3) {
+            this.hostlerCrash(`You kissed the building, ${this.hostlerName()}. That's coming out of your check.`);
+          }
+          h.speed = 0;
+        }
+      }
+      // parked trailers (static pups + uncoupled vans) are solid
+      const tractorCircles = [-3.4, 0, 2.9].map((lz) => ({
+        x: h.x + Math.sin(h.heading) * lz,
+        z: h.z + Math.cos(h.heading) * lz,
+        r: 1.5,
+      }));
+      const staticPups: Array<[number, number, number]> = [
+        // x, z, heading — door pups + east row from the terminal site
+        [-36, -30.63, 0], [60, -30.63, 0], [66, -30.63, 0],
+        [48, 30.63, Math.PI],
+        [SITE.eastRowX, -40, -Math.PI / 2], [SITE.eastRowX, 0, -Math.PI / 2],
+        [SITE.eastRowX, 40, -Math.PI / 2],
+      ];
+      const solids: Array<{ x: number; z: number; r: number }> = [];
+      for (const [px, pz, ph] of staticPups) {
+        for (const lz of [-3, 0, 3]) {
+          solids.push({
+            x: px + Math.sin(ph) * lz, z: pz + Math.cos(ph) * lz, r: 1.65,
+          });
+        }
+      }
+      for (const c of tractorCircles) {
+        for (const s of solids) {
+          const dx = c.x - s.x;
+          const dz = c.z - s.z;
+          const d = Math.hypot(dx, dz);
+          const minD = c.r + s.r;
+          if (d > 0.001 && d < minD) {
+            h.x += (dx / d) * (minD - d);
+            h.z += (dz / d) * (minD - d);
+            if (Math.abs(h.speed) > 1.3) {
+              this.hostlerCrash(`You clipped a parked trailer, ${this.hostlerName()}. Easy does it.`);
+            }
+            h.speed *= 0.35;
+          }
+        }
+      }
+      // yard vans: solid body sides + landing gear, but the nose
+      // overhang is open — frame rails and fifth wheel slide under
+      // the apron plate to the kingpin like the real thing. Only the
+      // cab (front circle) is stopped by the full trailer length.
+      for (const other of this.yardTrailers) {
+        if (other === t) continue;
+        const circleLz = [-3.4, 0, 2.9];
+        tractorCircles.forEach((c, ci) => {
+          const lzStart = ci === 0 ? -7.9 : -4.4;
+          const a = this.trailerPoint(other, 0, lzStart);
+          const b = this.trailerPoint(other, 0, 7.9);
+          const abx = b.x - a.x;
+          const abz = b.z - a.z;
+          const len2 = abx * abx + abz * abz;
+          const tt = THREE.MathUtils.clamp(
+            ((c.x - a.x) * abx + (c.z - a.z) * abz) / len2, 0, 1,
+          );
+          const px = a.x + abx * tt;
+          const pz = a.z + abz * tt;
+          const dx = c.x - px;
+          const dz = c.z - pz;
+          const d = Math.hypot(dx, dz);
+          const minD = ci === 0 ? 1.75 : 1.5;
+          if (d > 0.001 && d < minD) {
+            h.x += (dx / d) * (minD - d);
+            h.z += (dz / d) * (minD - d);
+            if (Math.abs(h.speed) > 1.3) {
+              this.hostlerCrash(`You clipped a parked trailer, ${this.hostlerName()}. Easy does it.`);
+            }
+            h.speed *= 0.35;
+          }
+          void circleLz;
+        });
+      }
+      // trailer articulation (kingpin/axle constraint — real jackknife
+      // and off-tracking on the 53' van)
+      if (t) {
+        const fw = this.fifthWheelPos();
+        const axle = this.trailerPoint(t, 0, VAN.axle);
+        const dx = fw.x - axle.x;
+        const dz = fw.z - axle.z;
+        const dist = Math.max(0.001, Math.hypot(dx, dz));
+        const ux = dx / dist;
+        const uz = dz / dist;
+        const span = VAN.kingpin + VAN.axle;
+        const newAxle = { x: fw.x - ux * span, z: fw.z - uz * span };
+        const newHeading = Math.atan2(-ux, -uz);
+        // centre sits FORWARD of the axle toward the kingpin — the
+        // old sign parked the van 11m behind the semi
+        const newX = newAxle.x + ux * VAN.axle;
+        const newZ = newAxle.z + uz * VAN.axle;
+        // van body vs building: stop before it clips the wall/doors
+        const probe: YardTrailer = { ...t, x: newX, z: newZ, heading: newHeading };
+        let hitsWall = false;
+        for (const lz of [-6, 0, 6, 7.9]) {
+          const pt = this.trailerPoint(probe, 0, lz);
+          if (pt.x > -42.4 && pt.x < 70.4 && pt.z > -26.9 && pt.z < 26.9) {
+            hitsWall = true;
+          }
+        }
+        if (hitsWall) {
+          h.x = prev.x;
+          h.z = prev.z;
+          h.heading = prev.heading;
+          if (Math.abs(h.speed) > 1.2) {
+            this.hostlerCrash(`Trailer into the dock wall, ${this.hostlerName()} — slow on the final feet.`);
+          }
+          h.speed = 0;
+        } else {
+          t.heading = newHeading;
+          t.x = newX;
+          t.z = newZ;
+          t.group.position.set(t.x, RAMP.yardY + 0.06, t.z);
+          t.group.rotation.y = t.heading;
+        }
+        let rel = t.heading - h.heading;
+        while (rel > Math.PI) rel -= Math.PI * 2;
+        while (rel < -Math.PI) rel += Math.PI * 2;
+        if (Math.abs(rel) > 1.12 && this.elapsed > this.barkCd) {
+          this.bark("collision");
+          this.showToast(`Jackknife! Pull forward and straighten her out, ${this.hostlerName()}.`, true);
+          this.barkCd = this.elapsed + 6;
+        }
+      }
+      this.audio.setEngine(h.rpm / 2300, h.coupled !== null);
+    }
+    rig.group.position.set(h.x, RAMP.yardY, h.z);
+    rig.group.rotation.y = h.heading;
+    rig.fifthWheel.position.y = 1.1;
+    {
+      // plate ramps down as it slides under the nose, levels at lock
+      let ramp = 0;
+      if (!h.coupled) {
+        const fw = this.fifthWheelPos();
+        for (const tr of this.yardTrailers) {
+          const kp = this.trailerKingpin(tr);
+          const d = Math.hypot(fw.x - kp.x, fw.z - kp.z);
+          if (d < 3.2) ramp = Math.max(ramp, (1 - d / 3.2) * 0.16);
+        }
+      }
+      rig.fifthWheel.rotation.x = ramp;
+    }
+    const spin = (h.speed * dt) / 0.54;
+    for (const w of rig.frontWheels) {
+      w.rotation.y = -h.steer;
+      w.rotation.x += spin;
+    }
+    for (const w of rig.rearWheels) w.rotation.x += spin;
+    rig.steerWheel.rotation.set(Math.PI / 2 - 0.5, 0, -h.steer * 2.4);
+    const beaconMat = rig.beacon.material as THREE.MeshStandardMaterial;
+    beaconMat.emissive.setHex(0xff9500);
+    beaconMat.emissiveIntensity = (this.elapsed % 1) < 0.5 ? 2.4 : 0.3;
+    // marker over the kingpin to hook, then the target spot
+    const job = this.hostlerJobs[h.jobIdx];
+    const jobTrailer = job ? this.yardTrailers[job.trailer] : undefined;
+    if (job && this.running && this.gameMode === "hostler") {
+      this.marker.visible = true;
+      const target = h.coupled === jobTrailer || !jobTrailer
+        ? { x: job.x, z: job.z }
+        : this.trailerKingpin(jobTrailer);
+      this.marker.position.set(target.x, RAMP.yardY, target.z);
+    } else if (this.gameMode === "hostler") {
+      this.marker.visible = false;
+    }
+    if (this.destBeacon) {
+      const showBeacon = !!job && this.running && this.gameMode === "hostler";
+      this.destBeacon.visible = showBeacon;
+      if (showBeacon && job) {
+        const bt = h.coupled === jobTrailer || !jobTrailer
+          ? { x: job.x, z: job.z }
+          : { x: jobTrailer.x, z: jobTrailer.z };
+        this.destBeacon.position.set(bt.x, RAMP.yardY, bt.z);
+        const pulse = 1 + Math.sin(this.elapsed * 3.2) * 0.08;
+        this.destBeacon.scale.set(pulse, 1, pulse);
+      }
+    }
+    // target outline + rear guide lines while coupled to the job van
+    if (this.spotGuide) {
+      const show = !!job && h.coupled === jobTrailer && this.running &&
+        this.gameMode === "hostler";
+      this.spotGuide.visible = show;
+      if (show && job && jobTrailer) {
+        this.spotGuide.position.set(job.x, RAMP.yardY, job.z);
+        this.spotGuide.rotation.y = job.heading;
+        const off = Math.hypot(jobTrailer.x - job.x, jobTrailer.z - job.z);
+        let dh = jobTrailer.heading - job.heading;
+        while (dh > Math.PI) dh -= Math.PI * 2;
+        while (dh < -Math.PI) dh += Math.PI * 2;
+        const square = off < 0.55 && Math.abs(dh) < 0.045;
+        const mat0 = (this.spotGuide.children[0] as THREE.Mesh)
+          .material as THREE.MeshBasicMaterial;
+        mat0.color.setHex(square ? 0x2ecc71 : off < 4 ? 0xff9500 : 0xf5c518);
+      }
+    }
+    for (const line of this.rearGuides) {
+      const t = h.coupled;
+      line.visible = !!t && this.gameMode === "hostler" && this.running;
+      if (t && line.visible) {
+        const side = (line.userData.side as number) * 1.25;
+        const rear = this.trailerPoint(t, side, VAN.halfLen + 3.5);
+        line.position.set(rear.x, RAMP.yardY + 0.05, rear.z);
+        line.rotation.y = t.heading;
+      }
+    }
+  }
+  private updateAiHostler(dt: number) {
+    if (!this.aiHostlerOn) return;
+    // AI David works the north apron loop in the semi so the yard feels
+    // alive; a human hostler takes over the role (AI drops out).
+    const a = this.aiHostlerState;
+    a.t += dt;
+    const waypoints: Array<[number, number]> = [
+      [-58, -50], [52, -50], [84, -44], [84, -60], [-30, -62], [-68, -56],
+    ];
+    const wp = waypoints[a.leg % waypoints.length] ?? [0, -52];
+    const dx = wp[0] - a.x;
+    const dz = wp[1] - a.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist < 3.5) {
+      a.leg += 1;
+      a.pauseT = 2.5;
+    }
+    if (a.pauseT > 0) {
+      a.pauseT -= dt;
+      a.speed = Math.max(0, a.speed - dt * 2.4);
+    } else {
+      const targetHeading = Math.atan2(-dx, -dz);
+      let dh = targetHeading - a.heading;
+      while (dh > Math.PI) dh -= Math.PI * 2;
+      while (dh < -Math.PI) dh += Math.PI * 2;
+      a.heading += THREE.MathUtils.clamp(dh, -dt * 0.42, dt * 0.42);
+      a.speed = Math.min(3.2, a.speed + dt * 1.4);
+    }
+    a.x += -Math.sin(a.heading) * a.speed * dt;
+    a.z += -Math.cos(a.heading) * a.speed * dt;
+    this.aiHostlerRig.group.position.set(a.x, RAMP.yardY, a.z);
+    this.aiHostlerRig.group.rotation.y = a.heading;
+    const spin = (a.speed * dt) / 0.51;
+    for (const w of this.aiHostlerRig.frontWheels) w.rotation.x += spin;
+    for (const w of this.aiHostlerRig.rearWheels) w.rotation.x += spin;
+    const beaconMat = this.aiHostlerRig.beacon.material as THREE.MeshStandardMaterial;
+    beaconMat.emissive.setHex(0xff9500);
+    beaconMat.emissiveIntensity = (this.elapsed % 1) < 0.5 ? 2.4 : 0.3;
+  }
+
+  private emitHud() {
+    const c = this.carrying;
+    const avail = this.running && !this.action && this.gameMode !== "hostler"
+      ? this.availableAction() : null;
+    const hostlerAct = this.running && this.gameMode === "hostler"
+      ? this.hostlerAction() : null;
+    const density = c
+      ? c.weight / ((c.dimsIn[0] * c.dimsIn[1] * c.dimsIn[2]) / 1728)
+      : 0;
+    const freightClass = !c ? "" :
+      density >= 35 ? "50" : density >= 22.5 ? "60" : density >= 15 ? "70" :
+      density >= 10 ? "85" : density >= 7 ? "100" : density >= 5 ? "125" : "175";
+    const eng = this.running && this.mode === "drive" && !c
+      ? this.forkEngagement() : null;
+    const slotH = DECK_SLOTS[this.deckSlotIdx] ?? TRAILER.deckY;
+    const barsDoor = this.carryingBarsFor !== null
+      ? DOORS.find((d) => d.num === this.carryingBarsFor) : undefined;
+    const deckChoice = this.mode === "foot" && barsDoor &&
+        (this.footPos.z - doorWallZ(barsDoor)) * doorDir(barsDoor) > -0.6
+      ? {
+          heightIn: Math.round(slotH * 39.37),
+          zOff: this.nearestRail(this.footPos.z, barsDoor),
+          warn: slotH < 1.25 ? "low — may crush floor freight"
+            : slotH > 1.55 ? "high — deck freight may hit the roof" : "",
+        }
+      : null;
+    this.events.onHud({
+      running: this.running,
+      ended: this.ended,
+      timeLeft: Math.max(0, this.timeLeft),
+      speedMph: Math.abs(this.speed) * 2.237,
+      forkInches: Math.max(0, this.forkH * 39.37),
+      sideShiftInches: this.sideShift * 39.37,
+      character: this.hostlerName(),
+      countdown: this.countdown,
+      tiltDeg: THREE.MathUtils.radToDeg(this.tilt),
+      carrying: c
+        ? {
+            kind: c.kind,
+            weight: c.weight,
+            scanned: c.scanned,
+            dest: c.dest,
+            deck: c.deck,
+            overweight: c.overweight,
+            dims: `${c.dimsIn[0]}×${c.dimsIn[1]}×${c.dimsIn[2]} in`,
+            freightClass,
+            hazmat: c.hazmat
+              ? `${c.hazmat.un} · Class ${c.hazmat.cls} ${c.hazmat.name}${c.leaking ? " · LEAKING" : ""}`
+              : "",
+          }
+        : null,
+      objective: this.countdown > 0
+        ? `Crew at the wall — shift starts in ${Math.ceil(this.countdown)}… get on ${this.gameMode === "hostler" ? "in the semi" : "your lift"} [${this.binds.mount.toUpperCase()}]`
+        : this.gameMode === "hostler"
+          ? this.hostlerObjective()
+          : this.objectiveInfo().text,
+      safety: this.safety,
+      violations: this.violations,
+      damage: this.damage,
+      myLoads: this.myLoads,
+      unloaded: this.unloaded,
+      sorted: this.sorted,
+      supHits: this.supState.hits,
+      deckChoice,
+      hazmatSecured: this.hazmatSecured,
+      jonOutfit: this.jonState.outfit,
+      jonBanner: this.jonState.banner,
+      inboundLeft: this.pallets.filter(
+        (q) => q.fromInbound !== null &&
+          (q.state === "staging" || q.state === "resting"),
+      ).length,
+      seatbelt: this.seatbelt,
+      camera: this.autoFpActive ? "Operator (auto)"
+        : this.gameMode === "hostler"
+          ? (["Semi chase", "Yard high", "Cab", "Terminal"][this.cameraMode] ?? "Semi chase")
+          : (["Chase", "Dock view", "Operator", "Terminal"][this.cameraMode] ?? "Chase"),
+      actionLabel: hostlerAct
+        ? hostlerAct.label
+        : this.action
+        ? this.action.kind === "lock"
+          ? "Engaging dock lock + chocks…"
+          : this.action.kind === "bars"
+            ? "Installing decking bars…"
+            : this.action.kind === "board"
+              ? "Laying the deck board…"
+              : this.action.kind === "strap"
+                ? "Strapping hazmat to the rails…"
+                : this.action.kind === "unstrap"
+                  ? "Unstrapping hazmat…"
+                  : this.action.kind === "pickStrap"
+                    ? "Grabbing ratchet straps…"
+                    : this.action.kind === "pickBars"
+                      ? "Grabbing decking bars…"
+                : this.action.kind === "removeBoard"
+                  ? "Stripping the deck board…"
+                  : this.action.kind === "removeBars"
+                    ? "Pulling the decking bars…"
+                    : "Picking up deck board…"
+        : avail
+          ? avail.kind === "lock"
+            ? `Engage dock lock — Door ${avail.door.def.num}`
+            : avail.kind === "bars"
+              ? deckChoice
+                ? `Clip bar into rails ${deckChoice.zOff.toFixed(1)}m in at ${deckChoice.heightIn}″ (${this.binds.liftUp.toUpperCase()}/${this.binds.liftDown.toUpperCase()} = height)`
+                : `Clip bar into the rails — Door ${avail.door.def.num}`
+              : avail.kind === "board"
+                ? `Lay deck board on the bars — Door ${avail.door.def.num}`
+                : avail.kind === "strap"
+                  ? "Strap hazmat to the rails + tension"
+                  : avail.kind === "unstrap"
+                    ? "Unstrap the inbound hazmat"
+                    : avail.kind === "pickStrap"
+                      ? `Grab ratchet straps — Door ${avail.door.def.num}`
+                      : avail.kind === "pickBars"
+                        ? `Grab decking bars from the rack — Door ${avail.door.def.num}`
+                  : avail.kind === "removeBoard"
+                    ? `Strip the deck board — Door ${avail.door.def.num} inbound`
+                    : avail.kind === "removeBars"
+                      ? `Pull the decking bars — Door ${avail.door.def.num} inbound`
+                      : `Pick up a deck board — Door ${avail.door.def.num}`
+          : null,
+      actionProgress: this.action ? this.action.t / this.action.dur : 0,
+      prompt: this.gameMode === "hostler"
+        ? hostlerAct
+          ? { key: "SPACE", text: hostlerAct.label }
+          : this.running && !this.hostler.onFoot &&
+              Math.abs(this.hostler.speed) < 0.15
+            ? { key: this.binds.mount.toUpperCase(), text: "Get out of the cab" }
+            : this.running && this.hostler.onFoot
+              ? { key: this.binds.mount.toUpperCase(), text: "Back in the cab" }
+              : null
+        : this.action
+        ? null
+        : avail
+          ? { key: "SPACE", text: "Interact" }
+          : this.running && this.mode === "drive" && Math.abs(this.speed) < 0.15 &&
+              !this.carrying && this.forkH <= 0.18
+            ? { key: this.binds.mount.toUpperCase(), text: "Get off the lift" }
+            : this.running && this.mode === "foot" &&
+                Math.hypot(this.footPos.x - this.pos.x, this.footPos.z - this.pos.z) < 2.6 &&
+                this.carryingBoardFor === null && this.carryingBarsFor === null
+              ? { key: this.binds.mount.toUpperCase(), text: "Get back on the lift" }
+              : this.running && this.mode === "foot" && this.carryingBarsFor !== null
+                ? {
+                    key: `${this.binds.liftUp.toUpperCase()}/${this.binds.liftDown.toUpperCase()}`,
+                    text: "Choose deck bar height",
+                  }
+                : null,
+      chantelle: this.chantelleState.label,
+      bryant: this.bryantState.label,
+      bark: this.barkText,
+      toast: this.toast,
+      tipRisk: this.tipRisk,
+      score: this.score,
+      mode: this.mode,
+      carryingBoard: this.carryingBoardFor !== null,
+      engagement: eng && eng.depth > -0.55
+        ? {
+            depth: Math.min(1, Math.max(0, eng.depthFrac)),
+            offset: eng.lat,
+            quality: eng.blocked ? "flip" : eng.quality,
+            blocked: eng.blocked,
+          }
+        : null,
+      loadTilt: c ? Math.abs(c.support.lean) * (1 + this.loadShift) : 0,
+      customerWaiting: this.customer?.state === "waiting",
+      gameMode: this.gameMode,
+      hostler: this.gameMode === "hostler"
+        ? {
+            moves: this.hostler.moves,
+            pullUps: this.hostler.pullUps,
+            square: this.hostler.square,
+            damage: this.hostler.damage,
+            jobLabel: this.hostlerJobLabel(),
+            nextLabel: this.hostlerNextLabel(),
+            step: this.hostlerStep(),
+            gear: this.hostler.gear < 0 ? "R"
+              : this.hostler.gear === 0 ? "N" : `${this.hostler.gear}`,
+            rpm: this.hostler.rpm,
+            mph: Math.round(Math.abs(this.hostler.speed) * 2.237),
+            coupled: this.hostler.coupled?.num ?? "",
+          }
+        : null,
+      doors: this.doorBoard(),
+      yard: this.yardBoard(),
+      perf: {
+        fps: Math.round(this.fpsEma),
+        drawCalls: this.lastDrawCalls,
+        tris: this.lastTris,
+        quality: this.qualityLabel,
+      },
+      stats: { ...this.stats, hostlerMoves: this.hostler.moves },
+    });
+  }
+}
