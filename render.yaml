@@ -7,10 +7,9 @@ services:
     runtime: node
     plan: free
     buildCommand: >-
-      npm install -g bun &&
-      bun install --cwd standalone &&
+      npx -y bun install --cwd standalone &&
       ln -sfn standalone/node_modules node_modules &&
-      bun standalone/build.mjs
+      npx -y bun standalone/build.mjs
     startCommand: node standalone/server.mjs
     healthCheckPath: /health
     envVars:

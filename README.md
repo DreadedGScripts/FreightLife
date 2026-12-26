@@ -93,7 +93,7 @@ Render: **New → Blueprint** → connect this repo (`render.yaml` defines the
 free web service, health check `/health`, no env vars needed).
 
 Manual Web Service build command:
-`npm install -g bun && bun install --cwd standalone && ln -sfn standalone/node_modules node_modules && bun standalone/build.mjs`
+`npx -y bun install --cwd standalone && ln -sfn standalone/node_modules node_modules && npx -y bun standalone/build.mjs`
 Start command: `node standalone/server.mjs`
 
 Local: `bun install && bun run build && PORT=10000 npm start`
