@@ -599,6 +599,7 @@ export interface ForkliftRig {
   operator: THREE.Group;
   loadBackrest: THREE.Group;
   forkGroups: THREE.Group[]; // [left, right] — slide on carriage for spread
+  cupCan: THREE.Group; // Bryant's Bud Light in the cupholder
 }
 
 function wheel(r: number, width: number): THREE.Mesh {
@@ -650,24 +651,12 @@ function wheel(r: number, width: number): THREE.Mesh {
     }
   }
   g.add(lugs);
-  // chevron tread blocks, instanced — squared to the tyre circumference
-  const treadGeo = new THREE.BoxGeometry(width * 0.46, 0.032, r * 0.3);
-  const treads = new THREE.InstancedMesh(treadGeo, MAT.rubber, 32);
-  let ti = 0;
-  for (let i = 0; i < 16; i++) {
-    const a = (i / 16) * Math.PI * 2;
-    for (const s of [-1, 1]) {
-      const e = new THREE.Euler(-a, s * 0.42, 0, "YXZ");
-      m4.compose(
-        new THREE.Vector3(s * width * 0.24, Math.cos(a) * (r + 0.006), Math.sin(a) * (r + 0.006)),
-        new THREE.Quaternion().setFromEuler(e),
-        new THREE.Vector3(1, 1, 1),
-      );
-      treads.setMatrixAt(ti++, m4);
-    }
-  }
-  treads.castShadow = true;
-  g.add(treads);
+  // flat smooth solid cushion tire (David): no tread blocks, just a
+  // clean flat band with a faint centre wear line
+  const wear = new THREE.Mesh(
+    new THREE.TorusGeometry(r + 0.001, 0.004, 6, 40), MAT.darkSteel);
+  wear.rotation.y = Math.PI / 2;
+  g.add(wear);
   const wrap = new THREE.Mesh(new THREE.BoxGeometry(0.001, 0.001, 0.001), MAT.rubber);
   wrap.add(g);
   return wrap;
@@ -1245,13 +1234,34 @@ export function buildForklift(
   mergeStaticMeshes(operator);
   for (const w of frontWheels) mergeStaticMeshes(w);
   for (const w of rearWheels) mergeStaticMeshes(w);
+  // cupholder on the right cowl by the seat + Bryant's Bud Light
+  const cupCan = new THREE.Group();
+  cupCan.position.set(0.44, 1.06, 0.18);
+  const cupRing = new THREE.Mesh(
+    new THREE.TorusGeometry(0.052, 0.012, 8, 24), MAT.blackPlastic);
+  cupRing.rotation.x = Math.PI / 2;
+  cupCan.add(cupRing);
+  const cupBase = cyl(0.05, 0.042, 0.03, MAT.blackPlastic, 0, -0.055, 0, 20);
+  cupCan.add(cupBase);
+  const can = new THREE.Group();
+  can.position.y = 0.045;
+  const canBody = cyl(0.033, 0.033, 0.122,
+    new THREE.MeshStandardMaterial({ color: 0x1450b4, roughness: 0.35, metalness: 0.55 }),
+    0, 0, 0, 20);
+  can.add(canBody);
+  const canBand = cyl(0.034, 0.034, 0.05, MAT.whitePaint, 0, 0.005, 0, 20);
+  can.add(canBand);
+  can.add(cyl(0.03, 0.033, 0.012, MAT.chrome, 0, 0.066, 0, 20));
+  cupCan.add(can);
+  cupCan.visible = false; // shown when Bryant is driving
+  group.add(cupCan);
   mergeStaticMeshes(group, new Set<THREE.Object3D>([
-    mast, operator, steerWheel, beacon, ...frontWheels, ...rearWheels,
+    mast, operator, steerWheel, beacon, cupCan, ...frontWheels, ...rearWheels,
   ]));
 
   return {
     group, mast, carriage, frontWheels, rearWheels,
-    steerWheel, beacon, beaconLight, operator, loadBackrest, forkGroups,
+    steerWheel, beacon, beaconLight, operator, loadBackrest, forkGroups, cupCan,
   };
 }
 

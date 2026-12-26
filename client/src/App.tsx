@@ -162,6 +162,10 @@ export function App() {
     try { return localStorage.getItem("forklift-fork-highlights") !== "off"; }
     catch { return true; }
   });
+  const [osha, setOsha] = useState(() => {
+    try { return localStorage.getItem("forklift-osha") !== "off"; }
+    catch { return true; }
+  });
   const [reverseLook, setReverseLook] = useState(() => {
     try { return localStorage.getItem("forklift-reverse-look") !== "off"; }
     catch { return true; }
@@ -206,6 +210,9 @@ export function App() {
   myPlayerIdRef.current = myPlayerId;
   roleRef.current = role;
   const [started, setStarted] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const [pauseSettings, setPauseSettings] = useState(false);
+  const lastModeRef = useRef<"dock" | "hostler">("dock");
   const [binds, setBinds] = useState<Keybinds>(loadBinds);
   const [bindingKey, setBindingKey] = useState<keyof Keybinds | null>(null);
   const barkAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -421,6 +428,24 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey, true);
   }, [bindingKey]);
 
+  // Escape / pause button: pause menu (resume, settings, reset, leave)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || bindingKey) return;
+      setStarted((s) => {
+        if (!s) return s;
+        setPaused((p) => {
+          gameRef.current?.setPaused(!p);
+          if (!p) setPauseSettings(false);
+          return !p;
+        });
+        return s;
+      });
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [bindingKey]);
+
   const displayName = name.trim() || characterLabel;
   nameRef.current = displayName;
   mutedRef.current = muted;
@@ -498,6 +523,7 @@ export function App() {
       game.setMastGhost(localStorage.getItem("forklift-mast-ghost") !== "off");
       game.setForkHighlights(localStorage.getItem("forklift-fork-highlights") !== "off");
       game.setReverseLook(localStorage.getItem("forklift-reverse-look") !== "off");
+      game.setOsha(localStorage.getItem("forklift-osha") !== "off");
     } catch {
       game.setAutoFirstPerson(true); game.setMastGhost(true);
       game.setReverseLook(true);
@@ -686,6 +712,9 @@ export function App() {
   const startShift = (mode: "dock" | "hostler" = "dock") => {
     const game = gameRef.current;
     if (!game) return;
+    lastModeRef.current = mode;
+    setPaused(false);
+    game.setPaused(false);
     savedForShiftRef.current = false;
     setLocalTeam(0);
     if (!roomCode) resetShift.mutate();
@@ -744,6 +773,88 @@ export function App() {
     <div className="font-body relative h-[100dvh] w-full overflow-hidden bg-black text-[var(--text)] select-none">
       <canvas ref={canvasRef} className="absolute inset-0 h-full w-full" aria-label="3D cross-dock warehouse" />
 
+      {paused && phase !== "menu" && (
+        <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+          <div className="plate hud-panel panel-in w-full max-w-sm p-5">
+            <div className="font-cond text-3xl font-extrabold tracking-wide text-white">
+              PAUSED
+            </div>
+            <div className="mt-1 text-[13px] text-[var(--dim)]">
+              Shift clock held. Freight isn't going anywhere.
+            </div>
+            <div className="mt-4 flex flex-col gap-2">
+              <button
+                type="button"
+                className="plate-sm bg-[#ff6200] px-4 py-3 text-left font-cond text-xl font-bold text-white"
+                onClick={() => { setPaused(false); gameRef.current?.setPaused(false); }}
+              >
+                ▶ RESUME [ESC]
+              </button>
+              <button
+                type="button"
+                aria-expanded={pauseSettings}
+                className="plate-sm bg-white/10 px-4 py-3 text-left font-cond text-xl font-bold text-white"
+                onClick={() => setPauseSettings((v) => !v)}
+              >
+                ⚙ SETTINGS {pauseSettings ? "▾" : "▸"}
+              </button>
+              {pauseSettings && (
+                <div className="flex flex-col gap-1.5 px-1 py-1 text-[13px] text-white">
+                  {([
+                    ["OSHA warnings", osha, () => {
+                      const next = !osha; setOsha(next);
+                      try { localStorage.setItem("forklift-osha", next ? "on" : "off"); } catch { /* noop */ }
+                      gameRef.current?.setOsha(next);
+                    }],
+                    ["Auto first-person", autoFp, () => {
+                      const next = !autoFp; setAutoFp(next);
+                      try { localStorage.setItem("forklift-auto-fp", next ? "on" : "off"); } catch { /* noop */ }
+                      gameRef.current?.setAutoFirstPerson(next);
+                    }],
+                    ["Ghost mast", mastGhost, () => {
+                      const next = !mastGhost; setMastGhost(next);
+                      try { localStorage.setItem("forklift-mast-ghost", next ? "on" : "off"); } catch { /* noop */ }
+                      gameRef.current?.setMastGhost(next);
+                    }],
+                    ["Sound", !muted, toggleMute],
+                  ] as Array<[string, boolean, () => void]>).map(([label, on, fn]) => (
+                    <button
+                      key={label}
+                      type="button"
+                      aria-label={`Toggle ${label}`}
+                      onClick={fn}
+                      className="flex items-center justify-between bg-white/5 px-3 py-2 font-semibold"
+                    >
+                      <span>{label}</span>
+                      <span className={on ? "text-emerald-300" : "text-red-300"}>{on ? "✓ ON" : "OFF"}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              <button
+                type="button"
+                className="plate-sm bg-white/10 px-4 py-3 text-left font-cond text-xl font-bold text-white"
+                onClick={() => startShift(lastModeRef.current)}
+              >
+                ⟲ RESET SHIFT
+              </button>
+              <button
+                type="button"
+                className="plate-sm bg-[#4d148c] px-4 py-3 text-left font-cond text-xl font-bold text-white"
+                onClick={() => {
+                  setPaused(false);
+                  setStarted(false);
+                  setRoomCode("");
+                  gameRef.current?.leaveToMenu();
+                }}
+              >
+                ⌂ LEAVE TO MENU
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ---------- top HUD: one compact bar + objective line.
           Everything secondary (door board, dispatch stats, radio,
           controls, crew) sits in a single collapsible panel. ------- */}
@@ -771,7 +882,7 @@ export function App() {
               </div>
             </div>
             <div className="plate-sm flex items-baseline gap-1.5 bg-black/70 px-2.5 py-1 backdrop-blur-sm">
-              <span className="font-cond text-[10px] font-semibold tracking-[0.16em] text-orange-400">SAFETY</span>
+              <span className="font-cond text-[10px] font-semibold tracking-[0.16em] text-orange-400">{hud && !hud.osha ? "OSHA OFF" : "SAFETY"}</span>
               <span className={`font-cond tnum text-2xl leading-none font-bold ${(hud?.safety ?? 100) < 70 ? "text-red-400" : (hud?.safety ?? 100) < 90 ? "text-amber-300" : "text-emerald-300"}`}>
                 {hud?.safety ?? 100}
               </span>
@@ -801,6 +912,14 @@ export function App() {
               className="plate-sm pointer-events-auto bg-black/70 px-2.5 py-1.5 text-base text-white backdrop-blur-sm"
             >
               {muted ? "🔇" : "🔊"}
+            </button>
+            <button
+              type="button"
+              aria-label="Pause menu"
+              onClick={() => { setPaused(true); setPauseSettings(false); gameRef.current?.setPaused(true); }}
+              className="plate-sm pointer-events-auto bg-black/70 px-2.5 py-1.5 text-base text-white backdrop-blur-sm"
+            >
+              ⏸
             </button>
           </div>
         )}
@@ -1774,6 +1893,33 @@ export function App() {
                 </span>
                 <span role="status" className="w-full text-[12px] font-semibold text-emerald-300">
                   {voiceStatus}
+                </span>
+              </div>
+
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <span className="font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
+                  OSHA WARNINGS
+                </span>
+                <button
+                  type="button"
+                  aria-label={osha ? "Turn OSHA warnings off" : "Turn OSHA warnings on"}
+                  onClick={() => {
+                    const next = !osha;
+                    setOsha(next);
+                    try {
+                      localStorage.setItem("forklift-osha", next ? "on" : "off");
+                    } catch { /* noop */ }
+                    gameRef.current?.setOsha(next);
+                  }}
+                  className={`px-2.5 py-2 text-[12px] font-bold ${osha ? "bg-emerald-900/70 text-emerald-100" : "bg-[#ff6200] text-white"}`}
+                >
+                  {osha ? "✓ ON" : "OFF — JUST LOAD"}
+                </button>
+                <span className="text-[12px] text-[var(--dim)]">
+                  ON: Brendon barks violations and safety points count.
+                  OFF: no warnings, no penalties — straight freight
+                  loading against the cutoff clock. Tip a coworker's
+                  lift either way; it resets in 5 seconds.
                 </span>
               </div>
 

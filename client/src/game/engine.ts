@@ -13,7 +13,6 @@ import {
   SEMI, VAN, buildHostler, buildYardTrailer,
   type HostlerRig, type YardTrailer,
 } from "./hostler";
-import { buildBrendonRig } from "./brendon";
 
 /** Playable crew — any of them can work the dock or hostle.
  *  Brendon included: pick him and Jon takes over as supervisor.
@@ -155,6 +154,7 @@ export interface HudState {
     hostlerMoves: number;
   };
   perf: { fps: number; drawCalls: number; tris: number; quality: string };
+  osha: boolean;
 }
 
 export interface GameEvents {
@@ -215,6 +215,8 @@ interface AiDriver {
   claimDoor: number; // outbound door this AI has claimed (0 = none)
   loadCooldown: number;
   honkCd: number;
+  tipT: number; // >0 while tipped over (resets at 0)
+  tipDir: number;
 }
 
 interface RemotePlayer {
@@ -781,6 +783,7 @@ export class Game {
   private qualityLabel = "High";
   private dust: THREE.Points | null = null;
   private ambientT = 6;
+  private prevForkH = 0;
   private reverseBeepT = 0;
   private pedState = { active: false, t: 14, x: -9, dir: 1, phase: 0 };
   private supState = {
@@ -894,7 +897,7 @@ export class Game {
       });
     }
 
-    this.player = buildForklift(MAT.yellowPaint, "114", NOAH_LOOK);
+    this.player = buildForklift(MAT.orangePaint, "114", NOAH_LOOK);
     this.scene.add(this.player.group);
     // clone mast/carriage/backrest/fork materials so ghosting the mast
     // in operator view never touches shared MAT materials elsewhere.
@@ -970,24 +973,6 @@ export class Game {
     this.supervisor.group.add(supLabel);
     this.supervisor.group.position.set(-8, 0, -20.5);
     this.scene.add(this.supervisor.group);
-    void buildBrendonRig().then((rig) => {
-      if (this.disposed) return;
-      rig.group.position.copy(this.supervisor.group.position);
-      rig.group.rotation.copy(this.supervisor.group.rotation);
-      this.supVape.position.set(0.01, 0.26, 0.01);
-      rig.armR.add(this.supVape);
-      this.supClipboard.position.set(0.01, -0.5, -0.06);
-      rig.armL.add(this.supClipboard);
-      rig.group.add(this.supCloud);
-      rig.group.add(this.supLabel);
-      const radio = rbox(0.08, 0.17, 0.05, MAT.blackPlastic, 0.12, 0.5, -0.155, 0.015);
-      rig.torso.add(radio);
-      rig.torso.add(cyl(0.007, 0.01, 0.2, MAT.blackPlastic, 0.1, 0.68, -0.155, 8));
-      this.scene.remove(this.supervisor.group);
-      this.supervisor = rig;
-      this.scene.add(rig.group);
-    }).catch(() => { /* keep procedural Brendon */ });
-
     this.pedestrian = buildPerson({
       vest: 0xd7e021, skin: 0xe0b08a, hat: "hard", shirt: 0x595959,
       hairColor: 0x2a1a12, hairStyle: "short", gloves: 0x6e5638,
@@ -1279,7 +1264,7 @@ export class Game {
     }
     // no Dock view while on the forklift (David): Chase/Operator/Terminal
     const onLift = this.gameMode !== "hostler" && this.mode !== "foot";
-    const modes = onLift ? [0, 2, 3] : [0, 1, 2, 3];
+    const modes = onLift ? [0, 2, 4, 3] : [0, 1, 2, 4, 3];
     const idx = modes.indexOf(this.cameraMode);
     this.cameraMode = modes[(idx + 1) % modes.length] ?? 0;
     if (this.cameraMode === 2) { this.focusYaw = 0; this.focusPitch = 0; }
@@ -1332,6 +1317,16 @@ export class Game {
         });
       }
     }
+  }
+  private osha = true;
+  setOsha(on: boolean) {
+    this.osha = on;
+    if (!on) { this.safety = 100; }
+    this.emitHud();
+  }
+  private penalize(points: number) {
+    if (!this.osha) return;
+    this.penalize(points);
   }
   setReverseLook(on: boolean) {
     this.reverseLook = on;
@@ -1484,6 +1479,9 @@ export class Game {
           return;
         }
         h.onFoot = false;
+        this.mode = "drive";
+        this.cameraMode = 0; // semi chase, following the truck
+        this.hostlerCamHeading = h.heading;
         this.walker.group.visible = false;
         this.hostlerRig.operator.visible = true;
         this.showToast(`Back in the cab, ${this.hostlerName()}`, false);
@@ -1617,7 +1615,7 @@ export class Game {
     if (!this.running) return;
     const unstrapped = this.pallets.filter((q) => q.needsStrap).length;
     if (unstrapped > 0) {
-      this.safety = Math.max(0, this.safety - unstrapped * 10);
+      this.penalize(unstrapped * 10);
       this.violations += unstrapped;
     }
     this.running = false;
@@ -1674,7 +1672,7 @@ export class Game {
         const look = characterLook(character, p.vest ?? 0);
         const rig = buildForklift(
           new THREE.MeshStandardMaterial({
-            color: [0x2e7fc2, 0xe85d04, 0x2e9e5b, 0x8c4dc2][(p.vest ?? 0) % 4],
+            color: [0xe85d04, 0xe9e7e2][(p.vest ?? 0) % 2], // orange or white lifts only
             roughness: 0.45, metalness: 0.15,
           }),
           "207", look,
@@ -1683,6 +1681,7 @@ export class Game {
           if (o instanceof THREE.Mesh) o.castShadow = false;
         });
         rig.beaconLight.visible = false;
+        rig.cupCan.visible = character === "bryant";
         const label = nameSprite(p.name, "#7fd0ff");
         label.position.y = 2.85;
         rig.group.add(label);
@@ -2237,7 +2236,7 @@ export class Game {
         rig, name, route: pts, leg: (phase + 1) % pts.length,
         pos: start.clone(), heading: 0, speed: 0, pauseT: 0,
         palletProp, carryingLeg: true, claimDoor: 0,
-        loadCooldown: rr(20, 40), honkCd: 0,
+        loadCooldown: rr(20, 40), honkCd: 0, tipT: 0, tipDir: 1,
       };
     };
     // Marcus and Sam work outbound doors (claimed, see assignAiDoors).
@@ -2254,7 +2253,7 @@ export class Game {
         [-24, 12], [-18, 16], [-12, 21.5], [-12, 30.5],
         [-12, 21.5], [-18, 15], [-24, 12],
       ], 0),
-      mk("SAM", 0x4d148c, {
+      mk("SAM", 0xe9e7e2, {
         vest: 0xff7a1a, skin: 0x8a5a3b, shirt: 0x2e4057, pants: 0x23262b,
         build: "heavy", hat: "cap", hatColor: 0x17181a,
         hairColor: 0x14100e, hairStyle: "short",
@@ -2269,6 +2268,12 @@ export class Game {
 
   // ---------------------------------------------------------------- feedback
   private bark(kind: keyof typeof BARKS, force = false) {
+    if (!this.osha && !force && [
+      "forksHigh", "tiltFwd", "speeding", "seatbelt", "noScan",
+      "wrongDoor", "wrongLevel", "pedestrian", "collision",
+      "forkHit", "flip", "tip", "overweight", "hazmat", "noLock",
+      "lock", "rework", "sketchy", "incident", "onFoot", "running",
+    ].includes(kind)) return;
     if (!force && this.elapsed < this.barkCd) return;
     this.barkCd = this.elapsed + 7;
     const lines = BARKS[kind];
@@ -2281,16 +2286,18 @@ export class Game {
   }
 
   private showToast(text: string, bad: boolean) {
+    if (bad && !this.osha) return;
     this.toast = { text, id: Date.now() + Math.random(), bad };
     this.emitHud();
   }
 
   private violate(kind: string, reason: string, points: number, barkKind?: keyof typeof BARKS) {
+    if (!this.osha) return;
     const last = this.violationCd.get(kind) ?? -99;
     if (this.elapsed - last < 12) return;
     this.violationCd.set(kind, this.elapsed);
     this.violations += 1;
-    this.safety = Math.max(0, this.safety - points);
+    this.penalize(points);
     this.score = Math.max(0, this.score - points * 4);
     this.showToast(`OSHA violation: ${reason} (−${points} safety)`, true);
     if (barkKind) this.bark(barkKind);
@@ -2330,6 +2337,7 @@ export class Game {
     }
     this.adaptQuality(rawDt);
     try {
+      if (this.paused) dt = 0;
       // fixed-ish substeps for stable steering/collision
       while (dt > 0) {
         const step = Math.min(dt, 1 / 60);
@@ -2421,6 +2429,7 @@ export class Game {
     this.updateForkHighlights();
     this.updatePedestrian(dt);
     this.updateHonkScatter(dt);
+    this.prevForkH = this.forkH;
     if (this.dust) {
       this.dust.rotation.y += dt * 0.004;
       this.dust.position.y = Math.sin(performance.now() / 4200) * 0.18;
@@ -2976,30 +2985,39 @@ export class Game {
     // Simulator inching: in the precision focus view the last stretch
     // into the skid creeps — you feather it in, not ram it.
     let maxFwd = MAX_MPH / 2.237 - loadFactor * 0.3;
-    if (this.autoFpActive && !this.carrying) {
+    const creeping = this.autoFpActive && !this.carrying;
+    if (creeping) {
+      // feather tiers: the closer the blades, the slower she creeps
       const engC = this.forkEngagement();
-      if (engC && engC.depth > -0.9) maxFwd = Math.min(maxFwd, 0.85);
-      else if (engC && engC.depth > -1.8) maxFwd = Math.min(maxFwd, 1.5);
+      if (engC && engC.depth > -0.35) maxFwd = Math.min(maxFwd, 0.42);
+      else if (engC && engC.depth > -0.9) maxFwd = Math.min(maxFwd, 0.68);
+      else if (engC && engC.depth > -1.8) maxFwd = Math.min(maxFwd, 1.15);
+      else if (engC) maxFwd = Math.min(maxFwd, 1.7);
     }
     const maxRev = 2.3;
 
     const prevSpeed = this.speed;
     if (input.drive > 0) {
-      const accel = (this.speed < -0.1 ? 4.2 : 2.5 - loadFactor * 0.9) * input.drive;
+      const accel = (this.speed < -0.1 ? 4.2
+        : creeping ? 1.15 : 2.5 - loadFactor * 0.9) * input.drive;
       this.speed += accel * dt;
     } else if (input.drive < 0) {
       const accel = (this.speed > 0.1 ? 4.6 : 2.0 - loadFactor * 0.6) * input.drive;
       this.speed += accel * dt;
     } else {
-      const decel = 1.1 * dt;
+      // lift off in the focus view and she stops right there
+      const decel = (creeping ? 2.6 : 1.1) * dt;
       this.speed = Math.abs(this.speed) <= decel ? 0 : this.speed - Math.sign(this.speed) * decel;
     }
     this.speed = THREE.MathUtils.clamp(this.speed, -maxRev, maxFwd);
     const decelRate = dt > 0 ? (prevSpeed - this.speed) / dt : 0;
 
     // rear-wheel steering: steer axle at the back, so yaw flips in reverse
-    const targetSteer = input.steer * 0.58;
-    const steerRate = 2.6 * dt;
+    // full lock at creep for lining up, calmer at travel speed;
+    // wheel answers fast so small corrections actually register
+    const steerScale = 0.58 / (1 + Math.abs(this.speed) * 0.55);
+    const targetSteer = input.steer * Math.max(0.3, steerScale);
+    const steerRate = 3.6 * dt;
     this.steer += THREE.MathUtils.clamp(targetSteer - this.steer, -steerRate, steerRate);
     let yawRate = 0;
     if (Math.abs(this.speed) > 0.02) {
@@ -3060,7 +3078,7 @@ export class Game {
     if (input.side !== 0) {
       const before = this.sideShift;
       this.sideShift = THREE.MathUtils.clamp(
-        this.sideShift + input.side * dt * (this.carrying ? 0.055 : 0.085),
+        this.sideShift + input.side * dt * (this.carrying ? 0.06 : 0.125),
         -SIDE_SHIFT_MAX, SIDE_SHIFT_MAX,
       );
       const delta = this.sideShift - before;
@@ -3077,6 +3095,20 @@ export class Game {
       }
     }
     if (this.elapsed > this.mouseForkDirT) this.mouseForkDir = 0;
+    // gentle channel-height assist while lining up: within 3.5cm of
+    // the opening height and hands off the hydraulics, blades settle
+    // level with the channels instead of scraping the stringer
+    if (creeping && input.fork === 0 && this.pendingFork === 0) {
+      const engM = this.forkEngagement();
+      if (engM && engM.depth > -2.2 && engM.blocked !== "side") {
+        const channelH = engM.pallet.group.position.y -
+          groundY(this.pos.x, this.pos.z) + 0.045;
+        const off = channelH - this.forkH;
+        if (Math.abs(off) > 0.004 && Math.abs(off) < 0.035) {
+          this.forkH += off * Math.min(1, dt * 5);
+        }
+      }
+    }
 
     // ---- pick: blades must be inside the skid, then lift takes the weight
     const eng = this.forkEngagement();
@@ -3257,7 +3289,7 @@ export class Game {
           Math.hypot(q.group.position.x - this.pos.x,
             q.group.position.z - this.pos.z) > 9) {
         q.strapWarned = true;
-        this.safety = Math.max(0, this.safety - 8);
+        this.penalize(8);
         this.violations += 1;
         this.bark("hazmat", true);
         this.showToast("⚠ You left hazmat unstrapped in the trailer (−8 safety)", true);
@@ -3902,7 +3934,7 @@ export class Game {
   private tipOver() {
     this.running = false;
     this.ended = "incident";
-    this.safety = Math.max(0, this.safety - 40);
+    this.penalize(40);
     this.audio.thud(true);
     this.bark("incident", true);
     this.emitHud();
@@ -4242,6 +4274,53 @@ export class Game {
     for (const ai of this.ais.slice(0, this.aiCount)) {
       ai.loadCooldown -= dt;
       ai.honkCd -= dt;
+      // tipped over by the player's forks: lie there 5s, then reset
+      if (ai.tipT > 0) {
+        ai.tipT -= dt;
+        ai.speed = 0;
+        const k = ai.tipT > 4.2 ? (5 - ai.tipT) / 0.8
+          : ai.tipT < 0.6 ? ai.tipT / 0.6 : 1;
+        const ease = Math.min(1, Math.max(0, k));
+        ai.rig.group.position.set(ai.pos.x, Math.sin(ease * Math.PI * 0.5) * 0.55, ai.pos.z);
+        ai.rig.group.rotation.set(0, ai.heading, ai.tipDir * ease * 1.45);
+        ai.palletProp.visible = false;
+        if (ai.tipT <= 0) {
+          ai.rig.group.rotation.set(0, ai.heading, 0);
+          ai.rig.group.position.copy(ai.pos);
+          ai.pauseT = 1;
+          this.showToast(`${ai.name} is back upright and rolling — no hard feelings`, false);
+        }
+        continue;
+      }
+      // player forks under this lift + lifting = tip it over (for fun)
+      if (this.running && this.mode === "drive" && this.gameMode === "dock" &&
+          !this.carrying && this.forkH > 0.04 && this.forkH < 0.85 &&
+          this.forkH > this.prevForkH + 0.002) {
+        const fx = -Math.sin(this.heading);
+        const fz = -Math.cos(this.heading);
+        const tipX = this.pos.x + fx * 2.05;
+        const tipZ = this.pos.z + fz * 2.05;
+        if (Math.hypot(tipX - ai.pos.x, tipZ - ai.pos.z) < 1.25) {
+          ai.tipT = 5;
+          const rx = Math.cos(this.heading);
+          const rz = -Math.sin(this.heading);
+          ai.tipDir = ((ai.pos.x - this.pos.x) * rx +
+            (ai.pos.z - this.pos.z) * rz) >= 0 ? 1 : -1;
+          this.score += 25;
+          this.audio.thud(true);
+          this.audio.clank();
+          if (this.osha) {
+            this.penalize(8);
+            this.violations += 1;
+            this.bark("collision");
+            this.showToast(`You tipped ${ai.name}'s lift over! (−8 safety, +25 style) — resets in 5s`, true);
+          } else {
+            this.showToast(`You tipped ${ai.name}'s lift over! +25 style — resets in 5s`, false);
+          }
+          this.emitHud();
+          continue;
+        }
+      }
       const target = ai.route[ai.leg] ?? ai.pos;
       const dx = target.x - ai.pos.x;
       const dz = target.z - ai.pos.z;
@@ -4276,12 +4355,35 @@ export class Game {
         }
         ai.leg = (ai.leg + 1) % ai.route.length;
       } else {
-        const desired = Math.atan2(-dx, -dz);
+        // yield + steer around the player (and each other): bend the
+        // desired heading away when someone is close ahead
+        let avoidX = 0;
+        let avoidZ = 0;
+        const threats = [
+          { x: this.pos.x, z: this.pos.z, r: 8 },
+          ...this.ais.slice(0, this.aiCount)
+            .filter((o) => o !== ai && o.tipT <= 0)
+            .map((o) => ({ x: o.pos.x, z: o.pos.z, r: 5 })),
+        ];
+        for (const t of threats) {
+          const tx = ai.pos.x - t.x;
+          const tz = ai.pos.z - t.z;
+          const td = Math.hypot(tx, tz);
+          if (td > 0.01 && td < t.r) {
+            const w = (1 - td / t.r) * 2.4;
+            avoidX += (tx / td) * w;
+            avoidZ += (tz / td) * w;
+          }
+        }
+        const desired = Math.atan2(-(dx + avoidX * 3), -(dz + avoidZ * 3));
         let diff = desired - ai.heading;
         while (diff > Math.PI) diff -= Math.PI * 2;
         while (diff < -Math.PI) diff += Math.PI * 2;
         ai.heading += THREE.MathUtils.clamp(diff, -dt * 1.5, dt * 1.5);
-        const targetSpeed = blocked ? 0 : Math.abs(diff) > 0.7 ? 0.8 : 2.5;
+        const nearPlayer = playerDist < 6.5
+          ? Math.max(0, (playerDist - 3.4) / 3.1) : 1;
+        const targetSpeed = blocked ? 0
+          : (Math.abs(diff) > 0.7 ? 0.8 : 2.5) * nearPlayer;
         ai.speed += THREE.MathUtils.clamp(targetSpeed - ai.speed, -dt * 2.4, dt * 1.6);
         ai.pos.x += -Math.sin(ai.heading) * ai.speed * dt;
         ai.pos.z += -Math.cos(ai.heading) * ai.speed * dt;
@@ -4351,7 +4453,7 @@ export class Game {
       b.pauseT = 1.6;
       b.x += (b.x - px) * 0.8;
       b.z += (b.z - pz) * 0.8;
-      this.safety = Math.max(0, this.safety - 3);
+      this.penalize(3);
       this.bark("pedestrian");
       this.showToast("You clipped Bryant — he stumbled, kept his Bud Light upright (−3 safety)", true);
     }
@@ -4420,7 +4522,7 @@ export class Game {
       c.sidestepT = 1.1;
       c.x += (c.x - px) * 0.7;
       c.z += (c.z - pz) * 0.7;
-      this.safety = Math.max(0, this.safety - 2);
+      this.penalize(2);
       this.showToast("Chantelle sidestepped your truck — \"Watch it, Noah.\" (−2 safety)", true);
     }
 
@@ -4608,7 +4710,7 @@ export class Game {
     // big, escalating safety hit — this is the supervisor, not a bollard
     const penalty = Math.min(45, 18 + (s.hits - 1) * 9);
     this.violations += 1;
-    this.safety = Math.max(0, this.safety - penalty);
+    this.penalize(penalty);
     this.score = Math.max(0, this.score - penalty * 5);
     this.audio.thud(true);
     this.audio.clank();
@@ -4803,7 +4905,7 @@ export class Game {
         );
         if (d < 1.7 && Math.abs(this.speed) > 0.7 && this.elapsed > this.barkCd) {
           this.horn();
-          this.safety = Math.max(0, this.safety - 1);
+          this.penalize(1);
           this.showToast("Bumped a teammate's lift — honk first, −1 safety", true);
           this.bark("collision");
         }
@@ -5037,6 +5139,77 @@ export class Game {
     }
   }
 
+  /** Each crew member's own preview animation in character select. */
+  private previewSignature(dt: number) {
+    const w = this.walker;
+    const t = this.elapsed;
+    const cyc = (period: number, duty = 0.45) => {
+      const ph = (t % period) / period;
+      return ph < duty ? Math.sin((ph / duty) * Math.PI) : 0;
+    };
+    w.head.rotation.set(0, Math.sin(t * 0.7) * 0.14, 0);
+    switch (this.characterId) {
+      case "brendon": { // vape rip, then point + bark at the dock
+        const rip = cyc(4.2, 0.4);
+        const point = cyc(4.2, 0.35);
+        w.armR.rotation.x = -0.25 - rip * 2.0;
+        w.armR.rotation.z = -0.15 - rip * 0.35;
+        w.armL.rotation.x = -0.15 - (t % 4.2 > 2.1 ? point * 1.35 : 0);
+        w.head.rotation.x = -rip * 0.22;
+        w.torso.rotation.x = Math.sin(t * 2.1) * 0.03;
+        break;
+      }
+      case "bryant": { // Bud Light sip + easy sway
+        const sip = cyc(5, 0.42);
+        w.armR.rotation.x = -0.3 - sip * 1.95;
+        w.armR.rotation.z = -0.2;
+        w.armL.rotation.x = -0.12 + Math.sin(t * 1.3) * 0.1;
+        w.head.rotation.x = -sip * 0.3;
+        w.torso.rotation.z = Math.sin(t * 1.3) * 0.045;
+        break;
+      }
+      case "noah": { // beard stroke, belly pat, arms folded proud
+        const stroke = cyc(4.6, 0.5);
+        w.armR.rotation.x = -0.55 - stroke * 1.35;
+        w.armR.rotation.z = -0.3 - stroke * 0.2;
+        w.armL.rotation.x = -0.5 - (1 - stroke) * 0.35;
+        w.armL.rotation.z = 0.45;
+        w.head.rotation.x = stroke * 0.12;
+        w.torso.rotation.x = Math.sin(t * 1.6) * 0.025;
+        break;
+      }
+      case "marcus": { // double flex + bounce, gym-bro energy
+        const flex = 0.55 + Math.sin(t * 2.4) * 0.45;
+        w.armL.rotation.z = 0.9 + flex * 0.7;
+        w.armR.rotation.z = -0.9 - flex * 0.7;
+        w.armL.rotation.x = -0.4;
+        w.armR.rotation.x = -0.4;
+        w.group.position.y = Math.abs(Math.sin(t * 2.4)) * 0.05;
+        break;
+      }
+      default: { // david: steering mime + wave
+        const wave = cyc(4.4, 0.4);
+        w.armL.rotation.x = -0.95 + Math.sin(t * 1.8) * 0.18;
+        w.armR.rotation.x = -0.95 - wave * 1.5;
+        w.armR.rotation.z = -0.25 - wave * Math.sin(t * 9) * 0.35;
+        w.torso.rotation.y = Math.sin(t * 1.8) * 0.08;
+        break;
+      }
+    }
+    void dt;
+  }
+
+  private paused = false;
+  setPaused(on: boolean) { this.paused = on; }
+  leaveToMenu() {
+    this.running = false;
+    this.ended = "";
+    this.paused = false;
+    this.autoFpActive = false;
+    this.resetWorld();
+    this.emitHud();
+  }
+
   private updateCamera(dt: number) {
     const aspect = this.camera.aspect;
     const portrait = aspect < 0.85;
@@ -5050,6 +5223,7 @@ export class Game {
       this.walker.group.position.set(this.pos.x + 2.6, 0, this.pos.z - 0.6);
       this.walker.group.rotation.y = this.previewSpin;
       animateWalk(this.walker, this.previewPhase, 0.12);
+      this.previewSignature(dt);
       // framed so lift + preview character sit right of the menu
       // panel (desktop) / above it (portrait), gentle sway
       const sway = Math.sin(this.elapsed * 0.16) * 1.6;
@@ -5064,7 +5238,11 @@ export class Game {
       }
       return;
     }
-    const onFoot = this.mode === "foot" || this.hostler.onFoot;
+    // hostler mode tracks on-foot on the hostler state, not this.mode
+    // (mode stays "foot" from the lineup — that froze semi chase on
+    // the foot position while the truck drove away)
+    const onFoot = this.gameMode === "hostler"
+      ? this.hostler.onFoot : this.mode === "foot";
     const hostlerCam = this.gameMode === "hostler" && !this.hostler.onFoot;
     // operator view: never render your own body/arm/legs or name tag
     // into the lens (David's screenshot: giant purple arm, no forks)
@@ -5207,8 +5385,13 @@ export class Game {
       desired.y = Math.max(desired.y, RAMP.yardY + 2.2);
       desired.x = Math.min(SITE.fenceE - 1, Math.max(SITE.fenceW + 1, desired.x));
       desired.z = Math.min(SITE.fenceS - 1, Math.max(SITE.fenceN + 1, desired.z));
-      this.camPos.lerp(desired, 1 - Math.exp(-3.4 * dt));
-      this.camLook.lerp(look, 1 - Math.exp(-4.2 * dt));
+      if (this.camPos.distanceTo(desired) > 34) {
+        this.camPos.copy(desired); // never left behind in the yard
+        this.camLook.copy(look);
+      } else {
+        this.camPos.lerp(desired, 1 - Math.exp(-4.6 * dt));
+        this.camLook.lerp(look, 1 - Math.exp(-5.5 * dt));
+      }
       this.camera.position.copy(this.camPos);
       this.camera.lookAt(this.camLook);
       this.updateMastGhost(dt, false);
@@ -5225,6 +5408,27 @@ export class Game {
     const focusY = groundY(focus.x, focus.z) + (onFoot ? 1.35 : hostlerCam ? 2.0 : 1.15);
     this.updateMastGhost(dt,
       (this.cameraMode === 2 || this.autoFpActive) && !onFoot && !hostlerCam);
+    if (this.cameraMode === 4) {
+      // Bird's-eye (David): high above but tilted looking FORWARD
+      // down the travel direction, not straight down. Right-click
+      // drag (or arrows) pans/orbits around the vehicle; wheel zooms.
+      const yaw = focusHeading + this.camYaw;
+      const dist = Math.max(16, this.camDist * 2.4);
+      const height = dist * 1.05;
+      const desired = new THREE.Vector3(
+        focus.x + Math.sin(yaw) * dist * 0.72,
+        focusY + height,
+        focus.z + Math.cos(yaw) * dist * 0.72);
+      this.camPos.lerp(desired, 1 - Math.exp(-4.5 * dt));
+      this.camera.position.copy(this.camPos);
+      const lf = new THREE.Vector2(-Math.sin(yaw), -Math.cos(yaw));
+      this.camLook.lerp(new THREE.Vector3(
+        focus.x + lf.x * dist * 0.34, focusY, focus.z + lf.y * dist * 0.34),
+        1 - Math.exp(-5.5 * dt));
+      this.camera.lookAt(this.camLook);
+      this.updateMastGhost(dt, false);
+      return;
+    }
     if (this.cameraMode === 3) {
       // Terminal overhead: the whole site like the satellite reference —
       // long cross-dock, doors both sides, office SW, trailer rows,
@@ -5359,7 +5563,7 @@ export class Game {
         aimFwd = THREE.MathUtils.clamp(pFwd, 2.45, 3.6);
         aimRight = THREE.MathUtils.clamp(
           pRight * 0.65 + this.sideShift * 0.35, -0.85, 0.85);
-        aimY = pc.y + 0.18;
+        aimY = pc.y + 0.1;
       } else if (this.carrying) {
         // placing a load (trailer/deck): watch the freight + fork
         // heels settle, still straight over the ghosted mast
@@ -5508,6 +5712,8 @@ export class Game {
   }
   setCharacter(id: string, vestIdx: number) {
     this.characterId = id;
+    // Bryant's Bud Light rides in the cupholder while he drives
+    this.player.cupCan.visible = id === "bryant";
     this.previewSpin = 0.6;
     if (this.bryant) this.bryant.group.visible = id !== "bryant";
     // Brendon picked -> Jon takes his place as supervisor; the
@@ -6234,24 +6440,26 @@ export class Game {
       const ready = !t || (t.gladHands && !t.gearDown && !t.chocked && t.tugTested);
       // semi feel: heavy, slow yard speeds, creep only until the
       // coupling procedure is done (air brakes hold her otherwise)
-      const maxF = t ? (ready ? 3.6 : 0.55) : 4.5;
-      const maxR = t ? (ready ? 1.8 : 0.55) : 2.2;
+      // yard-fast (David): ~16 mph coupled, ~21 bobtail — the 8 mph
+      // governor is for the forklifts, not the semi
+      const maxF = t ? (ready ? 7.2 : 0.55) : 9.4;
+      const maxR = t ? (ready ? 2.7 : 0.55) : 3.6;
       const target = input.drive > 0 ? input.drive * maxF : input.drive * maxR;
       // automated multi-gear box: low gears pull hard, rpm climbs
       // and drops at each shift point (HUD gear + engine pitch)
-      const gearTops = [0.75, 1.45, 2.25, 3.15, 4.2, 5.6];
+      const gearTops = [1.1, 2.2, 3.6, 5.2, 7.4, 9.8];
       const spd = Math.abs(h.speed);
       let gear = 1;
       while (gear < 6 && spd > (gearTops[gear - 1] ?? 9)) gear += 1;
       const gearBase = gear === 1 ? 0 : (gearTops[gear - 2] ?? 0);
-      const gearTop = gearTops[gear - 1] ?? 5.6;
+      const gearTop = gearTops[gear - 1] ?? 9.8;
       const frac = THREE.MathUtils.clamp(
         (spd - gearBase) / Math.max(0.01, gearTop - gearBase), 0, 1);
       h.gear = h.speed < -0.05 ? -1 : spd < 0.05 && input.drive === 0 ? 0 : gear;
       h.rpm = Math.round(850 + frac * 1250 +
         (Math.abs(input.drive) > 0.05 && spd < 0.4 ? 350 : 0));
       const torque = [1.5, 1.25, 1.05, 0.9, 0.78, 0.68][gear - 1] ?? 1;
-      const accel = (t ? 1.05 : 1.7) * torque;
+      const accel = (t ? 1.35 : 2.1) * torque;
       const braking = Math.sign(target) !== Math.sign(h.speed) && h.speed !== 0;
       h.speed += THREE.MathUtils.clamp(
         target - h.speed, -dt * (braking ? 3.8 : accel), dt * accel,
@@ -6324,7 +6532,9 @@ export class Game {
             h.z = push.z;
           }
           if (Math.abs(h.speed) > 1.3) {
-            this.hostlerCrash(`You kissed the building, ${this.hostlerName()}. That's coming out of your check.`);
+            // building kiss: truck stops, no safety ding (David)
+            this.audio.thud(true);
+            this.showToast("Kissed the building — no harm, back her out", false);
           }
           h.speed = 0;
         }
@@ -6431,7 +6641,8 @@ export class Game {
           h.z = prev.z;
           h.heading = prev.heading;
           if (Math.abs(h.speed) > 1.2) {
-            this.hostlerCrash(`Trailer into the dock wall, ${this.hostlerName()} — slow on the final feet.`);
+            this.audio.thud(true);
+            this.showToast("Trailer kissed the dock wall — pull forward, no ding", false);
           }
           h.speed = 0;
         } else {
@@ -6645,8 +6856,8 @@ export class Game {
       seatbelt: this.seatbelt,
       camera: this.autoFpActive ? "Operator (auto)"
         : this.gameMode === "hostler"
-          ? (["Semi chase", "Yard high", "Cab", "Terminal"][this.cameraMode] ?? "Semi chase")
-          : (["Chase", "Dock view", "Operator", "Terminal"][this.cameraMode] ?? "Chase"),
+          ? (["Semi chase", "Yard high", "Cab", "Terminal", "Bird's-eye"][this.cameraMode] ?? "Semi chase")
+          : (["Chase", "Dock view", "Operator", "Terminal", "Bird's-eye"][this.cameraMode] ?? "Chase"),
       actionLabel: hostlerAct
         ? hostlerAct.label
         : this.action
@@ -6756,6 +6967,7 @@ export class Game {
         : null,
       doors: this.doorBoard(),
       yard: this.yardBoard(),
+      osha: this.osha,
       perf: {
         fps: Math.round(this.fpsEma),
         drawCalls: this.lastDrawCalls,

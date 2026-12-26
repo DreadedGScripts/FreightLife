@@ -1528,28 +1528,44 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     }
     torsoIn.add(box(torsoW + 0.03, 0.07, torsoD + 0.04, hoodieMat, 0, 0.84, 0));
   }
-  // hi-vis vest: front panels, back panel, side wraps, reflective bands
+  // hi-vis vest sized to the body: heavy builds get a deeper front
+  // that wraps the belly (no clipping through, no floating shell),
+  // side wraps reach front-to-back, bands follow the same outline
+  const belly = heavy ? 0.145 : 0; // extra front depth over the belly
+  const vestFrontZ = -torsoD / 2 - 0.014 - belly;
+  const vestBackZ = torsoD / 2 + 0.03;
+  const vestDepth = vestBackZ - vestFrontZ;
+  const vestMidZ = (vestFrontZ + vestBackZ) / 2;
   for (const s of [-1, 1]) {
-    torsoIn.add(rbox(torsoW * 0.46, 0.6, 0.035, vestMat,
-      s * torsoW * 0.26, 1.14, -torsoD / 2 - 0.014, 0.015));
-    torsoIn.add(rbox(0.035, 0.58, torsoD * 0.94, vestMat,
-      s * (torsoW / 2 + 0.01), 1.14, 0, 0.012));
+    const panel = rbox(torsoW * 0.47, 0.62, 0.035, vestMat,
+      s * torsoW * 0.255, 1.14, vestFrontZ, 0.015);
+    if (heavy) panel.rotation.x = 0.1; // drapes over the belly curve
+    torsoIn.add(panel);
+    torsoIn.add(rbox(0.035, 0.6, vestDepth * 0.98, vestMat,
+      s * (torsoW / 2 + 0.012), 1.14, vestMidZ, 0.012));
     torsoIn.add(box(torsoW * 0.3, 0.12, 0.02, vestMat,
-      s * torsoW * 0.26, 1.02, -torsoD / 2 - 0.038)); // pocket
+      s * torsoW * 0.26, 1.02, vestFrontZ - 0.024)); // pocket
     if (opts.worn) {
-      // patched, stained vest
       torsoIn.add(box(torsoW * 0.24, 0.14, 0.012, mat(0x6e5638, 0.98),
-        s * torsoW * 0.3, 1.28, -torsoD / 2 - 0.04));
+        s * torsoW * 0.3, 1.28, vestFrontZ - 0.026));
     }
   }
-  torsoIn.add(rbox(torsoW * 0.97, 0.6, 0.035, vestMat, 0, 1.14, torsoD / 2 + 0.03, 0.015));
+  torsoIn.add(rbox(torsoW * 0.97, 0.62, 0.035, vestMat, 0, 1.14, vestBackZ, 0.015));
   for (const y of [0.98, 1.28]) {
-    torsoIn.add(box(torsoW + 0.05, 0.055, torsoD + 0.085, MAT.chrome, 0, y, 0));
+    // reflective band as four strips hugging the vest outline
+    const bandBelly = heavy && y < 1.1 ? belly : belly * 0.55;
+    torsoIn.add(box(torsoW + 0.04, 0.055, 0.02, MAT.chrome,
+      0, y, -torsoD / 2 - 0.03 - bandBelly));
+    torsoIn.add(box(torsoW + 0.04, 0.055, 0.02, MAT.chrome, 0, y, vestBackZ + 0.012));
+    for (const s of [-1, 1]) {
+      torsoIn.add(box(0.02, 0.055, vestDepth + 0.02, MAT.chrome,
+        s * (torsoW / 2 + 0.02), y, vestMidZ));
+    }
   }
-  torsoIn.add(box(0.025, 0.58, 0.02, MAT.darkSteel, 0, 1.14, -torsoD / 2 - 0.04));
+  torsoIn.add(box(0.025, 0.6, 0.02, MAT.darkSteel, 0, 1.14, vestFrontZ - 0.026));
   if (opts.badge) {
-    torsoIn.add(rbox(0.09, 0.13, 0.015, MAT.whitePaint, torsoW * 0.28, 1.3, -torsoD / 2 - 0.045, 0.008));
-    torsoIn.add(box(0.07, 0.035, 0.008, MAT.purplePaint, torsoW * 0.28, 1.345, -torsoD / 2 - 0.055));
+    torsoIn.add(rbox(0.09, 0.13, 0.015, MAT.whitePaint, torsoW * 0.28, 1.3, vestFrontZ - 0.03, 0.008));
+    torsoIn.add(box(0.07, 0.035, 0.008, MAT.purplePaint, torsoW * 0.28, 1.345, vestFrontZ - 0.04));
     torsoIn.add(rodBetween(
       new THREE.Vector3(0.05, 1.46, -torsoD / 2 - 0.02),
       new THREE.Vector3(torsoW * 0.28, 1.38, -torsoD / 2 - 0.04),
