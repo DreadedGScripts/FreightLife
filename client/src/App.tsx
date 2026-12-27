@@ -4,7 +4,10 @@ import { useSpaceViewer } from "@hatch/space-sdk/client";
 import { api } from "./api";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
-import { Game, DEFAULT_BINDS, type HudState, type Keybinds } from "./game/engine";
+import {
+  Game, DEFAULT_BINDS, RADIO_STATIONS,
+  type HudState, type Keybinds,
+} from "./game/engine";
 
 const FIELDS = actionFields<typeof Actions>();
 import { BARK_CLIPS } from "./game/barks";
@@ -60,7 +63,7 @@ function ControlsList({ binds, compact }: { binds: Keybinds; compact?: boolean }
       <ControlItem keys={["LMB", "WHEEL"]} label="Hold left + wheel: lift ↑ / lower ↓" />
       <ControlItem keys={[up(binds.tiltBack)]} label="Tilt back" />
       <ControlItem keys={[up(binds.tiltFwd)]} label="Tilt forward" />
-      <ControlItem keys={["RMB", "WHEEL"]} label="Right-drag: camera angle · hold right + wheel: tilt" />
+      <ControlItem keys={["RMB", "WHEEL"]} label="Drag: look around / orbit camera · hold right + wheel: tilt" />
       <ControlItem keys={[up(binds.sideLeft)]} label="Side shift left" />
       <ControlItem keys={[up(binds.sideRight)]} label="Side shift right" />
       <ControlItem keys={[up(binds.mount)]} label="Get off / on lift" />
@@ -74,8 +77,36 @@ function ControlsList({ binds, compact }: { binds: Keybinds; compact?: boolean }
       <ControlItem keys={["SPACE"]} label="Hostler: couple / glad hands / uncouple" />
       <ControlItem keys={[up(binds.mount)]} label="Hostler: get out / in cab" />
       <span className="text-[11px] font-semibold text-white/70">
-        Drag = orbit camera · scroll / pinch = zoom · hold LMB/RMB + wheel = lift / tilt
+        Mouse always controls the camera on the lift: drag = look/orbit · wheel = zoom · hold LMB/RMB + wheel = lift / tilt
       </span>
+    </div>
+  );
+}
+
+/** One compact settings row: label + one-line why + ON/OFF switch. */
+function SettingToggle({
+  label, desc, on, onToggle,
+}: {
+  label: string; desc: string; on: boolean; onToggle: () => void;
+}) {
+  return (
+    <div className="flex items-center gap-3 bg-white/5 px-3 py-2">
+      <div className="min-w-0 flex-1">
+        <div className="text-[13px] font-bold text-white">{label}</div>
+        <div className="text-[11.5px] leading-snug text-[var(--dim)]">{desc}</div>
+      </div>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={on}
+        aria-label={`${label}: ${on ? "on" : "off"}`}
+        onClick={onToggle}
+        className={`plate-sm shrink-0 px-3 py-1.5 text-[12px] font-extrabold ${
+          on ? "bg-emerald-800 text-emerald-100" : "bg-white/10 text-white/70"
+        }`}
+      >
+        {on ? "✓ ON" : "OFF"}
+      </button>
     </div>
   );
 }
@@ -104,31 +135,26 @@ export function App() {
   const queryClient = useQueryClient();
   const viewer = useSpaceViewer();
   const [hud, setHud] = useState<HudState | null>(null);
-  // DG-Scripts splash -> loading -> menu
-  const [boot, setBoot] = useState<"splash" | "loading" | "done">("splash");
+  // One boot screen: DG-Scripts presents FreightLife while it loads.
+  const [boot, setBoot] = useState<"loading" | "done">("loading");
   const [loadPct, setLoadPct] = useState(0);
   useEffect(() => {
-    if (boot === "splash") {
-      const t = setTimeout(() => setBoot("loading"), 2300);
-      return () => clearTimeout(t);
-    }
-    if (boot === "loading") {
-      const iv = setInterval(() => {
-        setLoadPct((v) => {
-          const next = v + 4 + Math.random() * 9;
-          if (next >= 100) {
-            clearInterval(iv);
-            setTimeout(() => setBoot("done"), 250);
-            return 100;
-          }
-          return next;
-        });
-      }, 110);
-      return () => clearInterval(iv);
-    }
+    if (boot !== "loading") return;
+    const iv = setInterval(() => {
+      setLoadPct((v) => {
+        const next = v + 7 + Math.random() * 11;
+        if (next >= 100) {
+          clearInterval(iv);
+          setTimeout(() => setBoot("done"), 200);
+          return 100;
+        }
+        return next;
+      });
+    }, 100);
+    return () => clearInterval(iv);
   }, [boot]);
   const [name, setName] = useState("");
-  const [inspection, setInspection] = useState([false, false, false, false]);
+  const [menuTab, setMenuTab] = useState<"play" | "coop" | "settings">("play");
   const [muted, setMuted] = useState(false);
   // v2 keys: the old voice's saved off/low settings must not silently
   // carry over — Brendon's new AI voice defaults ON at full volume.
@@ -154,7 +180,7 @@ export function App() {
     try { return localStorage.getItem("forklift-auto-fp") !== "off"; }
     catch { return true; }
   });
-  const [mastGhost, setMastGhost] = useState(() => {
+  const [ghostLift, setGhostLift] = useState(() => {
     try { return localStorage.getItem("forklift-mast-ghost") !== "off"; }
     catch { return true; }
   });
@@ -175,9 +201,25 @@ export function App() {
   const [character, setCharacter] = useState(() => {
     try {
       const c = localStorage.getItem("forklift-character");
-      return c && ["noah", "bryant", "marcus", "brendon", "david"].includes(c)
-        ? c : "noah";
-    } catch { return "noah"; }
+      return c && ["david", "noah", "bryant", "marcus", "brendon", "brock", "jeremy"].includes(c)
+        ? c : "david";
+    } catch { return "david"; }
+  });
+  // live dock radio (boombox at the center dock stand)
+  const [radioStation, setRadioStation] = useState(() => {
+    try {
+      const s = localStorage.getItem("forklift-radio-station-v5");
+      // menu/start station is Paradise Rock (David), 15% volume
+      return s && RADIO_STATIONS.some((st) => st.id === s) || s === "off" ? s : "paradise-rock";
+    } catch { return "paradise-rock"; }
+  });
+  const [radioVol, setRadioVol] = useState(() => {
+    try {
+      const raw = localStorage.getItem("forklift-radio-vol-v4");
+      const v = raw === null ? NaN : Number(raw);
+      // starts at 15% (David: sounds better) — boombox across the dock
+      return Number.isFinite(v) && v >= 0 ? Math.min(1, v) : 0.15;
+    } catch { return 0.15; }
   });
   const [role, setRole] = useState("dock");
   const [vest, setVest] = useState(() => {
@@ -186,8 +228,9 @@ export function App() {
       return Number.isInteger(v) && v >= 0 && v < 6 ? v : 0;
     } catch { return 0; }
   });
-  const characterLabel =
-    character[0]?.toUpperCase() + character.slice(1);
+  const characterLabel = character === "brock" ? "Driver Brock"
+    : character === "jeremy" ? "Driver Jeremy"
+    : character[0]?.toUpperCase() + character.slice(1);
   const characterRef = useRef(character);
   const vestRef = useRef(vest);
   characterRef.current = character;
@@ -206,6 +249,9 @@ export function App() {
   const roomStartedRef = useRef(0);
   const roomEndedRef = useRef("");
   const doorSigRef = useRef(new Map<number, string>());
+  const stationEventRef = useRef(0);
+  const applyingStationRef = useRef(false);
+  const authorityRef = useRef(false);
   roomCodeRef.current = roomCode;
   myPlayerIdRef.current = myPlayerId;
   roleRef.current = role;
@@ -255,6 +301,12 @@ export function App() {
     }
     const el = ensureVoiceEl();
     el.pause();
+    // natural speed/pitch for everyone (David: Brendon's voices
+    // were all messed up — the slowed pitch-dropped playback was
+    // the culprit; clips play exactly as recorded now)
+    el.playbackRate = 1;
+    (el as HTMLAudioElement & { preservesPitch?: boolean })
+      .preservesPitch = true;
     el.src = clip;
     el.volume = Math.max(0.05, voiceVolRef.current);
     el.currentTime = 0;
@@ -311,6 +363,7 @@ export function App() {
   const shift = useQuery({
     queryKey: ["shift"],
     queryFn: () => api.getShift({}),
+    refetchInterval: () => (roomCode ? false : 500), // room poll covers it in a room
   });
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["shift"] });
   const completeLoad = useMutation({
@@ -340,7 +393,7 @@ export function App() {
     queryKey: ["room", roomCode],
     queryFn: () => api.getRoom({ code: roomCode }),
     enabled: roomCode.length >= 4,
-    refetchInterval: 700,
+    refetchInterval: 220, // ~4.5x/sec room state; engine extrapolates between polls
   });
   const roomName = () =>
     (nameRef.current || characterRef.current).slice(0, 24);
@@ -479,24 +532,27 @@ export function App() {
         setLocalTeam((n) => n + 1);
         completeLoadRef.current();
       },
-      onPalletState: (key, state, x, z, heading, dest, scanned) => {
+      onPalletState: (key, state, x, z, heading, dest, scanned, props) => {
         const code = roomCodeRef.current;
         if (!code) return;
         const send = () => api.updateRoomPallet({
           code, clientId: clientIdRef.current, palletKey: key,
-          state, x, z, heading, dest, scanned,
+          state, x, z, heading, dest, scanned, ...props,
         }).catch(() => {});
         if (state === "carried") {
+          // only publish the pick if we actually won the claim —
+          // otherwise we'd steal a teammate's pallet on their screen
           void api.claimPallet({
             code, clientId: clientIdRef.current, palletKey: key,
-          }).then(send).catch(() => {});
+          }).then((r) => { if (r.ok) void send(); }).catch(() => {});
         } else void send();
       },
-      onDoorState: (num, lock, bars, board, strapped, status) => {
+      onDoorState: (num, lock, bars, board, strapped, status, barsJson) => {
         const code = roomCodeRef.current;
         if (!code) return;
         void api.updateRoomDoor({
           code, doorNum: num, lock, bars, board, strapped, status,
+          barsJson,
         }).catch(() => {});
       },
       onRadio: (text) => {
@@ -504,7 +560,9 @@ export function App() {
         if (!code) return;
         void api.roomEvent({
           code, clientId: clientIdRef.current,
-          name: nameRef.current || "Noah",
+          name: nameRef.current ||
+            characterRef.current[0]?.toUpperCase() +
+              characterRef.current.slice(1),
           kind: "radio", text,
         }).catch(() => {});
       },
@@ -515,21 +573,44 @@ export function App() {
       onJon: (clipId) => {
         playVoiceRef.current(clipId, "Jon");
       },
+      onMusicStation: (stationId, changedAt, remote) => {
+        setRadioStation(stationId);
+        try { localStorage.setItem("forklift-radio-station-v5", stationId); } catch { /* noop */ }
+        // the boombox + semi dash radio are shared: whoever changes
+        // it, everyone hears the same station (newest change wins;
+        // world-state sync also converges late joiners)
+        if (roomCodeRef.current && !remote &&
+            !applyingStationRef.current) {
+          void api.roomEvent({
+            code: roomCodeRef.current, clientId: clientIdRef.current,
+            name: nameRef.current, kind: "station",
+            text: `${stationId}@${changedAt}`,
+          }).catch(() => {});
+        }
+      },
     });
     game.setKeybinds(loadBinds());
     game.setCharacter(characterRef.current, vestRef.current);
+    game.setRadioVolume(radioVol);
+    // initial saved station, stamped 0 so a crew station overrides it
+    game.setRadioStation(radioStation, 0, true);
     try {
       game.setAutoFirstPerson(localStorage.getItem("forklift-auto-fp") !== "off");
-      game.setMastGhost(localStorage.getItem("forklift-mast-ghost") !== "off");
+      game.setGhostLift(localStorage.getItem("forklift-mast-ghost") !== "off");
       game.setForkHighlights(localStorage.getItem("forklift-fork-highlights") !== "off");
       game.setReverseLook(localStorage.getItem("forklift-reverse-look") !== "off");
       game.setOsha(localStorage.getItem("forklift-osha") !== "off");
     } catch {
-      game.setAutoFirstPerson(true); game.setMastGhost(true);
+      game.setAutoFirstPerson(true); game.setGhostLift(true);
       game.setReverseLook(true);
     }
     gameRef.current = game;
+    const unlockOnce = () => game.unlockAudio();
+    window.addEventListener("pointerdown", unlockOnce);
+    window.addEventListener("keydown", unlockOnce);
     return () => {
+      window.removeEventListener("pointerdown", unlockOnce);
+      window.removeEventListener("keydown", unlockOnce);
       game.dispose();
       gameRef.current = null;
     };
@@ -543,7 +624,9 @@ export function App() {
   useEffect(() => {
     if (roomCode) return;
     const players = (shift.data?.players ?? []).filter((p) => !myIds.has(p.id));
-    gameRef.current?.setRemotePlayers(players);
+    gameRef.current?.setRemotePlayers(players.map((p, i) => ({
+      ...p, door: [43, 47, 41, 49][i] ?? 0,
+    })));
   }, [shift.data, myIds, roomCode]);
 
   const isHost = !!room.data && room.data.hostId === myPlayerId && myPlayerId !== "";
@@ -557,19 +640,75 @@ export function App() {
     const others = data.players.filter(
       (p) => p.playerId !== myPlayerId && p.active,
     );
+    const dockCrewAll = data.players.filter((p) => p.role !== "hostler");
     game.setRemotePlayers(others.map((p) => ({
       id: p.playerId, name: p.name, x: p.x, z: p.z,
-      heading: p.heading, forkH: p.forkH,
-      carrying: p.carrying !== "", character: p.character,
+      heading: p.heading, forkH: p.forkH, tilt: p.tilt,
+      sideShift: p.sideShift,
+      carrying: p.carrying !== "", carryingKind: p.carrying,
+      carryingH: p.carryingH, character: p.character,
       vest: p.vest, mode: p.mode,
       emote: Date.now() - p.emoteAt < 6000 ? p.emote : "",
+      // one door + drop-off area per player, by dock-crew slot
+      door: p.role === "hostler" ? 0
+        : [41, 43, 45, 47, 49][dockCrewAll.findIndex(
+            (q) => q.playerId === p.playerId)] ?? 0,
     })));
     // AI dockhands drop out as humans join; AI David only with no human hostler
     game.setAiCount(Math.max(0, 2 - others.length));
     const humanHostler = data.players.some(
       (p) => p.active && p.role === "hostler",
     );
-    game.setAiHostler(!humanHostler);
+    // one authority simulates AI/NPCs/customer/respawns for everyone:
+    // the host if they're on the dock, else the first dock player
+    const activePlayers = data.players.filter((p) => p.active);
+    const hostRow = activePlayers.find((p) => p.playerId === data.hostId);
+    const authorityRow = hostRow && hostRow.role !== "hostler"
+      ? hostRow
+      : activePlayers.find((p) => p.role !== "hostler") ?? hostRow;
+    const iAmAuthority = authorityRow?.playerId === myPlayerId;
+    if (iAmAuthority !== authorityRef.current) {
+      authorityRef.current = iAmAuthority;
+      game.setSyncAuthority(iAmAuthority);
+      // taking over mid-shift: publish the whole dock so everyone
+      // converges on the same freight/doors
+      if (iAmAuthority && data.state === "running") {
+        window.setTimeout(() => gameRef.current?.broadcastWorld(), 400);
+      }
+    }
+    if (iAmAuthority) game.setAiHostler(!humanHostler);
+    // party mode (David): a human hostler fills the crew's doors —
+    // human doors start empty until the hostler spots a van
+    game.setPartyDoors(humanHostler,
+      dockCrewAll.map((_, i) => [41, 43, 45, 47, 49][i] ?? 0)
+        .filter((n) => n !== 0));
+    // anyone playing Brendon -> Damien supervises, Jon's off (all screens)
+    game.setDamienMode(characterRef.current === "brendon" ||
+      data.players.some((p) => p.active && p.character === "brendon"));
+    // Driver Brock selected by anyone -> his AI clocks out
+    game.setBrockSuppressed(
+      data.players.some((p) => p.active && p.character === "brock"),
+      true);
+    // authority world (AI/NPCs/customer) + hostler yard trailers
+    if (authorityRow && authorityRow.playerId !== myPlayerId) {
+      game.applyWorldState(authorityRow.worldState,
+        { npcs: true, yard: !humanHostler, traffic: !humanHostler });
+    }
+    const hostlerRow = activePlayers.find((p) => p.role === "hostler");
+    if (hostlerRow && hostlerRow.playerId !== myPlayerId) {
+      game.applyWorldState(hostlerRow.worldState,
+        { npcs: false, yard: true, traffic: true });
+    }
+    // shared boombox: apply station changes from teammates
+    for (const e of data.events) {
+      if (e.kind !== "station" || e.id <= stationEventRef.current) continue;
+      stationEventRef.current = e.id;
+      if (e.playerId === myPlayerId) continue;
+      applyingStationRef.current = true;
+      const [stationId = "", atRaw = "0"] = e.text.split("@");
+      game.setRadioStation(stationId, Number(atRaw) || 0, true);
+      applyingStationRef.current = false;
+    }
     const owners = new Map(data.pallets.map((p) => [p.palletKey, p]));
     game.setClaimCheck((key) => {
       const p = owners.get(key);
@@ -580,7 +719,7 @@ export function App() {
       if (p.ownerId !== myPlayerId) game.applyRemotePallet(p);
     }
     for (const d of data.doors) {
-      const sig = `${d.lock}|${d.bars}|${d.board}|${d.status}`;
+      const sig = `${d.lock}|${d.bars}|${d.board}|${d.status}|${d.barsJson}`;
       if (doorSigRef.current.get(d.doorNum) !== sig) {
         doorSigRef.current.set(d.doorNum, sig);
         game.applyRemoteDoor(d);
@@ -604,6 +743,10 @@ export function App() {
         spawnSlot: mySlot,
         countdownSecs: Math.max(0, 3.2 - elapsed),
       });
+      if (authorityRef.current) {
+        // publish initial freight + doors exactly as spawned
+        window.setTimeout(() => gameRef.current?.broadcastWorld(), 350);
+      }
     }
     if (data.state === "ended" && roomEndedRef.current !== roomCode + data.startedAtMs) {
       roomEndedRef.current = roomCode + data.startedAtMs;
@@ -629,16 +772,17 @@ export function App() {
         loads: st.loads, flips: st.flips, decks: st.decks,
         straps: st.straps, scans: st.scans,
         hostlerMoves: st.hostlerMoves, brendonHits: st.brendonHits,
-        safety: st.safety,
+        safety: st.safety, worldState: st.worldState,
+        sideShift: st.sideShift, carryingH: st.carryingH,
       }).catch(() => {});
-    }, 650);
+    }, 180); // ~5.5 position updates/sec + client-side extrapolation
     return () => window.clearInterval(id);
   }, [roomCode]);
 
   // publish my position while on shift
   const running = hud?.running ?? false;
   useEffect(() => {
-    if (!running) return;
+    if (!running || roomCode) return; // room sync already publishes us
     const id = window.setInterval(() => {
       const game = gameRef.current;
       if (!game) return;
@@ -649,10 +793,10 @@ export function App() {
         x: s.x, z: s.z, heading: s.heading,
         forkH: s.forkH, carrying: s.carrying, loads: s.loads,
       });
-    }, 850);
+    }, 300);
     return () => window.clearInterval(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [running]);
+  }, [running, roomCode]);
 
   // team goal reached -> end shift (and close the room for everyone)
   useEffect(() => {
@@ -708,7 +852,6 @@ export function App() {
     }
   }, [hud?.toast]);
 
-  const inspectionDone = inspection.every(Boolean);
   const startShift = (mode: "dock" | "hostler" = "dock") => {
     const game = gameRef.current;
     if (!game) return;
@@ -722,7 +865,12 @@ export function App() {
     game.unlockAudio();
     ensureVoiceEl();
     game.setCharacter(character, vest); // any crew member can hostle
+    // solo: this client simulates the whole dock again
+    authorityRef.current = true;
+    game.setSyncAuthority(true);
+    game.setAiCount(2);
     game.setAiHostler(mode !== "hostler");
+    if (!roomCode) game.setPartyDoors(false, []);
     game.startShift({ mode });
   };
 
@@ -738,11 +886,36 @@ export function App() {
     if (barkAudioRef.current) barkAudioRef.current.volume = v;
   };
 
+  // one path for every persisted ON/OFF menu setting
+  const flipSetting = (
+    on: boolean,
+    set: (v: boolean) => void,
+    storageKey: string,
+    apply: (v: boolean) => void,
+  ) => {
+    const next = !on;
+    set(next);
+    try { localStorage.setItem(storageKey, next ? "on" : "off"); } catch { /* noop */ }
+    apply(next);
+  };
+
   const toggleMute = () => {
     const next = !muted;
     setMuted(next);
     gameRef.current?.setMuted(next);
     if (next) barkAudioRef.current?.pause();
+  };
+
+  const changeRadioStation = (id: string) => {
+    setRadioStation(id);
+    try { localStorage.setItem("forklift-radio-station-v5", id); } catch { /* noop */ }
+    gameRef.current?.unlockAudio();
+    gameRef.current?.setRadioStation(id);
+  };
+  const changeRadioVol = (v: number) => {
+    setRadioVol(v);
+    try { localStorage.setItem("forklift-radio-vol-v4", String(v)); } catch { /* noop */ }
+    gameRef.current?.setRadioVolume(v);
   };
 
   const presentNames = useMemo(() => {
@@ -753,15 +926,22 @@ export function App() {
       if (!room.data.players.some((p) => p.active && p.role === "hostler")) {
         names.push("David (AI hostler)");
       }
-      names.push("Brendon", "Chantelle", "Bryant", "Jon");
+      const anyBrendon = character === "brendon" ||
+        room.data.players.some((p) => p.active && p.character === "brendon");
+      if (anyBrendon) names.push("Damien (supervisor)", "Chantelle", "Bryant");
+      else names.push("Brendon", "Chantelle", "Bryant", "Jon");
+      if (!room.data.players.some(
+        (p) => p.active && p.character === "brock")) {
+        names.push("Driver Brock");
+      }
       return names;
     }
-    const names = new Set<string>([`${characterLabel} (you)`, "Marcus (AI)", "Sam (AI)", "David (AI hostler)", "Bryant", "Chantelle", "Brendon", "Jon"]);
+    const names = new Set<string>([`${characterLabel} (you)`, "Marcus (AI)", "Sam (AI)", "David (AI hostler)", "Bryant", "Chantelle", ...(character === "brock" ? [] : ["Driver Brock"]), ...(character === "brendon" ? ["Damien (supervisor)"] : ["Brendon", "Jon"])]);
     for (const p of shift.data?.players ?? []) {
       if (!myIds.has(p.id)) names.add(p.name);
     }
     return [...names];
-  }, [shift.data, myIds, roomCode, room.data, myPlayerId, characterLabel]);
+  }, [shift.data, myIds, roomCode, room.data, myPlayerId, characterLabel, character]);
 
   const phase = !started || (!running && !ended)
     ? "menu"
@@ -811,10 +991,10 @@ export function App() {
                       try { localStorage.setItem("forklift-auto-fp", next ? "on" : "off"); } catch { /* noop */ }
                       gameRef.current?.setAutoFirstPerson(next);
                     }],
-                    ["Ghost mast", mastGhost, () => {
-                      const next = !mastGhost; setMastGhost(next);
+                    ["Ghost lift", ghostLift, () => {
+                      const next = !ghostLift; setGhostLift(next);
                       try { localStorage.setItem("forklift-mast-ghost", next ? "on" : "off"); } catch { /* noop */ }
-                      gameRef.current?.setMastGhost(next);
+                      gameRef.current?.setGhostLift(next);
                     }],
                     ["Sound", !muted, toggleMute],
                   ] as Array<[string, boolean, () => void]>).map(([label, on, fn]) => (
@@ -973,6 +1153,11 @@ export function App() {
             <div className="plate-sm hud-panel panel-in inline-block max-w-full px-2.5 py-2">
               {hudPanel === "doors" && hud && (
                 <div className="flex max-w-xl flex-wrap items-center gap-1.5">
+                  {hud.myDoor > 0 && (
+                    <span className="bg-[#ff6200] px-2 py-1 text-[11px] font-extrabold text-white">
+                      YOUR DOOR {hud.myDoor} · DROP-OFF BOX OUT FRONT
+                    </span>
+                  )}
                   {hud.doors.map((d) => (
                     <span
                       key={d.num}
@@ -1057,7 +1242,9 @@ export function App() {
         )}
 
         {phase === "playing" && hud?.prompt && (
-          <div className="mx-2 mt-1.5 flex justify-center sm:mx-3">
+          // action prompt sits LOW, separate from the green toast
+          // above it (David) — not up in the top HUD stack
+          <div className="pointer-events-none fixed inset-x-0 bottom-28 z-20 flex justify-center px-3 sm:bottom-24">
             <div className="plate-sm flex items-center gap-2 bg-black/80 px-3 py-1 backdrop-blur-sm">
               <span className="text-[12px] font-semibold text-white/85">Press</span>
               <Keycap k={hud.prompt.key} />
@@ -1228,6 +1415,52 @@ export function App() {
         </div>
       )}
 
+      {/* camera / seatbelt / get off / reset camera: right-side
+          rail (David) — out of the middle, thumb-reachable */}
+      {phase === "playing" && hud && (
+        <div className="absolute top-[34%] right-2 z-20 flex w-[7.6rem] flex-col gap-1.5 sm:right-3">
+          <button
+            type="button"
+            aria-label={`Camera: ${hud.camera}. Tap to change camera`}
+            onClick={() => gameRef.current?.toggleCamera()}
+            className="plate-sm bg-black/70 px-2 py-2 text-[11px] leading-tight font-bold text-white backdrop-blur-sm"
+          >
+            🎥 CAMERA [C]
+            <span className="block text-[10px] font-semibold text-amber-300">{hud.camera}</span>
+          </button>
+          {hud.mode === "drive" && hud.gameMode === "dock" && (
+            <button
+              type="button"
+              aria-label={hud.seatbelt ? "Seatbelt on. Tap to unbuckle" : "Seatbelt off. Tap to buckle"}
+              onClick={() => gameRef.current?.toggleSeatbelt()}
+              className={`plate-sm px-2 py-2 text-[11px] font-bold backdrop-blur-sm ${hud.seatbelt ? "bg-emerald-900/80 text-emerald-100" : "bg-red-800/90 text-red-50"}`}
+            >
+              {hud.seatbelt ? "✓ SEATBELT [B]" : "✗ SEATBELT [B]"}
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label={hud.mode === "drive"
+              ? (hud.gameMode === "hostler" ? "Get out of the semi" : "Get off the lift")
+              : (hud.gameMode === "hostler" ? "Get back in the semi" : "Get back on the lift")}
+            onClick={() => gameRef.current?.toggleMount()}
+            className="plate-sm bg-[#4d148c]/85 px-2 py-2 text-[11px] font-bold text-white backdrop-blur-sm"
+          >
+            {hud.mode === "drive"
+              ? `🚶 GET OFF [${binds.mount.toUpperCase()}]`
+              : `🚜 GET ON [${binds.mount.toUpperCase()}]`}
+          </button>
+          <button
+            type="button"
+            aria-label="Reset camera view"
+            onClick={() => gameRef.current?.resetCamera()}
+            className="plate-sm bg-black/70 px-2 py-2 text-[11px] font-bold text-white backdrop-blur-sm"
+          >
+            ⟲ RESET CAM [V]
+          </button>
+        </div>
+      )}
+
       {/* ---------- touch / mouse controls ---------- */}
       {phase === "playing" && hud && (
         <div className="pb-safe absolute inset-x-0 bottom-0 z-20">
@@ -1263,6 +1496,62 @@ export function App() {
               >
                 +<span className="text-[9px] font-bold tracking-wider">{binds.liftUp.toUpperCase()} RAISE</span>
               </button>
+            </div>
+          )}
+          {/* dock radio: station switcher at the center dock stand */}
+          {hud.radio.nearStand && (
+            <div className="mb-2 flex justify-center px-3">
+              <div className="plate hud-panel panel-in px-3 py-2">
+                <div className="font-cond text-center text-[11px] font-bold tracking-[0.18em] text-orange-400">
+                  📻 DOCK RADIO — {hud.radio.station === "off"
+                    ? "OFF"
+                    : `${hud.radio.label.toUpperCase()} · LIVE`}
+                </div>
+                <div className="mt-1.5 flex max-w-[92vw] flex-wrap justify-center gap-1.5">
+                  {RADIO_STATIONS.map((s) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      aria-label={`Radio station ${s.genre}: ${s.label}`}
+                      aria-pressed={hud.radio.station === s.id}
+                      onClick={() => changeRadioStation(s.id)}
+                      className={`plate-sm px-3 py-2 text-[13px] font-extrabold ${
+                        hud.radio.station === s.id
+                          ? "bg-[#ff6200] text-white"
+                          : "bg-white/10 text-white"
+                      }`}
+                    >
+                      {s.genre.toUpperCase()}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    aria-label="Radio off"
+                    aria-pressed={hud.radio.station === "off"}
+                    onClick={() => changeRadioStation("off")}
+                    className={`plate-sm px-3 py-2 text-[13px] font-extrabold ${
+                      hud.radio.station === "off"
+                        ? "bg-[#ff6200] text-white"
+                        : "bg-white/10 text-white"
+                    }`}
+                  >
+                    OFF
+                  </button>
+                </div>
+                <label className="mt-2 flex items-center justify-center gap-2 text-[12px] font-semibold text-white/85">
+                  🔊 Volume
+                  <input
+                    type="range"
+                    aria-label="Dock radio volume"
+                    min={0}
+                    max={100}
+                    value={Math.round(radioVol * 100)}
+                    onChange={(e) => changeRadioVol(Number(e.target.value) / 100)}
+                    className="w-36 accent-[#ff6200]"
+                  />
+                  <span className="tnum w-9">{Math.round(radioVol * 100)}%</span>
+                </label>
+              </div>
             </div>
           )}
           {/* contextual action */}
@@ -1345,44 +1634,6 @@ export function App() {
               </div>
             </div>
 
-            {/* middle toggles */}
-            <div className="mb-1 hidden flex-col gap-2 min-[560px]:flex">
-              <button
-                type="button"
-                aria-label={`Camera: ${hud.camera}. Tap to change camera`}
-                onClick={() => gameRef.current?.toggleCamera()}
-                className="plate-sm bg-black/70 px-3 py-2 text-xs font-bold text-white backdrop-blur-sm"
-              >
-                🎥 CAMERA [C]: {hud.camera}
-              </button>
-              {hud.mode === "drive" && (
-                <button
-                  type="button"
-                  aria-label={hud.seatbelt ? "Seatbelt on. Tap to unbuckle" : "Seatbelt off. Tap to buckle"}
-                  onClick={() => gameRef.current?.toggleSeatbelt()}
-                  className={`plate-sm px-3 py-2 text-xs font-bold backdrop-blur-sm ${hud.seatbelt ? "bg-emerald-900/80 text-emerald-100" : "bg-red-800/90 text-red-50"}`}
-                >
-                  {hud.seatbelt ? "✓ SEATBELT [B]" : "✗ SEATBELT [B]"}
-                </button>
-              )}
-              <button
-                type="button"
-                aria-label={hud.mode === "drive" ? "Get off the lift" : "Get back on the lift"}
-                onClick={() => gameRef.current?.toggleMount()}
-                className="plate-sm bg-[#4d148c]/85 px-3 py-2 text-xs font-bold text-white backdrop-blur-sm"
-              >
-                {hud.mode === "drive" ? `🚶 GET OFF [${binds.mount.toUpperCase()}]` : `🚜 GET ON [${binds.mount.toUpperCase()}]`}
-              </button>
-              <button
-                type="button"
-                aria-label="Reset camera view"
-                onClick={() => gameRef.current?.resetCamera()}
-                className="plate-sm bg-black/70 px-3 py-2 text-xs font-bold text-white backdrop-blur-sm"
-              >
-                ⟲ RESET CAMERA [V]
-              </button>
-            </div>
-
             {/* hydraulics + drive */}
             <div className="flex items-end gap-2">
               {hud.mode === "drive" && (
@@ -1440,627 +1691,566 @@ export function App() {
               </div>
             </div>
           </div>
-          {/* phone-only toggles row */}
-          <div className="flex justify-center gap-2 pb-1 min-[560px]:hidden">
-            <button
-              type="button"
-              aria-label={`Camera: ${hud.camera}. Tap to change camera`}
-              onClick={() => gameRef.current?.toggleCamera()}
-              className="plate-sm bg-black/60 px-3 py-1.5 text-[11px] font-bold text-white"
-            >
-              🎥 CAMERA [C]: {hud.camera}
-            </button>
-            {hud.mode === "drive" && (
-              <button
-                type="button"
-                aria-label={hud.seatbelt ? "Seatbelt on. Tap to unbuckle" : "Seatbelt off. Tap to buckle"}
-                onClick={() => gameRef.current?.toggleSeatbelt()}
-                className={`plate-sm px-3 py-1.5 text-[11px] font-bold ${hud.seatbelt ? "bg-emerald-900/80 text-emerald-100" : "bg-red-800/90 text-red-50"}`}
-              >
-                {hud.seatbelt ? "✓ SEATBELT [B]" : "✗ SEATBELT [B]"}
-              </button>
-            )}
-            <button
-              type="button"
-              aria-label={hud.mode === "drive" ? "Get off the lift" : "Get back on the lift"}
-              onClick={() => gameRef.current?.toggleMount()}
-              className="plate-sm bg-[#4d148c]/85 px-3 py-1.5 text-[11px] font-bold text-white"
-            >
-              {hud.mode === "drive" ? `🚶 GET OFF [${binds.mount.toUpperCase()}]` : `🚜 GET ON [${binds.mount.toUpperCase()}]`}
-            </button>
-            <button
-              type="button"
-              aria-label="Reset camera view"
-              onClick={() => gameRef.current?.resetCamera()}
-              className="plate-sm bg-black/60 px-3 py-1.5 text-[11px] font-bold text-white"
-            >
-              ⟲ RESET CAM [V]
-            </button>
-          </div>
         </div>
       )}
 
-      {/* ---------- menu ---------- */}
+      {/* ---------- boot / loading: one screen, fits any resolution ---------- */}
       {boot !== "done" && (
         <button
           type="button"
-          aria-label={boot === "splash" ? "Skip DG-Scripts splash" : "Skip loading"}
-          onClick={() => setBoot(boot === "splash" ? "loading" : "done")}
-          className="absolute inset-0 z-50 flex flex-col items-center justify-center bg-[#0b0c10]/96 px-6 text-center"
+          aria-label="Skip loading"
+          onClick={() => setBoot("done")}
+          className="boot-door absolute inset-0 z-50 flex flex-col items-center justify-center px-4 py-6 text-center"
         >
-          {boot === "splash" ? (
-            <>
-              <div className="hazard h-2.5 w-56" />
-              <div className="fl-logo-in font-cond mt-5 text-6xl font-extrabold text-white sm:text-7xl">
-                DG<span className="text-[#ff6200]">-</span>SCRIPTS
+          <div className="w-full max-w-[34rem]">
+            <div className="hazard mx-auto h-2 w-[min(70vw,18rem)]" />
+            <div className="font-cond mt-5 text-[clamp(0.7rem,2.6vw,0.85rem)] font-bold tracking-[0.45em] text-[#b78bff]">
+              DG-SCRIPTS PRESENTS
+            </div>
+            <div className="fl-logo-in font-cond mt-1 text-[clamp(2.6rem,11.5vw,6rem)] whitespace-nowrap leading-[0.95] font-extrabold tracking-wide text-white">
+              FREIGHT<span className="text-[#ff6200]">LIFE</span>
+            </div>
+            <p className="mx-auto mt-2 max-w-[26rem] text-[clamp(0.8rem,3vw,0.95rem)] text-white/70">
+              Team cross-dock shift — break the inbound, run the
+              dimensioner, load the outbound before cutoff.
+            </p>
+            <div className="mx-auto mt-7 w-full max-w-[26rem]">
+              <div className="relative h-3.5 overflow-hidden border border-white/25 bg-white/10">
+                <div
+                  className="h-full bg-gradient-to-r from-[#4d148c] to-[#ff6200] transition-all duration-150"
+                  style={{ width: `${loadPct}%` }}
+                />
+                <div className="fl-sweep absolute top-0 h-full w-10 bg-white/40" />
               </div>
-              <div className="font-cond mt-2 text-sm font-semibold tracking-[0.4em] text-[#b78bff]">
-                FREIGHTLIFE
-              </div>
-              <div className="hazard mt-5 h-2.5 w-56" />
-              <div className="fl-blink mt-8 text-[11px] font-bold tracking-[0.25em] text-white/60">
-                TAP TO SKIP
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="font-cond text-4xl font-extrabold text-white">
-                FREIGHT<span className="text-[#ff6200]">LIFE</span>
-              </div>
-              <div className="mt-6 w-full max-w-sm">
-                <div className="relative h-4 overflow-hidden border border-white/25 bg-white/10">
-                  <div
-                    className="h-full bg-gradient-to-r from-[#4d148c] to-[#ff6200] transition-all duration-150"
-                    style={{ width: `${loadPct}%` }}
-                  />
-                  <div className="fl-sweep absolute top-0 h-full w-10 bg-white/40" />
-                </div>
-                <div className="font-cond tnum mt-2 text-lg font-bold text-amber-300">
-                  {Math.floor(loadPct)}% — {loadPct < 35
+              <div className="font-cond tnum mt-2 flex items-baseline justify-between text-[clamp(0.95rem,3.6vw,1.15rem)] font-bold">
+                <span className="text-white/85">
+                  {loadPct < 35
                     ? "Spotting trailers…"
                     : loadPct < 65
                       ? "Warming up the dimensioner…"
                       : loadPct < 90
                         ? "Brendon is clocking in…"
                         : "Crew at the wall…"}
-                </div>
-                <p className="mt-3 text-[13px] text-white/70">
-                  {loadPct < 50
-                    ? "Dock tip: tap a skid to nudge it square — only a hard ram dumps freight."
-                    : "Dock tip: side-shift the carriage to place tight without re-spotting the truck."}
-                </p>
+                </span>
+                <span className="text-amber-300">{Math.floor(loadPct)}%</span>
               </div>
-            </>
-          )}
+              <p className="mt-3 text-[12.5px] leading-snug text-white/55">
+                Dock tip: tap the lift key to inch the forks — hold to
+                travel. Small taps make smooth pickups and set-downs.
+              </p>
+            </div>
+            <div className="hazard mx-auto mt-7 h-2 w-[min(70vw,18rem)]" />
+            <div className="fl-blink mt-4 text-[11px] font-bold tracking-[0.25em] text-white/50">
+              TAP TO SKIP
+            </div>
+          </div>
         </button>
       )}
+
+      {/* ---------- menu: compact tabbed panel. Bottom sheet on phones,
+          docked left on wide screens so the character preview beside
+          the lift stays visible; content scrolls inside the panel,
+          never the page, at any resolution. ---------- */}
       {phase === "menu" && boot === "done" && (
-        <div className="pb-safe absolute inset-x-0 bottom-0 z-30 flex justify-center px-2 pb-2 sm:px-4 sm:pb-4">
-          <div className="plate fl-door-glow rise-in w-full max-w-2xl bg-[#14161c]/92 shadow-[0_18px_50px_rgba(0,0,0,0.65)] backdrop-blur-md">
-            <div className="hazard h-2.5" />
-            <div className="relative h-1 overflow-hidden bg-[#4d148c]">
-              <div className="fl-sweep absolute top-0 h-full w-16 bg-gradient-to-r from-transparent via-[#ff6200] to-transparent" />
-            </div>
-            <div className="max-h-[86dvh] overflow-y-auto px-4 py-3 sm:px-6 sm:py-4">
-              <div className="font-cond text-[11px] font-bold tracking-[0.35em] text-[#b78bff]">
-                DG-SCRIPTS PRESENTS
-              </div>
-              <h1 className="font-cond text-5xl leading-none font-extrabold tracking-wide text-white sm:text-6xl">
-                FREIGHT<span className="text-[#ff6200]">LIFE</span>
-              </h1>
-              <div className="mt-3 border border-[#ff6200]/40 bg-white/5 px-3 py-2.5">
-                <div className="font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
-                  CHOOSE YOUR CHARACTER — SOLO + CO-OP
+        <div className="pt-safe pb-safe absolute inset-0 z-30">
+          <div className="flex h-full items-end justify-center p-2 sm:items-center sm:p-4 lg:justify-start lg:p-6">
+            <div className="plate fl-door-glow rise-in flex max-h-full w-full max-w-[36rem] flex-col bg-[#14161c]/97 shadow-[0_18px_50px_rgba(0,0,0,0.65)] lg:max-w-[31rem]">
+              <div className="hazard h-2 shrink-0" />
+              <div className="shrink-0 px-4 pt-3 sm:px-5">
+                <div className="flex items-baseline justify-between gap-3">
+                  <div className="font-cond text-[10px] font-bold tracking-[0.35em] text-[#b78bff]">
+                    DG-SCRIPTS
+                  </div>
+                  <div className="text-[11px] font-semibold text-[var(--dim)]">
+                    Drag the scene to spin {characterLabel}
+                  </div>
                 </div>
-                <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                  <span className="text-[11px] font-bold text-white/80">CHARACTER</span>
+                <h1 className="font-cond text-[clamp(2.4rem,9vw,3.6rem)] leading-none font-extrabold tracking-wide text-white">
+                  FREIGHT<span className="text-[#ff6200]">LIFE</span>
+                </h1>
+                <div
+                  className="mt-3 flex gap-1"
+                  role="tablist"
+                  aria-label="Menu sections"
+                >
                   {([
-                    ["noah", "Noah"], ["bryant", "Bryant"], ["marcus", "Marcus"],
-                    ["brendon", "Brendon"], ["david", "David"],
+                    ["play", "PLAY"],
+                    ["coop", roomCode ? `CO-OP · ${roomCode}` : "CO-OP"],
+                    ["settings", "SETTINGS"],
                   ] as const).map(([id, label]) => (
                     <button
                       key={id}
                       type="button"
-                      aria-label={`Play as ${label}`}
-                      onClick={() => {
-                        setCharacter(id);
-                        try { localStorage.setItem("forklift-character", id); } catch { /* noop */ }
-                        gameRef.current?.setCharacter(id, vest);
-                        pushLobby(id, role, vest, ready);
-                      }}
-                      className={`px-2.5 py-1.5 text-[12px] font-bold ${character === id ? "bg-[#ff6200] text-white" : "bg-white/8 text-white"}`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                  <span className="ml-1 flex items-center gap-1" aria-label="Vest colour">
-                    {["#d7e021", "#ff6200", "#2ecc71", "#38b6ff", "#ff5fa2", "#f5c518"].map((c, i) => (
-                      <button
-                        key={c}
-                        type="button"
-                        aria-label={`Vest colour ${i + 1}`}
-                        onClick={() => {
-                          setVest(i);
-                          try { localStorage.setItem("forklift-vest", String(i)); } catch { /* noop */ }
-                          gameRef.current?.setCharacter(character, i);
-                          pushLobby(character, role, i, ready);
-                        }}
-                        className={`h-6 w-6 rounded-full border-2 ${vest === i ? "border-white" : "border-transparent"}`}
-                        style={{ background: c }}
-                      />
-                    ))}
-                  </span>
-                </div>
-                <p className="mt-1 text-[12px] text-[var(--dim)]">
-                  👀 Previewing <b className="text-white">{characterLabel}</b> —
-                  full body beside the lift, turning slowly; drag the scene
-                  to spin them, vest colours update live. This is who you
-                  play in single player AND co-op, dock or hostler.
-                  (Pick Brendon and Jon runs the dock as supervisor. Chantelle stays manager.)
-                </p>
-              </div>
-
-              <div className="mt-3">
-                <div className="font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
-                  PRE-SHIFT INSPECTION — OSHA 1910.178
-                </div>
-                <div className="mt-1.5 grid grid-cols-2 gap-1.5">
-                  {[
-                    "Forks, chains & mast OK",
-                    "Horn + beacon tested",
-                    "Tires & hydraulics OK",
-                    "Data plate: 5,000 lb",
-                  ].map((label, i) => (
-                    <label
-                      key={label}
-                      className={`flex cursor-pointer items-center gap-2 px-2.5 py-2 text-[13px] font-semibold ${inspection[i] ? "bg-emerald-900/70 text-emerald-100" : "bg-white/8 text-white"}`}
-                    >
-                      <input
-                        type="checkbox"
-                        aria-label={label}
-                        checked={inspection[i] ?? false}
-                        onChange={(e) =>
-                          setInspection((prev) =>
-                            prev.map((v, j) => (j === i ? e.target.checked : v)),
-                          )
-                        }
-                        className="h-5 w-5 shrink-0 accent-emerald-500"
-                      />
-                      {label}
-                    </label>
-                  ))}
-                </div>
-              </div>
-
-              <div className="mt-3 flex gap-2">
-                <input
-                  {...FIELDS.createRoom.name}
-                  aria-label="Your name on the dock"
-                  value={name}
-                  onChange={(e) => setName(e.target.value.slice(0, 24))}
-                  placeholder={characterLabel}
-                  className="min-w-0 flex-1 bg-white/10 px-3 py-3 text-base font-semibold text-white placeholder:text-[var(--dim)] focus:outline-2 focus:outline-[#ff6200]"
-                />
-                <button
-                  type="button"
-                  aria-label={`Start shift as ${characterLabel}`}
-                  disabled={!inspectionDone}
-                  onClick={() => startShift()}
-                  className="plate-sm shrink-0 bg-[#ff6200] px-5 py-3 disabled:cursor-not-allowed disabled:bg-white/15 disabled:text-[var(--dim)]"
-                >
-                  <span className="font-cond text-2xl font-extrabold tracking-wide text-white">
-                    {inspectionDone ? `START AS ${characterLabel.toUpperCase()} ▸` : "INSPECT FIRST"}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  aria-label={`Start solo hostler shift as ${characterLabel}`}
-                  disabled={!inspectionDone}
-                  onClick={() => startShift("hostler")}
-                  className="plate-sm shrink-0 bg-[#4d148c] px-4 py-3 disabled:cursor-not-allowed disabled:bg-white/15 disabled:text-[var(--dim)]"
-                >
-                  <span className="font-cond text-2xl font-extrabold tracking-wide text-white">
-                    🛻 HOSTLER
-                  </span>
-                </button>
-              </div>
-              <p className="mt-1.5 text-[12px] text-[var(--dim)]">
-                Solo hostler job: your chosen crew member in a day-cab
-                semi — dispatch
-                queue from Chantelle, back 53' vans square into doors and
-                yard spots. Real procedure: tug test, crank the gear,
-                glad hands, chocks, seal check. Or take the Hostler role
-                in a co-op room and keep the dock supplied.
-              </p>
-
-              {/* ---------- co-op lobby ---------- */}
-              <div className="mt-3 border border-white/12 bg-white/5 px-3 py-2.5">
-                <div className="font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
-                  CO-OP TEAM SHIFT — REAL MULTIPLAYER
-                </div>
-                <p className="mt-1 text-[12px] text-[var(--dim)]">
-                  Create a room, share the code, friends join from their own
-                  phone/browser. Host starts; joining mid-shift keeps the
-                  team's progress. Humans first — AI Marcus/Sam and AI David
-                  the hostler fill empty roles and drop out as people join.
-                </p>
-                <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                  <span className="text-[11px] font-bold text-white/80">ROLE</span>
-                  {([
-                    ["dock", "🚜 Dock Worker"], ["hostler", "🛻 Hostler"],
-                  ] as const).map(([id, label]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      aria-label={`Role: ${label}`}
-                      onClick={() => {
-                        setRole(id);
-                        pushLobby(character, id, vest, ready);
-                      }}
-                      className={`px-2.5 py-1.5 text-[12px] font-bold ${role === id ? "bg-[#4d148c] text-white" : "bg-white/8 text-white"}`}
+                      role="tab"
+                      aria-selected={menuTab === id}
+                      aria-label={`Menu: ${label}`}
+                      onClick={() => setMenuTab(id)}
+                      className={`font-cond flex-1 px-2 py-2 text-[clamp(1rem,4vw,1.2rem)] font-extrabold tracking-wide ${
+                        menuTab === id
+                          ? "bg-[#ff6200] text-white"
+                          : "bg-white/8 text-white/75"
+                      }`}
                     >
                       {label}
                     </button>
                   ))}
                 </div>
-                {!roomCode ? (
-                  <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                    <label className="flex items-center gap-1 text-[12px] font-semibold text-[var(--dim)]">
-                      Goal
-                      <select
-                        aria-label="Team goal in pallets"
-                        value={goalSel}
-                        onChange={(e) => setGoalSel(Number(e.target.value))}
-                        className="bg-white/10 px-2 py-2 text-white"
-                      >
-                        {[8, 14, 20, 28].map((n) => <option key={n} value={n}>{n} pallets</option>)}
-                      </select>
-                    </label>
-                    <label className="flex items-center gap-1 text-[12px] font-semibold text-[var(--dim)]">
-                      Shift
-                      <select
-                        aria-label="Shift length in minutes"
-                        value={minsSel}
-                        onChange={(e) => setMinsSel(Number(e.target.value))}
-                        className="bg-white/10 px-2 py-2 text-white"
-                      >
-                        {[8, 12, 16, 20].map((n) => <option key={n} value={n}>{n} min</option>)}
-                      </select>
-                    </label>
-                    <button
-                      type="button"
-                      aria-label="Create co-op room"
-                      onClick={createRoom}
-                      className="plate-sm bg-emerald-700 px-4 py-2.5 text-[13px] font-extrabold text-white"
-                    >
-                      CREATE ROOM
-                    </button>
+              </div>
+
+              <div className="min-h-0 overflow-y-auto px-4 py-3 sm:px-5 sm:py-4">
+                {menuTab === "play" && (
+                  <div>
+                    <div className="font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
+                      CHOOSE YOUR CHARACTER
+                    </div>
+                    <div className="mt-1.5 grid grid-cols-4 gap-1.5">
+                      {([
+                        ["david", "David"], ["noah", "Noah"], ["bryant", "Bryant"],
+                        ["marcus", "Marcus"], ["brendon", "Brendon"],
+                        ["brock", "Driver Brock"], ["jeremy", "Driver Jeremy"],
+                      ] as const).map(([id, label]) => (
+                        <button
+                          key={id}
+                          type="button"
+                          aria-label={`Play as ${label}`}
+                          aria-pressed={character === id}
+                          onClick={() => {
+                            setCharacter(id);
+                            try { localStorage.setItem("forklift-character", id); } catch { /* noop */ }
+                            gameRef.current?.setCharacter(id, vest);
+                            pushLobby(id, role, vest, ready);
+                          }}
+                          className={`truncate px-1 py-2.5 text-[13px] font-bold sm:text-sm ${
+                            character === id ? "bg-[#ff6200] text-white" : "bg-white/8 text-white"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                      <span className="flex items-center gap-1.5" aria-label="Vest colour">
+                        <span className="text-[11px] font-bold text-white/80">VEST</span>
+                        {["#d7e021", "#ff6200", "#2ecc71", "#38b6ff", "#ff5fa2", "#f5c518"].map((c, i) => (
+                          <button
+                            key={c}
+                            type="button"
+                            aria-label={`Vest colour ${i + 1}`}
+                            aria-pressed={vest === i}
+                            onClick={() => {
+                              setVest(i);
+                              try { localStorage.setItem("forklift-vest", String(i)); } catch { /* noop */ }
+                              gameRef.current?.setCharacter(character, i);
+                              pushLobby(character, role, i, ready);
+                            }}
+                            className={`h-6 w-6 rounded-full border-2 ${vest === i ? "border-white" : "border-transparent"}`}
+                            style={{ background: c }}
+                          />
+                        ))}
+                      </span>
+                      <span className="text-[11.5px] text-[var(--dim)]">
+                        {character === "brendon"
+                          ? "You run the dock — Damien supervises (one arm smaller than the other, Jon's off), Chantelle manages."
+                          : character === "brock"
+                            ? "Bald, Supreme sweatshirt. Sheesh. (AI Brock clocks out when you play him.)"
+                            : character === "jeremy"
+                              ? "Camo bucket hat, CHILL SO HARD tee, tattoo sleeve, brown boots."
+                              : "Same character solo and co-op, dock or hostler."}
+                      </span>
+                    </div>
+
                     <input
-                      {...FIELDS.joinRoom.code}
-                      aria-label="Room code to join"
-                      value={joinCode}
-                      onChange={(e) => setJoinCode(e.target.value.toUpperCase().slice(0, 8))}
-                      placeholder="CODE"
-                      className="w-24 bg-white/10 px-3 py-2.5 text-center font-mono text-base font-bold tracking-[0.2em] text-white placeholder:text-[var(--dim)]"
+                      {...FIELDS.createRoom.name}
+                      aria-label="Your name on the dock"
+                      value={name}
+                      onChange={(e) => setName(e.target.value.slice(0, 24))}
+                      placeholder={`Name on the dock (default: ${characterLabel})`}
+                      className="mt-3 w-full bg-white/10 px-3 py-2.5 text-base font-semibold text-white placeholder:text-[var(--dim)] focus:outline-2 focus:outline-[#ff6200]"
                     />
                     <button
                       type="button"
-                      aria-label="Join co-op room by code"
-                      onClick={joinRoom}
-                      className="plate-sm bg-sky-700 px-4 py-2.5 text-[13px] font-extrabold text-white"
+                      aria-label={`Start shift as ${characterLabel}`}
+                      onClick={() => startShift()}
+                      className="plate-sm mt-2 w-full bg-[#ff6200] px-5 py-3.5"
                     >
-                      JOIN ROOM
+                      <span className="font-cond text-[clamp(1.25rem,5.6vw,1.8rem)] font-extrabold tracking-wide whitespace-nowrap text-white">
+                        START SHIFT AS {characterLabel.toUpperCase()} ▸
+                      </span>
                     </button>
+                    <button
+                      type="button"
+                      aria-label={`Start solo hostler shift as ${characterLabel}`}
+                      onClick={() => startShift("hostler")}
+                      className="plate-sm mt-2 w-full bg-[#4d148c] px-5 py-3"
+                    >
+                      <span className="font-cond text-[clamp(1rem,4.6vw,1.45rem)] font-extrabold tracking-wide whitespace-nowrap text-white">
+                        SOLO HOSTLER — DAY-CAB SEMI
+                      </span>
+                    </button>
+                    <p className="mt-2 text-[12px] leading-snug text-[var(--dim)]">
+                      Dock: break inbound, dimension every skid, load
+                      your own door (orange drop-off box out front)
+                      before cutoff. Customer freight? Reverse down
+                      the ramp. Hostler: spot 53′
+                      vans square — tug test, gear, glad hands, chocks.
+                      Road semis roll in and hook yard vans, so watch
+                      the lanes. In a co-op party the hostler fills
+                      the crew's doors: empty doors wait for a spotted
+                      van, full doors get pulled. Team game?{" "}
+                      <button
+                        type="button"
+                        aria-label="Open co-op menu"
+                        onClick={() => setMenuTab("coop")}
+                        className="font-bold text-amber-300 underline"
+                      >
+                        Create or join a co-op room
+                      </button>
+                      .
+                    </p>
+                    {(shift.data?.scores.length ?? 0) > 0 && (
+                      <div className="mt-3 border-t border-white/10 pt-2">
+                        <div className="font-cond text-xs font-bold tracking-[0.2em] text-[var(--dim)]">
+                          RECENT SHIFT REPORTS
+                        </div>
+                        <div className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 text-[13px]">
+                          {shift.data?.scores.slice(0, 4).map((s, i) => (
+                            <span key={i} className="text-[var(--dim)]">
+                              <b className="text-white">{s.name}</b> · {s.loads} loads · safety {s.safety} ·{" "}
+                              <b className="text-amber-300">{s.grade}</b>
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
-                ) : (
-                  <div className="mt-2.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[12px] font-semibold text-[var(--dim)]">ROOM CODE</span>
-                      <span className="bg-black/60 px-3 py-1 font-mono text-2xl font-extrabold tracking-[0.3em] text-amber-300">
-                        {roomCode}
-                      </span>
-                      <span className="text-[12px] text-[var(--dim)]">
-                        Share the code — friends join from their own device.
-                        {room?.data?.state === "running" ? " Shift is live!" : " Waiting in lobby."}
-                      </span>
-                      <button
-                        type="button"
-                        aria-label="Leave room"
-                        onClick={() => { setRoomCode(""); setStarted(false); }}
-                        className="bg-white/8 px-2.5 py-1.5 text-[12px] font-bold text-white"
-                      >
-                        Leave
-                      </button>
+                )}
+
+                {menuTab === "coop" && (
+                  <div>
+                    <div className="font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
+                      CO-OP TEAM SHIFT
                     </div>
-                    <div className="mt-2 flex flex-wrap gap-1.5">
-                      {(room?.data?.players ?? []).map((p) => (
-                        <span
-                          key={p.playerId}
-                          className={`px-2.5 py-1.5 text-[12px] font-semibold ${p.active ? "bg-white/10 text-white" : "bg-white/5 text-[var(--dim)]"}`}
+                    <p className="mt-1 text-[12px] leading-snug text-[var(--dim)]">
+                      Create a room, share the code, friends join from
+                      their own phone or browser. Host starts; joining
+                      mid-shift keeps the team's progress. AI crew fills
+                      empty roles and drops out as people join. You're{" "}
+                      <b className="text-white">{characterLabel}</b> — change
+                      character on the Play tab.
+                    </p>
+                    <div className="mt-2.5 grid grid-cols-2 gap-1.5">
+                      {([
+                        ["dock", "Dock Worker"], ["hostler", "Hostler"],
+                      ] as const).map(([id, label]) => (
+                        <button
+                          key={id}
+                          type="button"
+                          aria-label={`Role: ${label}`}
+                          aria-pressed={role === id}
+                          onClick={() => {
+                            setRole(id);
+                            pushLobby(character, id, vest, ready);
+                          }}
+                          className={`px-2.5 py-2.5 text-[13px] font-bold ${
+                            role === id ? "bg-[#4d148c] text-white" : "bg-white/8 text-white"
+                          }`}
                         >
-                          {p.isHost ? "👑 " : ""}{p.name} · {p.character} · {p.role}
-                          {p.ready ? " ✓ ready" : " …"}
-                          {p.playerId === myPlayerId ? " (you)" : ""}
-                        </span>
+                          {label}
+                        </button>
                       ))}
-                      {!room?.data?.players.some((p) => p.role === "hostler" && p.active) && (
-                        <span className="bg-white/5 px-2.5 py-1.5 text-[12px] font-semibold text-[var(--dim)]">
-                          David (AI) · hostler — fills in until a human takes it
-                        </span>
-                      )}
                     </div>
-                    <div className="mt-2 flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        aria-label={ready ? "Not ready" : "Ready up"}
-                        onClick={() => {
-                          const next = !ready;
-                          setReady(next);
-                          pushLobby(character, role, vest, next);
-                        }}
-                        className={`px-3 py-2 text-[12px] font-extrabold ${ready ? "bg-emerald-700 text-white" : "bg-white/10 text-white"}`}
-                      >
-                        {ready ? "✓ READY" : "READY UP"}
-                      </button>
-                      {isHost && room?.data?.state !== "running" && (
+                    {!roomCode ? (
+                      <div className="mt-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--dim)]">
+                            Goal
+                            <select
+                              aria-label="Team goal in pallets"
+                              value={goalSel}
+                              onChange={(e) => setGoalSel(Number(e.target.value))}
+                              className="bg-white/10 px-2 py-2 text-white"
+                            >
+                              {[8, 14, 20, 28].map((n) => <option key={n} value={n}>{n} pallets</option>)}
+                            </select>
+                          </label>
+                          <label className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--dim)]">
+                            Shift
+                            <select
+                              aria-label="Shift length in minutes"
+                              value={minsSel}
+                              onChange={(e) => setMinsSel(Number(e.target.value))}
+                              className="bg-white/10 px-2 py-2 text-white"
+                            >
+                              {[8, 12, 16, 20].map((n) => <option key={n} value={n}>{n} min</option>)}
+                            </select>
+                          </label>
+                        </div>
                         <button
                           type="button"
-                          aria-label="Host: start team shift"
-                          onClick={hostStart}
-                          className="plate-sm bg-[#ff6200] px-4 py-2 text-[13px] font-extrabold text-white"
+                          aria-label="Create co-op room"
+                          onClick={createRoom}
+                          className="plate-sm mt-2 w-full bg-emerald-700 px-4 py-3 text-[14px] font-extrabold text-white"
                         >
-                          HOST: START TEAM SHIFT ▸
+                          CREATE ROOM
                         </button>
-                      )}
-                      {!isHost && room?.data?.state !== "running" && (
-                        <span className="self-center text-[12px] text-[var(--dim)]">
-                          Waiting for the host to start…
-                        </span>
-                      )}
-                    </div>
+                        <div className="mt-2 flex gap-2">
+                          <input
+                            {...FIELDS.joinRoom.code}
+                            aria-label="Room code to join"
+                            value={joinCode}
+                            onChange={(e) => setJoinCode(e.target.value.toUpperCase().slice(0, 8))}
+                            placeholder="CODE"
+                            className="min-w-0 flex-1 bg-white/10 px-3 py-2.5 text-center font-mono text-base font-bold tracking-[0.25em] text-white placeholder:text-[var(--dim)]"
+                          />
+                          <button
+                            type="button"
+                            aria-label="Join co-op room by code"
+                            onClick={joinRoom}
+                            className="plate-sm shrink-0 bg-sky-700 px-5 py-2.5 text-[14px] font-extrabold text-white"
+                          >
+                            JOIN ROOM
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="mt-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[12px] font-semibold text-[var(--dim)]">ROOM CODE</span>
+                          <span className="bg-black/60 px-3 py-1 font-mono text-2xl font-extrabold tracking-[0.3em] text-amber-300">
+                            {roomCode}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label="Leave room"
+                            onClick={() => { setRoomCode(""); setStarted(false); }}
+                            className="bg-white/8 px-2.5 py-1.5 text-[12px] font-bold text-white"
+                          >
+                            Leave
+                          </button>
+                        </div>
+                        <p className="mt-1 text-[12px] text-[var(--dim)]">
+                          Share the code — friends join from their own device.
+                          {room?.data?.state === "running" ? " Shift is live!" : " Waiting in lobby."}
+                        </p>
+                        <div className="mt-2 flex flex-wrap gap-1.5">
+                          {(room?.data?.players ?? []).map((p) => (
+                            <span
+                              key={p.playerId}
+                              className={`px-2.5 py-1.5 text-[12px] font-semibold ${p.active ? "bg-white/10 text-white" : "bg-white/5 text-[var(--dim)]"}`}
+                            >
+                              {p.isHost ? "👑 " : ""}{p.name} · {p.character} · {p.role}
+                              {p.ready ? " ✓ ready" : " …"}
+                              {p.playerId === myPlayerId ? " (you)" : ""}
+                            </span>
+                          ))}
+                          {!room?.data?.players.some((p) => p.role === "hostler" && p.active) && (
+                            <span className="bg-white/5 px-2.5 py-1.5 text-[12px] font-semibold text-[var(--dim)]">
+                              David (AI) · hostler — fills in until a human takes it
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-2.5 flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            aria-label={ready ? "Not ready" : "Ready up"}
+                            onClick={() => {
+                              const next = !ready;
+                              setReady(next);
+                              pushLobby(character, role, vest, next);
+                            }}
+                            className={`px-3 py-2.5 text-[12px] font-extrabold ${ready ? "bg-emerald-700 text-white" : "bg-white/10 text-white"}`}
+                          >
+                            {ready ? "✓ READY" : "READY UP"}
+                          </button>
+                          {isHost && room?.data?.state !== "running" && (
+                            <button
+                              type="button"
+                              aria-label="Host: start team shift"
+                              onClick={hostStart}
+                              className="plate-sm flex-1 bg-[#ff6200] px-4 py-2.5 text-[13px] font-extrabold text-white"
+                            >
+                              HOST: START TEAM SHIFT ▸
+                            </button>
+                          )}
+                          {!isHost && room?.data?.state !== "running" && (
+                            <span className="self-center text-[12px] text-[var(--dim)]">
+                              Waiting for the host to start…
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                    {roomError && (
+                      <p role="alert" className="mt-2 text-[12px] font-semibold text-red-300">
+                        {roomError}
+                      </p>
+                    )}
                   </div>
                 )}
-                {roomError && (
-                  <p role="alert" className="mt-1.5 text-[12px] font-semibold text-red-300">
-                    {roomError}
-                  </p>
-                )}
-              </div>
 
-              <div className="mt-3">
-                <div className="font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
-                  KEYBINDS — TAP ONE, THEN PRESS A KEY
-                </div>
-                <div className="mt-1.5 flex flex-wrap gap-1.5">
-                  {BIND_LABELS.map(({ key, label }) => (
-                    <button
-                      key={key}
-                      type="button"
-                      aria-label={`Rebind ${label}, currently ${binds[key].toUpperCase()}`}
-                      onClick={() => setBindingKey(key)}
-                      className={`px-2.5 py-2 text-[12px] font-semibold ${
-                        bindingKey === key
-                          ? "bg-[#ff6200] text-white"
-                          : "bg-white/8 text-white"
-                      }`}
-                    >
-                      {label}{" "}
-                      {bindingKey === key
-                        ? <span className="ml-1 font-bold">press a key…</span>
-                        : <Keycap k={binds[key].toUpperCase()} />}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                <span className="font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
-                  BRENDON'S VOICE
-                </span>
-                <button
-                  type="button"
-                  aria-label={voiceOn ? "Turn Brendon's voice off" : "Turn Brendon's voice on"}
-                  onClick={toggleVoice}
-                  className={`px-2.5 py-2 text-[12px] font-bold ${voiceOn ? "bg-emerald-900/70 text-emerald-100" : "bg-white/8 text-white"}`}
-                >
-                  {voiceOn ? "🔊 ON" : "🔇 OFF"}
-                </button>
-                <label className="flex items-center gap-2 text-[12px] font-semibold text-[var(--dim)]">
-                  Volume
-                  <input
-                    type="range"
-                    aria-label="Brendon's voice volume"
-                    min={0}
-                    max={100}
-                    value={Math.round(voiceVol * 100)}
-                    disabled={!voiceOn}
-                    onChange={(e) => changeVoiceVol(Number(e.target.value) / 100)}
-                    className="w-28 accent-[#ff6200] disabled:opacity-40"
-                  />
-                </label>
-                <button
-                  type="button"
-                  aria-label="Test Brendon's voice"
-                  onClick={() => testVoice("voiceTest-0", "Brendon")}
-                  className="plate-sm bg-[#ff6200] px-3 py-2 text-[12px] font-bold text-white"
-                >
-                  ▶ TEST BRENDON'S VOICE
-                </button>
-                <span className="text-[12px] text-[var(--dim)]">
-                  {voiceOn
-                    ? "New AI voiceover — younger, wiry, barking orders. Banner shows either way."
-                    : "Silent. His banner still shows."}
-                </span>
-                <span role="status" className="w-full text-[12px] font-semibold text-emerald-300">
-                  {voiceStatus}
-                </span>
-              </div>
-
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                <span className="font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
-                  OSHA WARNINGS
-                </span>
-                <button
-                  type="button"
-                  aria-label={osha ? "Turn OSHA warnings off" : "Turn OSHA warnings on"}
-                  onClick={() => {
-                    const next = !osha;
-                    setOsha(next);
-                    try {
-                      localStorage.setItem("forklift-osha", next ? "on" : "off");
-                    } catch { /* noop */ }
-                    gameRef.current?.setOsha(next);
-                  }}
-                  className={`px-2.5 py-2 text-[12px] font-bold ${osha ? "bg-emerald-900/70 text-emerald-100" : "bg-[#ff6200] text-white"}`}
-                >
-                  {osha ? "✓ ON" : "OFF — JUST LOAD"}
-                </button>
-                <span className="text-[12px] text-[var(--dim)]">
-                  ON: Brendon barks violations and safety points count.
-                  OFF: no warnings, no penalties — straight freight
-                  loading against the cutoff clock. Tip a coworker's
-                  lift either way; it resets in 5 seconds.
-                </span>
-              </div>
-
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                <span className="font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
-                  AUTO FIRST-PERSON
-                </span>
-                <button
-                  type="button"
-                  aria-label={autoFp ? "Turn auto first-person camera off" : "Turn auto first-person camera on"}
-                  onClick={() => {
-                    const next = !autoFp;
-                    setAutoFp(next);
-                    try {
-                      localStorage.setItem("forklift-auto-fp", next ? "on" : "off");
-                    } catch { /* noop */ }
-                    gameRef.current?.setAutoFirstPerson(next);
-                  }}
-                  className={`px-2.5 py-2 text-[12px] font-bold ${autoFp ? "bg-emerald-900/70 text-emerald-100" : "bg-white/8 text-white"}`}
-                >
-                  {autoFp ? "✓ ON" : "OFF"}
-                </button>
-                <span className="text-[12px] text-[var(--dim)]">
-                  Lining up on freight swaps to the operator view as you
-                  approach — both fork tips and both skid openings framed,
-                  mast ghosted. Once the skid is on your forks the camera
-                  is free again. C or drag overrides.
-                </span>
-              </div>
-
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                <span className="font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
-                  GHOST MAST
-                </span>
-                <button
-                  type="button"
-                  aria-label={mastGhost ? "Turn ghost mast off" : "Turn ghost mast on"}
-                  onClick={() => {
-                    const next = !mastGhost;
-                    setMastGhost(next);
-                    try {
-                      localStorage.setItem("forklift-mast-ghost", next ? "on" : "off");
-                    } catch { /* noop */ }
-                    gameRef.current?.setMastGhost(next);
-                  }}
-                  className={`px-2.5 py-2 text-[12px] font-bold ${mastGhost ? "bg-emerald-900/70 text-emerald-100" : "bg-white/8 text-white"}`}
-                >
-                  {mastGhost ? "✓ ON" : "OFF"}
-                </button>
-                <span className="text-[12px] text-[var(--dim)]">
-                  In operator view the mast, carriage and backrest go
-                  slightly transparent so you can see fork tips and skid
-                  openings. Other cameras keep a solid mast.
-                </span>
-              </div>
-
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                <span className="font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
-                  FORK-ENTRY HIGHLIGHTS
-                </span>
-                <button
-                  type="button"
-                  aria-label={forkHl ? "Turn fork-entry highlights off" : "Turn fork-entry highlights on"}
-                  onClick={() => {
-                    const next = !forkHl;
-                    setForkHl(next);
-                    try {
-                      localStorage.setItem("forklift-fork-highlights", next ? "on" : "off");
-                    } catch { /* noop */ }
-                    gameRef.current?.setForkHighlights(next);
-                  }}
-                  className={`px-2.5 py-2 text-[12px] font-bold ${forkHl ? "bg-emerald-900/70 text-emerald-100" : "bg-white/8 text-white"}`}
-                >
-                  {forkHl ? "✓ ON" : "OFF"}
-                </button>
-                <span className="text-[12px] text-[var(--dim)]">
-                  Glowing frames around the skid fork openings you're
-                  lining up on — amber while you're off, green when both
-                  blades will go straight in.
-                </span>
-              </div>
-
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                <span className="font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
-                  REVERSE LOOK-BACK
-                </span>
-                <button
-                  type="button"
-                  aria-label={reverseLook ? "Turn reverse look-back off" : "Turn reverse look-back on"}
-                  onClick={() => {
-                    const next = !reverseLook;
-                    setReverseLook(next);
-                    try {
-                      localStorage.setItem("forklift-reverse-look", next ? "on" : "off");
-                    } catch { /* noop */ }
-                    gameRef.current?.setReverseLook(next);
-                  }}
-                  className={`px-2.5 py-2 text-[12px] font-bold ${reverseLook ? "bg-emerald-900/70 text-emerald-100" : "bg-white/8 text-white"}`}
-                >
-                  {reverseLook ? "✓ ON" : "OFF"}
-                </button>
-                <span className="text-[12px] text-[var(--dim)]">
-                  Reversing swings the camera behind the lift, panning
-                  left-right like you're checking around you, and you
-                  twist in the seat to look back. Drag or arrows override.
-                </span>
-              </div>
-
-              <div className="mt-3">
-                <div className="font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
-                  CONTROLS — ACTION NEXT TO ITS KEY
-                </div>
-                <div className="mt-1.5 bg-white/5 px-2.5 py-2">
-                  <ControlsList binds={binds} />
-                </div>
-                <p className="mt-1.5 text-[12px] text-[var(--dim)]">
-                  On screen prompts always show the key to press, like
-                  “Press <Keycap k={binds.mount.toUpperCase()} /> to get off the lift” and
-                  “<Keycap k="SPACE" /> Grab decking bars”. Space is interact
-                  (dock lock, bars, board, hazmat straps) — braking/reverse
-                  is <Keycap k="S" />. Touch buttons are labelled with the
-                  action name and key too. Rebind lift/tilt/get-off above
-                  and every label updates live.
-                </p>
-              </div>
-
-              {(shift.data?.scores.length ?? 0) > 0 && (
-                <div className="mt-2.5 border-t border-white/10 pt-2">
-                  <div className="font-cond text-xs font-bold tracking-[0.2em] text-[var(--dim)]">
-                    RECENT SHIFT REPORTS
-                  </div>
-                  <div className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 text-[13px]">
-                    {shift.data?.scores.slice(0, 4).map((s, i) => (
-                      <span key={i} className="text-[var(--dim)]">
-                        <b className="text-white">{s.name}</b> · {s.loads} loads · safety {s.safety} ·{" "}
-                        <b className="text-amber-300">{s.grade}</b>
+                {menuTab === "settings" && (
+                  <div className="flex flex-col gap-1.5">
+                    <div className="bg-white/5 px-3 py-2">
+                      <div className="flex items-center gap-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[13px] font-bold text-white">Brendon's voice</div>
+                          <div className="text-[11.5px] leading-snug text-[var(--dim)]">
+                            {voiceOn
+                              ? "AI voiceover barking orders. Banner shows either way."
+                              : "Silent. His banner still shows."}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={voiceOn}
+                          aria-label={`Brendon's voice: ${voiceOn ? "on" : "off"}`}
+                          onClick={toggleVoice}
+                          className={`plate-sm shrink-0 px-3 py-1.5 text-[12px] font-extrabold ${
+                            voiceOn ? "bg-emerald-800 text-emerald-100" : "bg-white/10 text-white/70"
+                          }`}
+                        >
+                          {voiceOn ? "✓ ON" : "OFF"}
+                        </button>
+                      </div>
+                      <div className="mt-2 flex flex-wrap items-center gap-2">
+                        <label className="flex items-center gap-2 text-[12px] font-semibold text-[var(--dim)]">
+                          Volume
+                          <input
+                            type="range"
+                            aria-label="Brendon's voice volume"
+                            min={0}
+                            max={100}
+                            value={Math.round(voiceVol * 100)}
+                            disabled={!voiceOn}
+                            onChange={(e) => changeVoiceVol(Number(e.target.value) / 100)}
+                            className="w-28 accent-[#ff6200] disabled:opacity-40"
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          aria-label="Test Brendon's voice"
+                          onClick={() => testVoice("voiceTest-0", "Brendon")}
+                          className="plate-sm bg-[#ff6200] px-3 py-2 text-[12px] font-bold text-white"
+                        >
+                          ▶ TEST VOICE
+                        </button>
+                      </div>
+                      <span role="status" className="mt-1 block text-[12px] font-semibold text-emerald-300">
+                        {voiceStatus}
                       </span>
-                    ))}
+                    </div>
+                    <div className="bg-white/5 px-3 py-2">
+                      <div className="text-[13px] font-bold text-white">
+                        📻 Dock radio — live stations
+                      </div>
+                      <div className="text-[11.5px] leading-snug text-[var(--dim)]">
+                        Real live radio from the boombox at Chantelle's
+                        center dock stand, so the songs are never the
+                        same twice. It sounds like it's coming from
+                        that radio: loudest at the stand, panning and
+                        muffling as you work away from it, dull out
+                        in the yard. Walk up to the stand on foot to
+                        switch stations and turn it down. Paradise
+                        Rock plays behind the menu and starts the
+                        shift at 15%. The semi's dash radio plays
+                        the same station in sync at 3% in the cab,
+                        and the whole crew hears the same station.
+                        Party flips the dock high-bays into party
+                        lights 🎉 and Reggae turns them red, yellow
+                        and green.
+                        {hud?.radio.station && hud.radio.station !== "off"
+                          ? ` Now: ${hud.radio.label}.`
+                          : " Currently off."}
+                      </div>
+                      <label className="mt-2 flex items-center gap-2 text-[12px] font-semibold text-[var(--dim)]">
+                        Volume
+                        <input
+                          type="range"
+                          aria-label="Dock radio volume"
+                          min={0}
+                          max={100}
+                          value={Math.round(radioVol * 100)}
+                          onChange={(e) => changeRadioVol(Number(e.target.value) / 100)}
+                          className="w-28 accent-[#ff6200]"
+                        />
+                        <span className="tnum">{Math.round(radioVol * 100)}%</span>
+                      </label>
+                    </div>
+                    <SettingToggle
+                      label="OSHA warnings"
+                      desc="Brendon barks violations and safety points count. Off = just load."
+                      on={osha}
+                      onToggle={() => flipSetting(osha, setOsha, "forklift-osha",
+                        (v) => gameRef.current?.setOsha(v))}
+                    />
+                    <SettingToggle
+                      label="Auto first-person"
+                      desc="Lining up on freight swaps to the operator view; C or drag overrides."
+                      on={autoFp}
+                      onToggle={() => flipSetting(autoFp, setAutoFp, "forklift-auto-fp",
+                        (v) => gameRef.current?.setAutoFirstPerson(v))}
+                    />
+                    <SettingToggle
+                      label="Ghost lift"
+                      desc="Operator view: mast almost invisible, only the bright yellow flashing forks show."
+                      on={ghostLift}
+                      onToggle={() => flipSetting(ghostLift, setGhostLift, "forklift-mast-ghost",
+                        (v) => gameRef.current?.setGhostLift(v))}
+                    />
+                    <SettingToggle
+                      label="Fork-entry highlights"
+                      desc="Flashing frames on the skid openings — magenta off-line, cyan one blade in, green when both go straight in."
+                      on={forkHl}
+                      onToggle={() => flipSetting(forkHl, setForkHl, "forklift-fork-highlights",
+                        (v) => gameRef.current?.setForkHighlights(v))}
+                    />
+                    <SettingToggle
+                      label="Reverse look-back"
+                      desc="Reversing swings the camera behind the lift like you're checking around you."
+                      on={reverseLook}
+                      onToggle={() => flipSetting(reverseLook, setReverseLook, "forklift-reverse-look",
+                        (v) => gameRef.current?.setReverseLook(v))}
+                    />
+
+                    <div className="font-cond mt-2 text-xs font-bold tracking-[0.2em] text-amber-300">
+                      KEYBINDS — TAP ONE, THEN PRESS A KEY
+                    </div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {BIND_LABELS.map(({ key, label }) => (
+                        <button
+                          key={key}
+                          type="button"
+                          aria-label={`Rebind ${label}, currently ${binds[key].toUpperCase()}`}
+                          onClick={() => setBindingKey(key)}
+                          className={`flex items-center justify-between gap-2 px-2.5 py-2 text-left text-[12px] font-semibold ${
+                            bindingKey === key
+                              ? "bg-[#ff6200] text-white"
+                              : "bg-white/8 text-white"
+                          }`}
+                        >
+                          <span className="truncate">{label}</span>
+                          {bindingKey === key
+                            ? <span className="shrink-0 font-bold">press a key…</span>
+                            : <Keycap k={binds[key].toUpperCase()} />}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="font-cond mt-2 text-xs font-bold tracking-[0.2em] text-amber-300">
+                      CONTROLS — ACTION NEXT TO ITS KEY
+                    </div>
+                    <div className="bg-white/5 px-2.5 py-2">
+                      <ControlsList binds={binds} compact />
+                    </div>
+                    <p className="text-[11.5px] leading-snug text-[var(--dim)]">
+                      Lift tip: tap {binds.liftUp.toUpperCase()}/{binds.liftDown.toUpperCase()} to
+                      inch the forks for smooth pickups and set-downs, hold
+                      to travel. Hold left mouse + wheel does the same.
+                    </p>
                   </div>
-                </div>
-              )}
+                )}
+              </div>
             </div>
           </div>
         </div>
@@ -2083,7 +2273,7 @@ export function App() {
                   </h2>
                   <p className="mt-1 text-sm text-[var(--dim)]">
                     {hud.ended === "goal"
-                      ? "Every trailer loaded and sealed. Brendon almost smiled."
+                      ? "Every trailer loaded and ready. Brendon almost smiled."
                       : hud.ended === "incident"
                         ? "The truck tipped. Safety stand-down, paperwork, and a long talk with Brendon."
                         : "Trailers pulled short. The freight — and Brendon — will remember this."}
@@ -2163,10 +2353,7 @@ export function App() {
               <button
                 type="button"
                 aria-label="Work another shift"
-                onClick={() => {
-                  setInspection([true, true, true, true]);
-                  startShift();
-                }}
+                onClick={() => startShift()}
                 className="plate-sm mt-3 w-full bg-[#ff6200] px-5 py-3"
               >
                 <span className="font-cond text-2xl font-extrabold tracking-wide text-white">
@@ -2182,7 +2369,6 @@ export function App() {
 }
 
 function Gauges({ hud }: { hud: HudState }) {
-  const overLimit = hud.speedMph > 7.4;
   return (
     <div className="plate-sm bg-black/70 px-3 py-1.5 backdrop-blur-sm">
       <div className="flex items-baseline gap-3">
@@ -2205,13 +2391,12 @@ function Gauges({ hud }: { hud: HudState }) {
       </div>
       <div className="mt-1 h-1.5 w-full bg-white/15">
         <div
-          className={`h-full ${overLimit ? "bg-amber-400" : "bg-emerald-400"}`}
+          className="h-full bg-emerald-400"
           style={{ width: `${Math.min(100, (hud.speedMph / 8) * 100)}%` }}
         />
       </div>
       <div className="mt-0.5 flex justify-between text-[9px] font-bold tracking-wider text-[var(--dim)]">
         <span>0</span>
-        <span className="text-amber-300">GOVERNED 8</span>
         <span>8</span>
       </div>
     </div>
