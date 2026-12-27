@@ -4,11 +4,14 @@
 import * as THREE from "three";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import {
-  MAT, NOAH_LOOK, ball, box, buildCarTrailer, buildForklift, buildFreight,
+  FANCY_LIFT, LIFT_COLORS, MAT, NOAH_LOOK, ball, box, buildCarTrailer,
+  buildDrone, buildFancyTrim, buildForklift, buildFreight, buildHeli,
   buildOperator, buildPickup, canvasTex, cyl, mat, nameSprite, pick, rbox,
   rr, rnd, setSeed,
-  type CharacterLook, type CustomerRig, type ForkliftRig, type FreightKind,
+  type CharacterLook, type CustomerRig, type DroneRig, type FancyTrim,
+  type ForkliftRig, type FreightKind, type HeliRig,
 } from "./builders";
+export { FANCY_LIFT, LIFT_COLORS };
 import {
   SEMI, VAN, buildHostler, buildYardTrailer,
   type HostlerRig, type YardTrailer,
@@ -266,6 +269,15 @@ export interface HudState {
   };
   perf: { fps: number; drawCalls: number; tris: number; quality: string };
   osha: boolean;
+  fancyLift: boolean; // admin troll lift equipped (touch DRIFT btn)
+  rcMode: boolean; // clear-dock RC mode: no NPCs, no clock, just fly
+  drone: {
+    active: boolean;
+    altFt: number;
+    padName: string; // HOTAS/gamepad detected ("" = keyboard)
+    fpv: boolean;
+    aircraft: "quad" | "heli";
+  };
 }
 
 /** Full freight identity so a teammate's client can create the exact
@@ -318,6 +330,8 @@ interface Pallet {
   needsStrap: boolean;
   strapWarned: boolean;
   strapMesh: THREE.Group | null;
+  strapTag: THREE.Sprite | null; // "✓ STRAPPED" indicator (David)
+  needsStrapTag: THREE.Sprite | null; // "⚠ NEEDS STRAP" indicator
   highlight: THREE.Group | null; // fork-entry glow frames
   // carried-load support quality from the pick (offsets retained on forks)
   support: { lat: number; depth: number; yawOff: number; lean: number; leanDir: number };
@@ -346,6 +360,10 @@ interface AiDriver {
 interface RemotePlayer {
   name: string;
   rig: ForkliftRig;
+  lift: number; // paint index, FANCY_LIFT for the admin troll lift
+  trim: FancyTrim | null;
+  trails: LightTrail[];
+  droneRig: DroneRig;
   hostlerRig: HostlerRig;
   walker: PersonRig;
   character: string;
@@ -797,8 +815,129 @@ class DockAudio {
   }
 }
 
+/** Additive ribbon trail behind a wheel (admin troll lift): a ring
+ *  of recent ground points drawn as a fading, hue-cycling strip.
+ *  World-space, preallocated, one draw call per wheel. */
+class LightTrail {
+  mesh: THREE.Mesh;
+  private pts: Array<{ x: number; y: number; z: number; t: number }> = [];
+  private posAttr: THREE.BufferAttribute;
+  private colAttr: THREE.BufferAttribute;
+  private static MAX = 110;
+  constructor(scene: THREE.Scene) {
+    const geo = new THREE.BufferGeometry();
+    this.posAttr = new THREE.BufferAttribute(
+      new Float32Array(LightTrail.MAX * 2 * 3), 3);
+    this.colAttr = new THREE.BufferAttribute(
+      new Float32Array(LightTrail.MAX * 2 * 3), 3);
+    this.posAttr.setUsage(THREE.DynamicDrawUsage);
+    this.colAttr.setUsage(THREE.DynamicDrawUsage);
+    geo.setAttribute("position", this.posAttr);
+    geo.setAttribute("color", this.colAttr);
+    const idx: number[] = [];
+    for (let i = 0; i < LightTrail.MAX - 1; i++) {
+      const a = i * 2;
+      idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+    }
+    geo.setIndex(idx);
+    geo.setDrawRange(0, 0);
+    this.mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
+      vertexColors: true, transparent: true, opacity: 0.85,
+      blending: THREE.AdditiveBlending, depthWrite: false,
+      side: THREE.DoubleSide, fog: false,
+    }));
+    this.mesh.frustumCulled = false;
+    this.mesh.renderOrder = 4;
+    scene.add(this.mesh);
+  }
+  /** Feed the wheel's current ground point; call every frame while
+   *  the truck is moving, and update() every frame regardless so
+   *  the ribbon fades out behind a stopped truck. */
+  emit(x: number, y: number, z: number, now: number) {
+    const last = this.pts[this.pts.length - 1];
+    if (last && Math.hypot(x - last.x, z - last.z) < 0.16) return;
+    this.pts.push({ x, y, z, t: now });
+    if (this.pts.length > LightTrail.MAX) this.pts.shift();
+  }
+  clear() {
+    this.pts.length = 0;
+    this.mesh.geometry.setDrawRange(0, 0);
+  }
+  update(now: number, hueBase: number) {
+    const life = 1.15;
+    while (this.pts.length && now - (this.pts[0]?.t ?? 0) > life) {
+      this.pts.shift();
+    }
+    const n = this.pts.length;
+    if (n < 2) {
+      this.mesh.geometry.setDrawRange(0, 0);
+      return;
+    }
+    const pos = this.posAttr.array as Float32Array;
+    const col = this.colAttr.array as Float32Array;
+    const c = new THREE.Color();
+    for (let i = 0; i < n; i++) {
+      const p = this.pts[i] as { x: number; y: number; z: number; t: number };
+      const q = this.pts[Math.min(i + 1, n - 1)] as typeof p;
+      const r = this.pts[Math.max(i - 1, 0)] as typeof p;
+      let dx = q.x - r.x;
+      let dz = q.z - r.z;
+      const len = Math.hypot(dx, dz) || 1;
+      dx /= len; dz /= len;
+      const age = Math.min(1, (now - p.t) / life);
+      const w = 0.17 * (1 - age * 0.75);
+      // side vector = horizontal perpendicular of travel
+      const sx = -dz * w;
+      const sz = dx * w;
+      const o = i * 6;
+      pos[o] = p.x - sx; pos[o + 1] = p.y; pos[o + 2] = p.z - sz;
+      pos[o + 3] = p.x + sx; pos[o + 4] = p.y; pos[o + 5] = p.z + sz;
+      c.setHSL((hueBase + age * 0.35) % 1, 1, 0.55);
+      const fade = (1 - age) * 0.9;
+      col[o] = c.r * fade; col[o + 1] = c.g * fade; col[o + 2] = c.b * fade;
+      col[o + 3] = c.r * fade; col[o + 4] = c.g * fade;
+      col[o + 5] = c.b * fade;
+    }
+    this.posAttr.needsUpdate = true;
+    this.colAttr.needsUpdate = true;
+    this.mesh.geometry.setDrawRange(0, (n - 1) * 6);
+  }
+}
+
+/** HOTAS / gamepad tuning for the drone + RC heli (David's
+ *  settings section): sensitivity, deadzone, expo curve, per-axis
+ *  inverts, and explicit device/axis mapping (-1 = auto-detect). */
+export interface HotasSettings {
+  aircraft: "quad" | "heli";
+  sensitivity: number; // cyclic (pitch/roll) 0.3..2
+  yawSensitivity: number;
+  throttleSensitivity: number;
+  deadzone: number; // 0..0.3
+  expo: number; // 0 linear .. 1 full cubic soft-centre
+  invertPitch: boolean;
+  invertRoll: boolean;
+  invertYaw: boolean;
+  invertThrottle: boolean;
+  pitchDev: number; pitchAxis: number;
+  rollDev: number; rollAxis: number;
+  yawDev: number; yawAxis: number;
+  throttleDev: number; throttleAxis: number;
+  boostDev: number; boostBtn: number; // -1 = stick trigger (btn 0)
+  camDev: number; camBtn: number; // -1 = stick button 1
+}
+export const DEFAULT_HOTAS: HotasSettings = {
+  aircraft: "quad",
+  sensitivity: 1, yawSensitivity: 1, throttleSensitivity: 1,
+  deadzone: 0.08, expo: 0.35,
+  invertPitch: false, invertRoll: false,
+  invertYaw: false, invertThrottle: false,
+  pitchDev: -1, pitchAxis: -1, rollDev: -1, rollAxis: -1,
+  yawDev: -1, yawAxis: -1, throttleDev: -1, throttleAxis: -1,
+  boostDev: -1, boostBtn: -1, camDev: -1, camBtn: -1,
+};
+
 export class Game {
-  touch = { drive: 0, steer: 0, fork: 0, tilt: 0, side: 0 };
+  touch = { drive: 0, steer: 0, fork: 0, tilt: 0, side: 0, drift: 0 };
   private renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
   private camera: THREE.PerspectiveCamera;
@@ -836,6 +975,32 @@ export class Game {
   private heading = Math.PI;
   private speed = 0;
   private steer = 0;
+  // lift paint + the admin troll lift (David only — the App gates
+  // FANCY_LIFT behind owner/code; the engine double-checks the flag)
+  private liftStyle = 0;
+  private fancy = false;
+  private fancyTrim: FancyTrim | null = null;
+  private fancyTrails: LightTrail[] = [];
+  private vel = new THREE.Vector2(); // world velocity (drift model)
+  private drifting = false;
+  // survey drone (David: fly it with HOTAS controllers) — N deploys
+  // / recalls, stick+throttle via the Gamepad API, WASD/QE/RF too
+  private droneMode = false;
+  private droneRig: DroneRig | null = null;
+  private dronePos = new THREE.Vector3(0, 6, 0);
+  private droneVel = new THREE.Vector3();
+  private droneYaw = 0;
+  private dronePitch = 0; // visual tilt
+  private droneRoll = 0;
+  private droneFpv = false;
+  private dronePadName = "";
+  private dronePropSpin = 0;
+  private heliRig: HeliRig | null = null;
+  private hotas: HotasSettings = { ...DEFAULT_HOTAS };
+  private droneBoostBtn = false;
+  private droneCamBtn = false;
+  private vrsToastAt = -99;
+  private rcMode = false; // clear dock, nobody home, just fly
   private forkH = 0.06;
   private sideShift = 0; // carriage lateral offset, +right
   private pickSideShift = 0;
@@ -964,6 +1129,14 @@ export class Game {
   private radioPanner: PannerNode | null = null;
   private radioSpatial = false;
   private radioPlain = false;
+  // radio watchdog: a dropped/stalled stream (or a play() the
+  // browser refused at shift start) used to stay silent until the
+  // station was switched by hand — now it reconnects itself
+  private radioWatchT = 0;
+  private radioLastTime = -1;
+  private radioStallT = 0;
+  private radioRetryAt = 0;
+  private radioToastAt = 0;
   // Supervisor voice graph (David): Brendon's barks come FROM his
   // character — the App's one voice element routes through a loud
   // boost + compressor into an HRTF panner pinned to Brendon's head,
@@ -1710,6 +1883,8 @@ export class Game {
     canvas.addEventListener("pointercancel", this.onCamUp);
     canvas.addEventListener("wheel", this.onCamWheel, { passive: false });
     canvas.addEventListener("contextmenu", this.onContextMenu);
+    window.addEventListener("gamepadconnected", this.onPadConnected);
+    window.addEventListener("gamepaddisconnected", this.onPadGone);
     this.buildJon();
     this.loop();
   }
@@ -1748,8 +1923,24 @@ export class Game {
     canvas.removeEventListener("pointercancel", this.onCamUp);
     canvas.removeEventListener("wheel", this.onCamWheel);
     canvas.removeEventListener("contextmenu", this.onContextMenu);
+    window.removeEventListener("gamepadconnected", this.onPadConnected);
+    window.removeEventListener("gamepaddisconnected", this.onPadGone);
     this.renderer.dispose();
   }
+
+  private onPadConnected = (e: GamepadEvent) => {
+    const name = e.gamepad.id.replace(/\s*\(.*\)\s*/g, "").slice(0, 40);
+    this.showToast(
+      `🎮 HOTAS detected: ${name} — ${e.gamepad.axes.length} axes, ` +
+      `${e.gamepad.buttons.length} buttons. Settings → HOTAS to tune/bind.`,
+      false);
+    this.emitHud();
+  };
+  private onPadGone = (e: GamepadEvent) => {
+    const name = e.gamepad.id.replace(/\s*\(.*\)\s*/g, "").slice(0, 40);
+    this.showToast(`🎮 Disconnected: ${name}`, true);
+    this.emitHud();
+  };
 
   private onKeyDown = (e: KeyboardEvent) => {
     // typing in a text field (friend's room code, name) must never
@@ -1765,16 +1956,20 @@ export class Game {
     }
     if (e.repeat) return;
     this.keys.add(k);
-    if (k === "h" && this.mode === "drive") this.horn();
-    if (k === "c") this.toggleCamera();
+    if (k === "h" && this.mode === "drive" && !this.droneMode) this.horn();
+    if (k === "n") this.toggleDrone();
+    if (k === "c" && this.droneMode) {
+      this.droneFpv = !this.droneFpv;
+      this.emitHud();
+    } else if (k === "c") this.toggleCamera();
     if (k === "v") this.resetCamera();
     if (k === "b" && this.mode === "drive") this.toggleSeatbelt();
     if (this.mode === "foot" && this.carryingBarsFor !== null &&
         (k === this.binds.liftUp || k === this.binds.liftDown)) {
       this.adjustDeckSlot(k === this.binds.liftUp ? 1 : -1);
     }
-    if (k === this.binds.mount) this.toggleMount();
-    if (k === " " || k === "enter") this.pressAction();
+    if (k === this.binds.mount && !this.droneMode) this.toggleMount();
+    if ((k === " " || k === "enter") && !this.droneMode) this.pressAction();
   };
   private onKeyUp = (e: KeyboardEvent) => {
     this.keys.delete(e.key.toLowerCase());
@@ -2097,11 +2292,55 @@ export class Game {
       this.radioPlain = true;
     }
   }
+  /** The boombox never just dies (David: "my radio quit playing"):
+   *  if the stream drops, stalls with its clock frozen, errors
+   *  out, or the browser refused the first play() at shift start
+   *  (co-op guests get no click of their own), reconnect it. A
+   *  suspended AudioContext — element "playing" into silence —
+   *  gets resumed too. */
+  private radioWatchdog(dt: number) {
+    if (!this.running || this.paused || !this.radioUnlocked) return;
+    if (!this.radioDef()) return;
+    this.radioWatchT -= dt;
+    if (this.radioWatchT > 0) return;
+    this.radioWatchT = 1.5;
+    const ctx = this.audio.context;
+    if (ctx && ctx.state === "suspended") void ctx.resume();
+    const el = this.radioEl;
+    const now = performance.now();
+    if (!el) {
+      if (now >= this.radioRetryAt) {
+        this.radioRetryAt = now + 4000;
+        this.startRadio(true);
+      }
+      return;
+    }
+    if (el.paused || el.ended || el.error) {
+      if (now >= this.radioRetryAt) {
+        this.radioRetryAt = now + 4000;
+        this.startRadio(true); // reloads the stream, presses play
+      }
+      return;
+    }
+    if (Math.abs(el.currentTime - this.radioLastTime) < 0.05) {
+      this.radioStallT += 1.5;
+      if (this.radioStallT >= 4.5 && now >= this.radioRetryAt) {
+        this.radioRetryAt = now + 6000;
+        this.radioStallT = 0;
+        this.startRadio(true);
+      }
+    } else {
+      this.radioStallT = 0;
+    }
+    this.radioLastTime = el.currentTime;
+  }
   private startRadio(restart = false) {
     const def = this.radioDef();
     // menu has its own song now (David): the dock radio stays
     // muted until a shift actually starts
     if (!def || !this.radioUnlocked || this.paused || !this.running) return;
+    const ctx = this.audio.context;
+    if (ctx && ctx.state === "suspended") void ctx.resume();
     if (!this.radioEl) {
       this.radioEl = new Audio();
       this.radioEl.preload = "none";
@@ -2125,10 +2364,14 @@ export class Game {
           this.startRadio(true);
           return;
         }
-        this.showToast(
-          "📻 That station isn't coming in — try another at the dock stand.",
-          true,
-        );
+        // watchdog keeps retrying in the background — don't spam
+        if (performance.now() - this.radioToastAt > 30000) {
+          this.radioToastAt = performance.now();
+          this.showToast(
+            "📻 That station isn't coming in — reconnecting… or try another at the dock stand.",
+            true,
+          );
+        }
         this.emitHud();
       });
       this.setupRadioGraph(this.radioEl);
@@ -2215,8 +2458,9 @@ export class Game {
   }
   horn() {
     this.audio.unlock();
-    // lift gets its disc horn, the semi gets air trumpets
-    if (this.gameMode === "hostler") this.audio.airHorn();
+    // lift gets its disc horn, the semi gets air trumpets —
+    // the admin lift steals the semi's trumpets, obviously
+    if (this.gameMode === "hostler" || this.fancy) this.audio.airHorn();
     else this.audio.forkliftHorn();
     this.lastHornAt = this.elapsed;
     // honking moves people (David): anyone in the path ahead (or
@@ -2338,6 +2582,15 @@ export class Game {
    *  on the lift (David) — never on foot, in the semi, paused, or
    *  in the menu; runs every frame so they clear the moment he
    *  gets off. */
+  /** Keep the strap indicators honest wherever strap state
+   *  changes: spawn, strap/unstrap actions, remote sync. */
+  private refreshStrapTags(p: Pallet) {
+    if (p.strapMesh) p.strapMesh.visible = p.strapped;
+    if (p.strapTag) p.strapTag.visible = p.strapped;
+    if (p.needsStrapTag) {
+      p.needsStrapTag.visible = p.needsStrap && !p.strapped;
+    }
+  }
   private updateForkHighlights() {
     if (!this.forkHighlights || this.carrying || !this.running ||
         this.paused || this.ended !== "" ||
@@ -2350,8 +2603,13 @@ export class Game {
     const eng = this.forkEngagement();
     for (const p of this.pallets) {
       if (!p.highlight) continue;
-      const show = !!eng && eng.pallet === p && eng.depth > -3.2 &&
-        eng.blocked !== "side";
+      // ONLY while actually approaching that skid on the lift
+      // (David): fork tips within ~2.4m of the entry face and
+      // roughly lined up on it — not from across the dock, not
+      // driving past sideways, never on foot or in the semi
+      const show = !!eng && eng.pallet === p && eng.depth > -2.4 &&
+        eng.blocked !== "side" && Math.abs(eng.lat) < 0.85 &&
+        Math.abs(eng.yawOff) < 0.5;
       p.highlight.visible = show;
       if (show && eng) {
         const aligned = eng.bladesIn >= 2 && eng.blocked !== "stringer" &&
@@ -2803,21 +3061,28 @@ export class Game {
   startShift(opts?: {
     mode?: "dock" | "hostler"; shiftMins?: number; seconds?: number;
     seed?: number; spawnSlot?: number; countdownSecs?: number;
+    rc?: boolean; // RC mode: clear dock, no NPCs/freight/clock
   }) {
     this.audio.unlock();
-    if (opts?.mode) this.setGameMode(opts.mode);
+    this.rcMode = !!opts?.rc;
+    if (this.rcMode) this.setGameMode("dock");
+    else if (opts?.mode) this.setGameMode(opts.mode);
     this.spawnSlot = opts?.spawnSlot ?? 2; // centre slot solo
-    this.countdown = opts?.countdownSecs ?? 3.2;
+    this.countdown = this.rcMode ? 0 : (opts?.countdownSecs ?? 3.2);
     // random freight every shift; co-op clients share the room seed
     // random doors/freight EVERY shift, even the first one (David);
     // co-op clients share the room seed so everyone agrees
     this.shiftSeed = opts?.seed ??
       Math.floor(Math.random() * 2000000000) + 11;
     this.resetWorld();
+    if (this.rcMode) this.clearDockForRc();
+    else this.setNpcVisible(true);
     if (opts?.seconds) this.timeLeft = opts.seconds;
     else if (opts?.shiftMins) this.timeLeft = opts.shiftMins * 60;
     this.running = true;
     this.ended = "";
+    this.droneMode = false;
+    this.syncAircraftVisibility();
     this.radioUnlocked = true;
     this.startRadio(); // dock radio takes over from the menu song
     if (this.gameMode === "hostler") {
@@ -2846,7 +3111,20 @@ export class Game {
       this.camYaw = 0;
       this.camPos.set(this.pos.x + 3, 5.2, this.pos.z + 11);
     }
-    if (this.gameMode === "hostler") {
+    if (this.rcMode) {
+      // straight into the air over a silent, empty dock — centre
+      // dock, nose north, camera already behind her (deploying at
+      // the wall put the chase cam inside the building)
+      this.toggleDrone();
+      this.dronePos.set(0, 7, 10);
+      this.droneVel.set(0, 0, 0);
+      this.droneYaw = Math.PI;
+      this.camPos.set(0, 9.5, 19);
+      this.showToast(
+        "🛸 RC MODE — clear dock, nobody home. Fly the whole terminal. N recalls, pause menu leaves.",
+        false,
+      );
+    } else if (this.gameMode === "hostler") {
       this.showToast(
         `Semi's parked clear in the open yard — ${this.hostlerName()} beside the cab. Get in [${this.binds.mount.toUpperCase()}] at GO, first dispatch move is on your screen.`,
         false,
@@ -2862,6 +3140,48 @@ export class Game {
       );
     }
     this.emitHud();
+  }
+
+  /** RC mode: empty the dock — no freight, no NPCs, no semis, no
+   *  customer, no clock. Just the terminal and the aircraft. */
+  private clearDockForRc() {
+    for (const p of this.pallets) this.scene.remove(p.group);
+    this.pallets = [];
+    this.carrying = null;
+    this.pending = null;
+    this.respawnQueue = [];
+    this.inboundTimers.clear();
+    if (this.customer) {
+      this.scene.remove(this.customer.rig.group);
+      this.scene.remove(this.customer.person.group);
+      this.customer = null;
+    }
+    this.customerTimer = 1e9;
+    this.trafficT = 1e9;
+    for (const tr of this.traffic) {
+      tr.active = false;
+      tr.rig.group.visible = false;
+    }
+    this.setNpcVisible(false);
+    this.timeLeft = 3600;
+  }
+  private setNpcVisible(v: boolean) {
+    this.supervisor.group.visible = v;
+    if (this.damienSupervisor) this.damienSupervisor.group.visible = v;
+    this.pedestrian.group.visible = false; // spawn logic owns this one
+    for (const ai of this.ais) ai.rig.group.visible = v;
+    this.bryant.group.visible = v;
+    this.chantelle.group.visible = v;
+    this.chantelleCig.visible = false;
+    this.chantelleSmoke.visible = false;
+    if (this.jon) this.jon.group.visible = v;
+    if (this.brockLift) this.brockLift.group.visible = v && !this.brockSuppressed;
+    if (this.brockPerson) this.brockPerson.group.visible = v && !this.brockSuppressed;
+    if (this.brockProp) this.brockProp.visible = v;
+    if (this.aiHostlerRig) this.aiHostlerRig.group.visible = v;
+    this.hostlerRig.group.visible = v;
+    this.supVape.visible = false;
+    this.supCloud.visible = false;
   }
 
   endShift(reason: "goal" | "time") {
@@ -2884,6 +3204,22 @@ export class Game {
 
   syncState() {
     const hostler = this.gameMode === "hostler";
+    if (this.droneMode) {
+      return {
+        x: this.dronePos.x, z: this.dronePos.z,
+        heading: this.droneYaw,
+        forkH: this.dronePos.y, // altitude rides the forkH channel
+        tilt: this.hotas.aircraft === "heli" ? 1 : 0,
+        sideShift: 0,
+        carrying: false, carryingKind: "", carryingH: 0,
+        loads: this.myLoads, mode: "drone",
+        worldState: this.worldState(),
+        flips: this.stats.flips, decks: this.stats.decks,
+        straps: this.stats.straps, scans: this.stats.scans,
+        hostlerMoves: this.hostler.moves,
+        brendonHits: this.supState.hits, safety: this.safety,
+      };
+    }
     return {
       x: hostler && !this.hostler.onFoot ? this.hostler.x
         : this.mode === "foot" || this.hostler.onFoot ? this.footPos.x : this.pos.x,
@@ -2917,7 +3253,8 @@ export class Game {
       heading: number; forkH: number; carrying: boolean;
       tilt?: number; sideShift?: number;
       carryingKind?: string; carryingH?: number;
-      character?: string; vest?: number; mode?: string; emote?: string;
+      character?: string; vest?: number; lift?: number;
+      mode?: string; emote?: string;
       door?: number; // their own outbound door (0 = hostler)
     }>,
   ) {
@@ -2932,11 +3269,14 @@ export class Game {
           this.scene.remove(remote.hostlerRig.group);
           this.scene.remove(remote.walker.group);
           this.scene.remove(remote.palletProp);
+          this.scene.remove(remote.droneRig.group);
+          for (const t of remote.trails) this.scene.remove(t.mesh);
         }
         const look = characterLook(character, p.vest ?? 0);
+        const liftIdx = p.lift ?? 0;
         const rig = buildForklift(
           new THREE.MeshStandardMaterial({
-            color: [0xe85d04, 0xe9e7e2][(p.vest ?? 0) % 2], // orange or white lifts only
+            color: (LIFT_COLORS[liftIdx] ?? LIFT_COLORS[0])?.hex ?? 0xe85d04,
             roughness: 0.45, metalness: 0.15,
           }),
           "207", look,
@@ -2949,6 +3289,9 @@ export class Game {
         const label = nameSprite(p.name, "#7fd0ff");
         label.position.y = 2.85;
         rig.group.add(label);
+        const droneRig = buildDrone();
+        droneRig.group.visible = false;
+        this.scene.add(droneRig.group);
         const hostlerRig = buildHostler(look, p.name.toUpperCase());
         hostlerRig.group.visible = false;
         this.scene.add(hostlerRig.group);
@@ -2989,7 +3332,8 @@ export class Game {
         this.scene.add(emoteSprite);
         remote = {
           name: p.name,
-          rig, hostlerRig, walker, character,
+          rig, lift: liftIdx, trim: null, trails: [], droneRig,
+          hostlerRig, walker, character,
           target: new THREE.Vector3(p.x, groundY(p.x, p.z), p.z),
           heading: p.heading, forkH: p.forkH, tilt: p.tilt ?? 0,
           sideShift: p.sideShift ?? 0,
@@ -3004,6 +3348,26 @@ export class Game {
         this.remotes.set(p.id, remote);
       }
       if (p.door !== undefined) remote.door = p.door;
+      // lift paint follows their picker; the admin lift shows its
+      // full dressing + trails on every screen (that's the troll)
+      const wantLift = p.lift ?? remote.lift;
+      if (wantLift !== remote.lift) {
+        remote.lift = wantLift;
+        if (wantLift !== FANCY_LIFT) {
+          const def = LIFT_COLORS[wantLift] ?? LIFT_COLORS[0];
+          if (def) this.paintRig(remote.rig, def.hex);
+        }
+      }
+      if (remote.lift === FANCY_LIFT && !remote.trim) {
+        remote.trim = buildFancyTrim(remote.rig);
+        remote.trails = [new LightTrail(this.scene), new LightTrail(this.scene)];
+      }
+      if (remote.trim) {
+        this.setTrimVisible(remote.trim, remote.lift === FANCY_LIFT);
+        if (remote.lift !== FANCY_LIFT) {
+          for (const t of remote.trails) t.clear();
+        }
+      }
       // estimate velocity from the sync delta so updateRemotes can
       // extrapolate between polls instead of rubber-banding to a
       // stale target (the multiplayer "lag" feel)
@@ -3068,6 +3432,8 @@ export class Game {
         this.scene.remove(remote.walker.group);
         this.scene.remove(remote.palletProp);
         this.scene.remove(remote.emoteSprite);
+        this.scene.remove(remote.droneRig.group);
+        for (const t of remote.trails) this.scene.remove(t.mesh);
         this.remotes.delete(id);
       }
     }
@@ -3579,6 +3945,23 @@ export class Game {
       strapMesh.visible = opts.fromInbound !== undefined;
       group.add(strapMesh);
     }
+    // strap state indicators floating over hazmat freight (David):
+    // green ✓ STRAPPED once it's tensioned to the rails, amber
+    // ⚠ NEEDS STRAP while it's sitting in a trailer unsecured
+    let strapTag: THREE.Sprite | null = null;
+    let needsStrapTag: THREE.Sprite | null = null;
+    if (hazmat) {
+      strapTag = nameSprite("✓ STRAPPED", "#2eff6a");
+      strapTag.scale.set(1.35, 0.34, 1);
+      strapTag.position.y = height + 0.42;
+      strapTag.visible = false;
+      group.add(strapTag);
+      needsStrapTag = nameSprite("⚠ NEEDS STRAP", "#ffb020");
+      needsStrapTag.scale.set(1.5, 0.375, 1);
+      needsStrapTag.position.y = height + 0.42;
+      needsStrapTag.visible = false;
+      group.add(needsStrapTag);
+    }
     group.visible = true;
     if (dest === WILL_CALL) {
       // actually mark it (toast always claimed it was marked)
@@ -3618,7 +4001,7 @@ export class Game {
       strapped: hazmat !== null && opts.fromInbound !== undefined,
       needsStrap: false,
       strapWarned: false,
-      strapMesh,
+      strapMesh, strapTag, needsStrapTag,
       highlight: group.getObjectByName("forkHighlights") as THREE.Group | null,
       support: { lat: 0, depth: 1, yawOff: 0, lean: 0, leanDir: 1 },
       flip: null,
@@ -3629,6 +4012,7 @@ export class Game {
       this.palletSeq = Math.max(this.palletSeq, f.id);
     }
     this.pallets.push(pallet);
+    this.refreshStrapTags(pallet);
     // authority-spawned freight exists on every screen: broadcast
     // the full identity the moment it appears mid-shift
     if (this.running && this.syncAuthority && !f) {
@@ -3811,7 +4195,10 @@ export class Game {
     }
     this.adaptQuality(rawDt);
     try {
-      if (this.paused) dt = 0;
+      if (this.paused) {
+        dt = 0;
+        this.updateForkHighlights(); // glow never freezes on screen
+      }
       const menuPerf = !this.running || this.paused;
       if (menuPerf !== this.perfMenu) {
         this.perfMenu = menuPerf;
@@ -3932,6 +4319,7 @@ export class Game {
    *  Fork tips count 0.9m farther than they are so a 1.45m body
    *  reach means tips only connect inside 0.55m, as before. */
   private playerContactDist(x: number, z: number): number {
+    if (this.droneMode) return 999; // airborne: no contact
     const spot = this.playerSpot();
     if (spot.inSemi) {
       const h = this.hostler;
@@ -3969,6 +4357,7 @@ export class Game {
   private update(dt: number) {
     this.elapsed += dt;
     this.updateRadioVolume();
+    this.radioWatchdog(dt); // dead stream reconnects itself
     this.updateVoiceSpatial(); // Brendon's voice rides his character
     this.updateForkHighlights(); // skid glow only on the lift
     for (const fan of this.warehouse.fans) fan.rotation.y += dt * 0.7;
@@ -4007,7 +4396,9 @@ export class Game {
       }
       return;
     }
-    if (this.running && this.syncAuthority) {
+    if (this.running && this.rcMode) {
+      // RC mode: nobody home — no NPCs, no AI, no supervisor
+    } else if (this.running && this.syncAuthority) {
       this.updateSupervisor(dt);
       this.updateBryant(dt);
       this.updateBrock(dt);
@@ -4067,7 +4458,7 @@ export class Game {
     // Brendon periodically rambles: unhinged supervisor talk
     // alternating with funny freight-dock sayings (ambient dock
     // shifts, normal bark cooldown applies)
-    if (this.running && this.gameMode === "dock") {
+    if (this.running && !this.rcMode && this.gameMode === "dock") {
       this.unhingedT -= dt;
       if (this.unhingedT <= 0) {
         this.unhingedT = 40 + rnd() * 30;
@@ -4075,7 +4466,7 @@ export class Game {
         this.bark(this.ambientFlip ? "dockLife" : "unhinged");
       }
     }
-    if (this.running) {
+    if (this.running && !this.rcMode) {
       this.updateRemotes(dt);
       if (this.syncAuthority) this.updateAiHostler(dt);
       this.updateRemoteYard(dt); // self-guards when we own the yard
@@ -4083,7 +4474,7 @@ export class Game {
       this.updateRemoteTraffic(dt);
     }
 
-    if (this.running) {
+    if (this.running && !this.rcMode) {
       this.timeLeft -= dt;
       for (const warnAt of [120, 60, 30]) {
         if (this.timeLeft <= warnAt && !this.timeWarned.has(warnAt)) {
@@ -4095,7 +4486,12 @@ export class Game {
         this.timeLeft = 0;
         this.endShift("time");
       }
-      if (this.gameMode === "hostler") {
+    }
+    if (this.running) {
+      if (this.droneMode) {
+        this.updateDrone(dt);
+        this.updatePlayerVisuals(dt); // parked truck stays posed
+      } else if (this.gameMode === "hostler") {
         this.updateHostler(dt);
         this.speed = this.hostler.speed;
       } else if (this.mode === "foot") {
@@ -4106,7 +4502,7 @@ export class Game {
       } else {
         this.updatePlayer(dt);
       }
-      if (this.gameMode !== "hostler") {
+      if (this.gameMode !== "hostler" && !this.rcMode) {
         this.updateFreight(dt);
         this.updateAction(dt);
         this.updateCustomer(dt);
@@ -4116,6 +4512,8 @@ export class Game {
       // menu / end backdrop: gentle orbit, beacon flashing
       this.speed = 0;
       this.updatePlayerVisuals(dt);
+      this.syncAircraftVisibility();
+      this.poseAircraft(dt, false); // aircraft hovers by the lift
     }
     this.updateCamera(dt);
     this.updateMarker(dt);
@@ -4652,7 +5050,11 @@ export class Game {
     // governed at 8 mph, a touch less with a heavy load on the forks.
     // Simulator inching: in the precision focus view the last stretch
     // into the skid creeps — you feather it in, not ram it.
-    let maxFwd = MAX_MPH / 2.237 - loadFactor * 0.3;
+    // admin troll lift: governor deleted (~24 mph), still creeps
+    // for precision picks so freight work stays possible
+    let maxFwd = this.fancy
+      ? 24 / 2.237 - loadFactor * 0.5
+      : MAX_MPH / 2.237 - loadFactor * 0.3;
     const creeping = this.autoFpActive && !this.carrying;
     if (creeping) {
       // feather tiers: the closer the blades, the slower she creeps
@@ -4662,19 +5064,30 @@ export class Game {
       else if (engC && engC.depth > -1.8) maxFwd = Math.min(maxFwd, 1.15);
       else if (engC) maxFwd = Math.min(maxFwd, 1.7);
     }
-    const maxRev = 2.3;
+    const maxRev = this.fancy ? 4.6 : 2.3;
+    // SHIFT (or the touch DRIFT button) on the admin lift: breaks
+    // the rear loose and boosts — flames, trails, sideways
+    const boostHeld = this.fancy &&
+      (this.keys.has("shift") || this.touch.drift > 0);
+    this.drifting = boostHeld && Math.abs(this.speed) > 1.2 &&
+      Math.abs(input.steer) > 0.15;
 
     const prevSpeed = this.speed;
     if (input.drive > 0) {
-      const accel = (this.speed < -0.1 ? 4.2
-        : creeping ? 1.15 : 2.5 - loadFactor * 0.9) * input.drive;
+      const accel = (this.speed < -0.1 ? (this.fancy ? 7 : 4.2)
+        : creeping ? 1.15
+        : this.fancy
+          ? (5.2 - loadFactor * 1.2) * (boostHeld ? 1.7 : 1)
+          : 2.5 - loadFactor * 0.9) * input.drive;
       this.speed += accel * dt;
     } else if (input.drive < 0) {
-      const accel = (this.speed > 0.1 ? 4.6 : 2.0 - loadFactor * 0.6) * input.drive;
+      const accel = (this.speed > 0.1 ? (this.fancy ? 8 : 4.6)
+        : this.fancy ? 3.6 - loadFactor * 0.8
+        : 2.0 - loadFactor * 0.6) * input.drive;
       this.speed += accel * dt;
     } else {
       // lift off in the focus view and she stops right there
-      const decel = (creeping ? 2.6 : 1.1) * dt;
+      const decel = (creeping ? 2.6 : this.fancy ? 0.7 : 1.1) * dt;
       this.speed = Math.abs(this.speed) <= decel ? 0 : this.speed - Math.sign(this.speed) * decel;
     }
     this.speed = THREE.MathUtils.clamp(this.speed, -maxRev, maxFwd);
@@ -4684,22 +5097,27 @@ export class Game {
     // the steer axle cranks to almost a complete 90 degrees at creep
     // so she pivots inside her own length, calming down as travel
     // speed builds so she doesn't swap ends at 8 mph
-    const steerScale = 1.45 / (1 + Math.abs(this.speed) * 0.55);
-    const targetSteer = input.steer * Math.max(0.38, steerScale);
-    const steerRate = 7.5 * dt;
+    const steerScale = (this.fancy ? 1.7 : 1.45) /
+      (1 + Math.abs(this.speed) * (this.fancy ? 0.34 : 0.55));
+    const targetSteer = input.steer *
+      Math.max(this.fancy ? 0.55 : 0.38, steerScale);
+    const steerRate = (this.fancy ? 10 : 7.5) * dt;
     this.steer += THREE.MathUtils.clamp(targetSteer - this.steer, -steerRate, steerRate);
     let yawRate = 0;
     if (Math.abs(this.speed) > 0.02) {
       const wheelbase = 1.46;
       yawRate = THREE.MathUtils.clamp(
-        (this.speed / wheelbase) * Math.tan(-this.steer), -2.1, 2.1);
+        (this.speed / wheelbase) * Math.tan(-this.steer) *
+          (this.drifting ? 1.45 : 1),
+        this.fancy ? -3.4 : -2.1, this.fancy ? 3.4 : 2.1);
       this.heading += yawRate * dt;
       const lat = Math.abs(this.speed * yawRate);
       // governed at 8 mph: low travel-height carry does not tip.
-      // Risk only builds carrying way too high.
+      // Risk only builds carrying way too high. The admin lift
+      // simply refuses to tip — troll physics.
       const highFactor = this.forkH > 1.05
         ? (this.forkH - 1.05) * 1.5 : 0.03;
-      this.tipRisk = THREE.MathUtils.clamp(
+      this.tipRisk = this.fancy ? 0 : THREE.MathUtils.clamp(
         (lat * highFactor * (0.6 + loadFactor)) / 2.2, 0, 1.4,
       );
       if (this.tipRisk > 0.78 && this.carrying) {
@@ -4717,8 +5135,34 @@ export class Game {
     }
 
     const fwd = this.forward();
-    this.pos.x += fwd.x * this.speed * dt;
-    this.pos.z += fwd.y * this.speed * dt;
+    if (this.fancy) {
+      // drift model: velocity is a world vector split into forward
+      // + lateral parts. Grip bleeds the lateral part off fast
+      // normally, slowly while SHIFT is held — so the truck keeps
+      // sliding sideways through the turn instead of following
+      // its nose. Heading already turned above; recomposing with
+      // the new axes is what makes the slide happen.
+      const right = new THREE.Vector2(
+        Math.cos(this.heading), -Math.sin(this.heading));
+      let latVel = this.vel.x * right.x + this.vel.y * right.y;
+      const grip = this.drifting ? 1.35 : boostHeld ? 2.6 : 7.5;
+      latVel *= Math.exp(-grip * dt);
+      // counter-steer catches the slide
+      if (this.drifting && Math.sign(input.steer) ===
+          Math.sign(latVel) && Math.abs(latVel) > 0.4) {
+        latVel *= Math.exp(-2.2 * dt);
+      }
+      this.vel.set(
+        fwd.x * this.speed + right.x * latVel,
+        fwd.y * this.speed + right.y * latVel,
+      );
+      this.pos.x += this.vel.x * dt;
+      this.pos.z += this.vel.y * dt;
+    } else {
+      this.vel.set(fwd.x * this.speed, fwd.y * this.speed);
+      this.pos.x += fwd.x * this.speed * dt;
+      this.pos.z += fwd.y * this.speed * dt;
+    }
     // Customer drop-offs REVERSE down the ramp, load uphill (David):
     // carrying will-call freight forks-first (downhill) stops at the
     // ramp mouth — turn around and back down. Backing back UP the
@@ -4742,7 +5186,14 @@ export class Game {
           true);
       }
     }
+    const preCollideSpeed = this.speed;
     this.collide(dt);
+    if (this.fancy && preCollideSpeed !== 0 &&
+        Math.abs(this.speed) < Math.abs(preCollideSpeed)) {
+      // wall/freight ate some speed — the slide dies with it
+      const k = Math.abs(this.speed / preCollideSpeed);
+      this.vel.multiplyScalar(Math.max(k, 0.15));
+    }
 
     // hydraulics: lift slower under load, tilt limited. Forks lower right
     // to the floor so the blades can slide into a skid's openings; tilted
@@ -4975,6 +5426,8 @@ export class Game {
       if (Math.abs(this.sideShift) > 0.07 && Math.abs(this.speed) > 0.8) {
         stress += (Math.abs(this.sideShift) - 0.07) * Math.abs(this.speed) * 0.7;
       }
+      // admin lift: freight is strapped by pure confidence
+      if (this.fancy) stress *= 0.3;
       const settle = Math.abs(this.speed) < 0.5 && this.forkH < 0.45 && this.tilt > 0.03;
       this.loadShift = THREE.MathUtils.clamp(
         this.loadShift + (settle ? -dt * 0.25 : stress * dt), 0, 1.2,
@@ -5276,6 +5729,7 @@ export class Game {
       }
       if (p.hazmat && !p.strapped) {
         p.needsStrap = true;
+        this.refreshStrapTags(p);
         p.strapWarned = false;
         this.emitPallet(p, "resting");
         this.bark("hazmat");
@@ -5555,7 +6009,7 @@ export class Game {
         if (kind === "strap") {
           pal.strapped = true;
           pal.needsStrap = false;
-          if (pal.strapMesh) pal.strapMesh.visible = true;
+          this.refreshStrapTags(pal);
           this.carryingStrapFor = null;
           this.hazmatSecured += 1;
         this.stats.straps += 1;
@@ -5566,8 +6020,8 @@ export class Game {
           this.showToast("Hazmat strapped to the rails and tensioned +30 — back clear to finish", false);
         } else {
           pal.strapped = false;
+          this.refreshStrapTags(pal);
           this.emitPallet(pal, pal.state);
-          if (pal.strapMesh) pal.strapMesh.visible = false;
           this.score += 15;
           this.showToast("Straps off — now pull that hazmat out, keep it upright", false);
         }
@@ -6081,6 +6535,18 @@ export class Game {
     const on = phase < 0.14;
     rig.beaconLight.intensity = on ? 26 : 0;
     (rig.beacon.material as THREE.MeshStandardMaterial).emissiveIntensity = on ? 3.2 : 0.5;
+    // admin troll lift dressing: rainbow paint, neon, crown,
+    // boost flames, wheel light trails (menu preview included)
+    if (this.fancy && this.fancyTrim) {
+      const boosting = this.running && this.mode === "drive" &&
+        (this.keys.has("shift") || this.touch.drift > 0) &&
+        Math.abs(this.speed) > 1.2;
+      this.animateFancy(
+        rig, this.fancyTrim, this.fancyTrails,
+        Math.abs(this.speed), boosting,
+        this.running && this.mode === "drive" && this.gameMode === "dock",
+      );
+    }
   }
 
   private updateAi(dt: number) {
@@ -7041,14 +7507,27 @@ export class Game {
   private updateRemotes(dt: number) {
     for (const remote of this.remotes.values()) {
       const onFoot = remote.mode.startsWith("foot");
-      const active = remote.mode === "hostler"
-        ? remote.hostlerRig.group
-        : onFoot
-          ? remote.walker.group
-          : remote.rig.group;
+      const flying = remote.mode === "drone";
+      const active = flying
+        ? remote.droneRig.group
+        : remote.mode === "hostler"
+          ? remote.hostlerRig.group
+          : onFoot
+            ? remote.walker.group
+            : remote.rig.group;
       remote.rig.group.visible = remote.mode === "drive";
       remote.hostlerRig.group.visible = remote.mode === "hostler";
       remote.walker.group.visible = onFoot;
+      remote.droneRig.group.visible = flying;
+      if (flying) {
+        // altitude rides forkH; props spin, strobe blinks
+        remote.target.y = Math.max(remote.forkH, 0.55);
+        for (const prop of remote.droneRig.props) {
+          prop.rotation.y += dt * 55;
+        }
+        (remote.droneRig.strobe.material as THREE.MeshStandardMaterial)
+          .emissiveIntensity = (this.elapsed * 1.4) % 1 < 0.08 ? 4 : 0.4;
+      }
       remote.boardProp.visible = remote.mode === "foot-board";
       remote.barsProp.visible = remote.mode === "foot-bars";
       // extrapolate up to 0.3s past the last sync, then ease in —
@@ -7057,7 +7536,8 @@ export class Game {
         (performance.now() - remote.lastSyncAt) / 1000, 0.3);
       const px2 = remote.target.x + remote.vel.x * age;
       const pz2 = remote.target.z + remote.vel.z * age;
-      const predicted = new THREE.Vector3(px2, groundY(px2, pz2), pz2);
+      const predicted = new THREE.Vector3(
+        px2, flying ? remote.target.y : groundY(px2, pz2), pz2);
       active.position.lerp(predicted, Math.min(1, dt * 10));
       let diff = (remote.heading + remote.headingVel * age) -
         active.rotation.y;
@@ -7082,6 +7562,13 @@ export class Game {
           active.position.x, active.position.y + 3.3, active.position.z,
         );
       }
+      if (remote.lift === FANCY_LIFT && remote.trim) {
+        const spd = Math.hypot(remote.vel.x, remote.vel.z);
+        this.animateFancy(
+          remote.rig, remote.trim, remote.trails, spd,
+          spd > 4.2, remote.mode === "drive",
+        );
+      }
       // funny low-speed bump between lifts: honk + tiny safety ding
       if (this.running && this.gameMode === "dock" && this.mode === "drive" &&
           remote.mode === "drive") {
@@ -7101,6 +7588,20 @@ export class Game {
   private objectiveInfo(): { text: string; target: THREE.Vector3 | null } {
     const c = this.carrying;
     if (!this.running) return { text: "", target: null };
+    if (this.rcMode && !this.droneMode) {
+      return {
+        text: "🛸 RC MODE — clear dock. N deploys the aircraft, or just drive/walk the empty terminal.",
+        target: null,
+      };
+    }
+    if (this.droneMode) {
+      return {
+        text: this.hotas.aircraft === "heli"
+          ? "🚁 Little Bird — Shift/Ctrl collective, W/S+A/D cyclic, Q/E yaw. Bank to turn, flare to brake. N recalls."
+          : "🛸 Drone survey — stick flies, throttle climbs, Q/E yaw. N recalls.",
+        target: null,
+      };
+    }
     // party mode: your door waits on the hostler
     if (this.partyHostler && this.myDoor &&
         this.partyHumanDoors.includes(this.myDoor)) {
@@ -7461,6 +7962,9 @@ export class Game {
     }
   }
   leaveToMenu() {
+    this.rcMode = false;
+    this.droneMode = false;
+    this.setNpcVisible(true);
     this.running = false;
     this.radioEl?.pause(); // menu song takes over (App side)
     this.radioPlaying = false;
@@ -7522,6 +8026,37 @@ export class Game {
         this.camPos.set(this.pos.x - 2.6 - sway, 2.5, this.pos.z - 7.6);
         this.camera.position.lerp(this.camPos, Math.min(1, dt * 2.5));
         this.camera.lookAt(this.pos.x + 0.9, 1.05, this.pos.z + 0.6);
+      }
+      return;
+    }
+    if (this.droneMode) {
+      const fwd = new THREE.Vector2(
+        -Math.sin(this.droneYaw), -Math.cos(this.droneYaw));
+      if (this.droneFpv) {
+        // gimbal cam: sit at the nose, look where it points,
+        // horizon mostly level with a hint of bank
+        this.camera.position.set(
+          this.dronePos.x + fwd.x * 0.3,
+          this.dronePos.y - 0.08,
+          this.dronePos.z + fwd.y * 0.3);
+        const look = new THREE.Vector3(
+          this.dronePos.x + fwd.x * 30,
+          this.dronePos.y - 4.5 - this.dronePitch * 14,
+          this.dronePos.z + fwd.y * 30);
+        this.camera.lookAt(look);
+        this.camera.rotation.z += this.droneRoll * 0.35;
+      } else {
+        const back = this.hotas.aircraft === "heli" ? 8.5 : 6.5;
+        const desired = new THREE.Vector3(
+          this.dronePos.x - fwd.x * back,
+          this.dronePos.y + 2.4,
+          this.dronePos.z - fwd.y * back);
+        this.camera.position.lerp(
+          desired, Math.min(1, dt * 4.5));
+        this.camera.lookAt(
+          this.dronePos.x + fwd.x * 6,
+          this.dronePos.y - 0.6,
+          this.dronePos.z + fwd.y * 6);
       }
       return;
     }
@@ -8065,6 +8600,454 @@ export class Game {
     }
     if (this.jon) this.jon.group.visible = !on;
   }
+  /** Recolour every paint panel on a rig (materials named
+   *  "lift-paint" in buildForklift; ghost-fade clones keep it). */
+  private paintRig(rig: ForkliftRig, hex: number) {
+    rig.group.traverse((o) => {
+      if (o instanceof THREE.Mesh) {
+        const mats = Array.isArray(o.material) ? o.material : [o.material];
+        for (const m of mats) {
+          if (m.name === "lift-paint") {
+            const sm = m as THREE.MeshStandardMaterial;
+            sm.color.setHex(hex);
+            sm.emissive.setHex(0x000000); // fancy rainbow glow off
+          }
+        }
+      }
+    });
+  }
+  private setTrimVisible(trim: FancyTrim, on: boolean) {
+    trim.group.visible = on;
+    for (const e of trim.extras) e.visible = on;
+  }
+  /** Lift colour picker. FANCY_LIFT is the admin troll lift —
+   *  fast, drifts, light trails, rainbow paint — and only sticks
+   *  when the App says this player is the admin (Space owner or
+   *  code holder); anyone else asking for it gets plain orange. */
+  setLiftStyle(idx: number, admin = false) {
+    const wantFancy = idx === FANCY_LIFT && admin;
+    this.liftStyle = wantFancy ? FANCY_LIFT
+      : THREE.MathUtils.clamp(Math.round(idx) || 0, 0, LIFT_COLORS.length - 1);
+    this.fancy = wantFancy;
+    if (wantFancy && !this.fancyTrim) {
+      this.fancyTrim = buildFancyTrim(this.player);
+      this.fancyTrails = [new LightTrail(this.scene), new LightTrail(this.scene)];
+    }
+    if (this.fancyTrim) this.setTrimVisible(this.fancyTrim, wantFancy);
+    if (!wantFancy) {
+      for (const t of this.fancyTrails) t.clear();
+      this.drifting = false;
+      const def = LIFT_COLORS[this.liftStyle] ?? LIFT_COLORS[0];
+      if (def) this.paintRig(this.player, def.hex);
+      for (const m of this.forkMats) {
+        m.color.setHex(0xffd21f);
+        m.emissive.setHex(0xffb300);
+      }
+    } else {
+      for (const m of this.forkMats) {
+        m.color.setHex(0xff2fd6);
+        m.emissive.setHex(0xd600b8);
+      }
+      this.showToast(
+        "👑 ADMIN LIFT — SHIFT drifts + boosts. Try not to die.",
+        false);
+    }
+    this.emitHud();
+  }
+  /** Rainbow paint + neon pulse + crown bob + flames + trails for
+   *  one fancy rig. Player and fancy remotes share it. */
+  private animateFancy(
+    rig: ForkliftRig, trim: FancyTrim, trails: LightTrail[],
+    speedAbs: number, boosting: boolean, emit: boolean,
+  ) {
+    const t = this.elapsed;
+    const hue = (t * 0.14) % 1;
+    const paint = new THREE.Color().setHSL(hue, 0.85, 0.5);
+    rig.group.traverse((o) => {
+      if (o instanceof THREE.Mesh) {
+        const mats = Array.isArray(o.material) ? o.material : [o.material];
+        for (const m of mats) {
+          if (m.name === "lift-paint") {
+            const sm = m as THREE.MeshStandardMaterial;
+            sm.color.copy(paint);
+            sm.emissive.copy(paint).multiplyScalar(0.22);
+          }
+        }
+      }
+    });
+    const neonA = new THREE.Color().setHSL(hue, 1, 0.6);
+    const neonB = new THREE.Color().setHSL((hue + 0.5) % 1, 1, 0.6);
+    const [na, nb] = trim.neon;
+    if (na) { na.color.copy(neonA); na.emissive.copy(neonA); }
+    if (nb) { nb.color.copy(neonB); nb.emissive.copy(neonB); }
+    trim.underglow.color.copy(neonA);
+    trim.underglow.intensity = 12 + Math.sin(t * 6) * 4 +
+      (boosting ? 10 : 0);
+    trim.crown.rotation.y = t * 1.6;
+    trim.crown.position.y = 2.48 + Math.sin(t * 3.2) * 0.035;
+    for (const f of trim.flames) {
+      f.visible = boosting && speedAbs > 0.5;
+      if (f.visible) {
+        const flick = 0.8 + Math.random() * 0.55;
+        f.scale.set(1, flick, 1);
+        (f.material as THREE.MeshBasicMaterial).color.setHSL(
+          (hue + 0.55) % 1, 1, 0.62);
+      }
+    }
+    // light trails off both rear wheels while rolling
+    const gy = rig.group.position.y;
+    trails.forEach((trail, i) => {
+      if (emit && speedAbs > 1.4) {
+        const local = new THREE.Vector3(i ? 0.53 : -0.53, 0.1, 0.95);
+        const wp = rig.group.localToWorld(local);
+        trail.emit(wp.x, gy + 0.09, wp.z, t);
+      }
+      trail.update(t, (hue + i * 0.5) % 1);
+    });
+  }
+  // ---------------------------------------------------------- drone / RC heli
+  setHotasSettings(h: HotasSettings) {
+    this.hotas = { ...h };
+    this.syncAircraftVisibility();
+    this.emitHud();
+  }
+  private ensureAircraft() {
+    if (!this.droneRig) {
+      this.droneRig = buildDrone();
+      this.droneRig.group.visible = false;
+      this.scene.add(this.droneRig.group);
+    }
+    if (!this.heliRig) {
+      this.heliRig = buildHeli();
+      this.heliRig.group.visible = false;
+      this.scene.add(this.heliRig.group);
+    }
+  }
+  private syncAircraftVisibility() {
+    this.ensureAircraft();
+    const show = this.droneMode || !this.running;
+    if (this.droneRig) {
+      this.droneRig.group.visible = show && this.hotas.aircraft === "quad";
+    }
+    if (this.heliRig) {
+      this.heliRig.group.visible = show && this.hotas.aircraft === "heli";
+    }
+  }
+  /** N key / menu button: deploy the aircraft above wherever you
+   *  are, or recall it and hand control back to the truck. */
+  toggleDrone() {
+    if (!this.running) return;
+    this.ensureAircraft();
+    this.droneMode = !this.droneMode;
+    if (this.droneMode) {
+      const spot = this.playerSpot();
+      this.dronePos.set(spot.x, groundY(spot.x, spot.z) + 5.5, spot.z);
+      this.droneVel.set(0, 0, 0);
+      this.droneYaw = this.gameMode === "hostler"
+        ? this.hostler.heading : this.heading;
+      this.speed = 0;
+      this.showToast(
+        this.hotas.aircraft === "heli"
+          ? "🚁 Little Bird up — collective climbs, cyclic flies, bank to turn. N recalls"
+          : "🛸 Drone up — HOTAS stick + throttle, Q/E yaw, N recalls",
+        false);
+    } else {
+      this.showToast("Aircraft recalled — back to work", false);
+    }
+    this.syncAircraftVisibility();
+    this.emitHud();
+  }
+  /** Shape one raw axis: deadzone (rescaled so full throw still
+   *  reaches 1), expo soft-centre, sensitivity, invert. This is
+   *  what makes it feel good instead of twitchy. */
+  private shapeAxis(v: number, sens: number, invert: boolean): number {
+    const dz = this.hotas.deadzone;
+    let x = Math.abs(v) < dz ? 0
+      : Math.sign(v) * (Math.abs(v) - dz) / Math.max(0.01, 1 - dz);
+    const expo = this.hotas.expo;
+    x = (1 - expo) * x + expo * x * x * x;
+    return THREE.MathUtils.clamp(x * sens * (invert ? -1 : 1), -1.25, 1.25);
+  }
+  /** Read HOTAS/gamepad input. Auto-mapping: a stick device gives
+   *  roll/pitch/twist-yaw, a throttle device gives collective,
+   *  pedals (3rd device) give yaw; a lone standard gamepad maps
+   *  left stick move / right stick yaw+climb. Explicit mapping
+   *  from the settings section always wins. */
+  private readHotas(): {
+    pitch: number; roll: number; yaw: number; throttle: number;
+    boost: boolean; present: boolean;
+  } {
+    const out = {
+      pitch: 0, roll: 0, yaw: 0, throttle: 0, boost: false,
+      present: false,
+    };
+    let pads: Gamepad[] = [];
+    try {
+      pads = (navigator.getGamepads?.() ?? [])
+        .filter((g): g is Gamepad => !!g && g.connected);
+    } catch { pads = []; }
+    if (!pads.length) {
+      this.dronePadName = "";
+      return out;
+    }
+    out.present = true;
+    const h = this.hotas;
+    const byId = (re: RegExp) => pads.findIndex((g) => re.test(g.id));
+    let stickIdx = byId(/stick|joystick|hotas|t\.?16000|warthog|gladiator|vkb|virpil|flight/i);
+    let thrIdx = byId(/throttle|twcs|quadrant|collective/i);
+    if (stickIdx < 0) stickIdx = 0;
+    if (thrIdx < 0 && pads.length > 1) {
+      thrIdx = pads.findIndex((_, i) => i !== stickIdx);
+    }
+    const pedalIdx = pads.findIndex(
+      (_, i) => i !== stickIdx && i !== thrIdx);
+    const standardPad = pads.length === 1 &&
+      pads[0]?.mapping === "standard";
+    const axis = (dev: number, ax: number): number => {
+      const g = pads[dev];
+      return g && ax >= 0 && ax < g.axes.length ? (g.axes[ax] ?? 0) : 0;
+    };
+    const pick = (
+      dev: number, ax: number, autoDev: number, autoAx: number,
+    ) => axis(dev >= 0 ? dev : autoDev, ax >= 0 ? ax : autoAx);
+    const rawRoll = pick(h.rollDev, h.rollAxis, stickIdx, 0);
+    const rawPitch = pick(h.pitchDev, h.pitchAxis, stickIdx, 1);
+    const rawYaw = standardPad && h.yawAxis < 0
+      ? axis(0, 2)
+      : pick(h.yawDev, h.yawAxis,
+          pedalIdx >= 0 ? pedalIdx : stickIdx,
+          pedalIdx >= 0 ? 0 : 2);
+    const rawThr = standardPad && h.throttleAxis < 0
+      ? axis(0, 3)
+      : pick(h.throttleDev, h.throttleAxis,
+          thrIdx >= 0 ? thrIdx : stickIdx,
+          thrIdx >= 0 ? 0 : 3);
+    out.roll = this.shapeAxis(rawRoll, h.sensitivity, h.invertRoll);
+    // stick forward (axis -1) = nose down / fly forward
+    out.pitch = this.shapeAxis(rawPitch, h.sensitivity, !h.invertPitch);
+    out.yaw = this.shapeAxis(rawYaw, h.yawSensitivity, h.invertYaw);
+    // throttle forward (axis -1 on most units) = climb/collective up
+    out.throttle = this.shapeAxis(
+      rawThr, h.throttleSensitivity, !h.invertThrottle);
+    const btn = (dev: number, b: number, autoB: number) =>
+      !!pads[dev >= 0 ? dev : stickIdx]
+        ?.buttons[b >= 0 ? b : autoB]?.pressed;
+    out.boost = btn(h.boostDev, h.boostBtn, 0);
+    // camera button toggles FPV/chase on the press edge
+    const camBtn = btn(h.camDev, h.camBtn, 1);
+    if (camBtn && !this.droneCamBtn) this.droneFpv = !this.droneFpv;
+    this.droneCamBtn = camBtn;
+    this.dronePadName = pads
+      .map((g) => g.id.replace(/\s*\(.*\)\s*/g, "").slice(0, 34))
+      .join(" + ");
+    return out;
+  }
+  private updateDrone(dt: number) {
+    const heli = this.hotas.aircraft === "heli";
+    const pad = this.readHotas();
+    const k = this.keys;
+    // keyboard blends with HOTAS (whichever is pushed harder wins)
+    const kbPitch = (k.has("w") ? 1 : 0) + (k.has("s") ? -1 : 0);
+    const kbRoll = (k.has("d") ? 1 : 0) + (k.has("a") ? -1 : 0);
+    const kbYaw = (k.has("e") ? 1 : 0) + (k.has("q") ? -1 : 0);
+    // WARDOGS Little Bird layout on keys for the heli: Shift/Ctrl
+    // collective, W/S + A/D cyclic, Q/E yaw. R/F still work too.
+    const kbThr = (k.has(this.binds.liftUp) ? 1 : 0) +
+      (k.has(this.binds.liftDown) ? -1 : 0) +
+      (heli
+        ? (k.has("shift") ? 1 : 0) + (k.has("control") ? -1 : 0)
+        : 0);
+    const blend = (a: number, b: number) =>
+      Math.abs(a) > Math.abs(b) ? a : b;
+    const pitch = blend(pad.pitch, kbPitch);
+    const roll = blend(pad.roll, kbRoll);
+    const yawIn = blend(pad.yaw, kbYaw);
+    const throttle = THREE.MathUtils.clamp(
+      blend(pad.throttle, kbThr), -1.25, 1.25);
+    const boost = pad.boost || (!heli && k.has("shift"));
+    const fwd = new THREE.Vector2(
+      -Math.sin(this.droneYaw), -Math.cos(this.droneYaw));
+    const right = new THREE.Vector2(
+      Math.cos(this.droneYaw), -Math.sin(this.droneYaw));
+    const hSpeed0 = Math.hypot(this.droneVel.x, this.droneVel.z);
+    // yaw: pedals/twist/QE. Heli adds turn coordination (banking
+    // swings the nose around, WARDOGS-style) + a whisper of torque
+    // yaw when you pull collective.
+    let yawRate = yawIn * (heli ? 1.35 : 1.9);
+    if (heli) {
+      yawRate += -this.droneRoll *
+        Math.min(1, hSpeed0 / 14) * 1.15;
+      yawRate += throttle * 0.09;
+    }
+    this.droneYaw -= yawRate * dt;
+    if (heli) {
+      // Little Bird, arcadey: the rotor disc tilt IS the thrust.
+      // Cyclic tilts the disc (envelope-limited), the fuselage
+      // follows with lag, momentum carries a long way, and the
+      // assists (stability + auto-hover) only bite when the cyclic
+      // is near neutral — release to settle into a hover.
+      const tiltAmt = 0.55;
+      const sway = Math.sin(this.elapsed * 1.7) * 0.02;
+      this.dronePitch += ((pitch * tiltAmt) - this.dronePitch) *
+        Math.min(1, dt * 2.7);
+      this.droneRoll += ((-roll * tiltAmt + sway) - this.droneRoll) *
+        Math.min(1, dt * 2.7);
+      const thrust = 14.5 * (0.75 + Math.max(0, throttle) * 0.35);
+      this.droneVel.x +=
+        (fwd.x * this.dronePitch - right.x * this.droneRoll) *
+        thrust * dt;
+      this.droneVel.z +=
+        (fwd.y * this.dronePitch - right.y * this.droneRoll) *
+        thrust * dt;
+      const cyclicNeutral =
+        Math.abs(pitch) < 0.12 && Math.abs(roll) < 0.12;
+      // flare: nose-up against forward speed bleeds it off fast
+      const fwdSpeed =
+        this.droneVel.x * fwd.x + this.droneVel.z * fwd.y;
+      const flaring = pitch < -0.25 && fwdSpeed > 4;
+      const dampRate = cyclicNeutral ? 0.85 : 0.2;
+      const damp = Math.exp(-(dampRate + (flaring ? 0.9 : 0)) * dt);
+      this.droneVel.x *= damp;
+      this.droneVel.z *= damp;
+    } else {
+      // quad: attitude tilt IS the thrust, like the real thing —
+      // but snappy, with strong self-level damping when centred
+      const tiltAmt = 0.5;
+      this.dronePitch += ((pitch * tiltAmt) - this.dronePitch) *
+        Math.min(1, dt * 6);
+      this.droneRoll += ((-roll * tiltAmt) - this.droneRoll) *
+        Math.min(1, dt * 6);
+      const thrust = 26 * (boost ? 1.6 : 1);
+      this.droneVel.x +=
+        (fwd.x * this.dronePitch - right.x * this.droneRoll) *
+        thrust * dt;
+      this.droneVel.z +=
+        (fwd.y * this.dronePitch - right.y * this.droneRoll) *
+        thrust * dt;
+      const damp = Math.exp(-1.35 * dt);
+      this.droneVel.x *= damp;
+      this.droneVel.z *= damp;
+    }
+    const maxSpeed = (heli ? 24 : 16) * (boost ? 1.45 : 1);
+    const hSpeed = Math.hypot(this.droneVel.x, this.droneVel.z);
+    if (hSpeed > maxSpeed) {
+      this.droneVel.x *= maxSpeed / hSpeed;
+      this.droneVel.z *= maxSpeed / hSpeed;
+    }
+    // collective: centre = hover (auto-hover assist), push = climb,
+    // release the keys and she holds altitude. Heli collective
+    // spools with lag; ground effect cushions the last metres and
+    // translational lift gives a little free climb at speed.
+    // Real collective feel (David): with a HOTAS present the
+    // throttle is a position, not a spring — idle at the bottom of
+    // its travel, hover detent ~55% up, full travel climbs hard.
+    // Keyboard-only keeps rate control (hold Shift/R to climb,
+    // release to hover). The quad keeps spring-centre throttle
+    // like a real drone controller.
+    let climbTarget: number;
+    if (heli && pad.present && Math.abs(kbThr) === 0) {
+      const collective = THREE.MathUtils.clamp(
+        (pad.throttle + 1) / 2, 0, 1);
+      climbTarget = THREE.MathUtils.clamp(
+        (collective - 0.55) * 15, -7.5, 6.8);
+    } else {
+      climbTarget = throttle * (heli ? 7.5 : 6) * (boost ? 1.4 : 1);
+    }
+    if (heli) {
+      const agl = this.dronePos.y -
+        groundY(this.dronePos.x, this.dronePos.z);
+      if (agl < 2.4 && climbTarget < 0) {
+        climbTarget *= Math.max(0.25, agl / 2.4);
+      }
+      if (Math.abs(throttle) < 0.1) {
+        climbTarget += Math.min(hSpeed, 16) * 0.05;
+      }
+      // vortex ring: sinking fast with no airspeed = settling
+      // with power. Push cyclic forward to fly out of it.
+      if (this.droneVel.y < -5 && hSpeed < 3.5 && agl > 3) {
+        this.droneVel.y -= 3.2 * dt;
+        this.droneRoll += Math.sin(this.elapsed * 23) * 0.004;
+        if (this.elapsed - this.vrsToastAt > 8) {
+          this.vrsToastAt = this.elapsed;
+          this.showToast(
+            "⚠ Vortex ring — push cyclic forward to fly out of it!",
+            true);
+        }
+      }
+    }
+    this.droneVel.y += (climbTarget - this.droneVel.y) *
+      Math.min(1, dt * (heli ? 1.7 : 3.5));
+    this.dronePos.addScaledVector(this.droneVel, dt);
+    // soft bounds: whole terminal + yard, sensible ceiling
+    this.dronePos.x = THREE.MathUtils.clamp(this.dronePos.x, -78, 52);
+    this.dronePos.z = THREE.MathUtils.clamp(this.dronePos.z, -70, 52);
+    const floorY = groundY(this.dronePos.x, this.dronePos.z) + 0.55;
+    this.dronePos.y = THREE.MathUtils.clamp(this.dronePos.y, floorY, 46);
+    if (this.dronePos.y <= floorY + 0.01 && this.droneVel.y < 0) {
+      this.droneVel.y = 0;
+    }
+    this.poseAircraft(dt, true);
+    this.speed = 0;
+    this.audio.setEngine(0.3 + Math.abs(throttle) * 0.4, false);
+  }
+  /** Pose whichever aircraft is selected; menu preview hovers it
+   *  beside the lift with rotors turning. */
+  private poseAircraft(dt: number, flying: boolean) {
+    this.ensureAircraft();
+    this.dronePropSpin += dt * (flying ? 55 : 26);
+    const strobeOn = (this.elapsed * 1.4) % 1 < 0.08;
+    if (this.hotas.aircraft === "quad" && this.droneRig) {
+      const rig = this.droneRig;
+      if (flying) {
+        rig.group.position.copy(this.dronePos);
+        rig.group.rotation.order = "YXZ";
+        rig.group.rotation.set(
+          this.dronePitch, this.droneYaw, this.droneRoll);
+      } else {
+        rig.group.position.set(
+          this.pos.x + 2.4,
+          2.1 + Math.sin(this.elapsed * 1.8) * 0.14,
+          this.pos.z - 0.6);
+        rig.group.rotation.set(
+          Math.sin(this.elapsed * 1.3) * 0.05,
+          this.elapsed * 0.35,
+          Math.cos(this.elapsed * 1.1) * 0.05);
+      }
+      rig.props.forEach((prop, i) => {
+        prop.rotation.y = this.dronePropSpin * (i % 2 ? -1 : 1);
+      });
+      (rig.strobe.material as THREE.MeshStandardMaterial)
+        .emissiveIntensity = strobeOn ? 4 : 0.4;
+      rig.gimbal.rotation.x = flying ? -this.dronePitch * 0.7 : 0;
+    }
+    if (this.hotas.aircraft === "heli" && this.heliRig) {
+      const rig = this.heliRig;
+      if (flying) {
+        rig.group.position.copy(this.dronePos);
+        rig.group.rotation.order = "YXZ";
+        rig.group.rotation.set(
+          this.dronePitch, this.droneYaw, this.droneRoll);
+      } else {
+        rig.group.position.set(
+          this.pos.x + 2.7,
+          2.3 + Math.sin(this.elapsed * 1.5) * 0.12,
+          this.pos.z - 0.4);
+        rig.group.rotation.set(
+          Math.sin(this.elapsed * 1.2) * 0.04,
+          this.elapsed * 0.3,
+          Math.cos(this.elapsed) * 0.04);
+      }
+      // rotor disc leads the fuselage into the cyclic, Little
+      // Bird-style — you see the disc bite before the body follows
+      rig.mainRotor.rotation.order = "YXZ";
+      rig.mainRotor.rotation.y = this.dronePropSpin * 0.85;
+      rig.mainRotor.rotation.x = flying ? this.dronePitch * 0.4 : 0;
+      rig.mainRotor.rotation.z = flying ? this.droneRoll * 0.4 : 0;
+      rig.tailRotor.rotation.x = this.dronePropSpin * 2.4;
+      (rig.strobe.material as THREE.MeshStandardMaterial)
+        .emissiveIntensity = strobeOn ? 4 : 0.4;
+    }
+  }
   setCharacter(id: string, vestIdx: number) {
     this.characterId = id;
     // Bryant's Bud Light rides in the cupholder while he drives
@@ -8200,11 +9183,9 @@ export class Game {
     const prev = pallet.state;
     pallet.dest = p.dest;
     pallet.scanned = p.scanned;
-    if (p.strapped !== undefined) {
-      pallet.strapped = p.strapped;
-      if (pallet.strapMesh) pallet.strapMesh.visible = p.strapped;
-    }
+    if (p.strapped !== undefined) pallet.strapped = p.strapped;
     if (p.needsStrap !== undefined) pallet.needsStrap = p.needsStrap;
+    this.refreshStrapTags(pallet);
     if (p.state === "carried" || p.state === "claimed") {
       pallet.state = "carried";
       pallet.group.visible = false; // teammate has it on their forks
@@ -10442,6 +11423,15 @@ export class Game {
       ended: this.ended,
       timeLeft: Math.max(0, this.timeLeft),
       speedMph: Math.abs(this.speed) * 2.237,
+      fancyLift: this.fancy,
+      rcMode: this.rcMode,
+      drone: {
+        active: this.droneMode,
+        altFt: Math.round(this.dronePos.y * 3.281),
+        padName: this.dronePadName,
+        fpv: this.droneFpv,
+        aircraft: this.hotas.aircraft,
+      },
       forkInches: Math.max(0, this.forkH * 39.37),
       sideShiftInches: this.sideShift * 39.37,
       character: this.hostlerName(),

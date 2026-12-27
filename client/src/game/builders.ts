@@ -966,10 +966,14 @@ function paintMaterial(base: THREE.Material): THREE.MeshStandardMaterial {
     g.fillStyle = grad;
     g.fillRect(0, h * 0.7, w, h * 0.3);
   }, [2, 1]);
-  return new THREE.MeshStandardMaterial({
+  const m = new THREE.MeshStandardMaterial({
     color: src.color?.getHex() ?? 0xf2a007,
     map: tex, roughness: 0.42, metalness: 0.18,
   });
+  // named so the engine can recolour a truck live (lift colour
+  // picker) — clones made for the ghost-lift fade keep the name
+  m.name = "lift-paint";
+  return m;
 }
 
 function hazardTex(): THREE.CanvasTexture {
@@ -1478,6 +1482,412 @@ export function buildForklift(
   };
 }
 
+// ---------------------------------------------------------- lift colours
+/** Public lift paint choices (menu picker). Index is what syncs in
+ *  co-op rooms; keep the order stable. */
+export const LIFT_COLORS: Array<{ name: string; hex: number; css: string }> = [
+  { name: "Freight Orange", hex: 0xe85d04, css: "#e85d04" },
+  { name: "Royal Purple", hex: 0x4d148c, css: "#4d148c" },
+  { name: "Dock White", hex: 0xe9e7e2, css: "#e9e7e2" },
+  { name: "Hi-Vis Yellow", hex: 0xf2a007, css: "#f2a007" },
+  { name: "Signal Red", hex: 0xc0272d, css: "#c0272d" },
+  { name: "Yard Blue", hex: 0x1f5fa8, css: "#1f5fa8" },
+  { name: "Safety Green", hex: 0x1e9e57, css: "#1e9e57" },
+  { name: "Midnight Black", hex: 0x1c1e24, css: "#1c1e24" },
+  { name: "Bubblegum Pink", hex: 0xff5fa2, css: "#ff5fa2" },
+  { name: "Lagoon Teal", hex: 0x0e9594, css: "#0e9594" },
+];
+/** The admin troll lift. Never in the public picker — the App only
+ *  offers it to the Space owner / code holder (David). */
+export const FANCY_LIFT = 99;
+
+export interface FancyTrim {
+  group: THREE.Group;
+  /** trim parented elsewhere (mast strips, wheel rings) — toggle
+   *  visible together with group */
+  extras: THREE.Object3D[];
+  /** neon materials the engine hue-cycles */
+  neon: THREE.MeshStandardMaterial[];
+  /** exhaust flame cones, scaled by throttle/boost */
+  flames: THREE.Mesh[];
+  crown: THREE.Group;
+  underglow: THREE.PointLight;
+}
+
+/** Dress a plain truck up as the admin troll lift: carbon spoiler,
+ *  neon underglow + side skirts + mast strips, roof light bar, gold
+ *  crown on the guard, twin exhaust flames, glowing wheel rings.
+ *  Pure dressing — speed/drift/trails live in the engine. Built
+ *  once per rig and toggled visible, so switching back to a normal
+ *  colour is instant. */
+export function buildFancyTrim(rig: ForkliftRig): FancyTrim {
+  const group = new THREE.Group();
+  const neonMat = (color: number) => new THREE.MeshStandardMaterial({
+    color, emissive: color, emissiveIntensity: 2.4,
+    roughness: 0.3, metalness: 0.1,
+  });
+  const neonA = neonMat(0xff2fd6); // magenta
+  const neonB = neonMat(0x22d3ee); // cyan
+  const carbon = new THREE.MeshStandardMaterial({
+    color: 0x101216, roughness: 0.32, metalness: 0.65,
+  });
+  const gold = new THREE.MeshStandardMaterial({
+    color: 0xf5c518, roughness: 0.22, metalness: 0.95,
+    emissive: 0x6a4d00, emissiveIntensity: 0.35,
+  });
+
+  // ---- rear spoiler on the counterweight: two uprights + wing
+  for (const s of [-1, 1]) {
+    const up = box(0.05, 0.42, 0.16, carbon, s * 0.42, 1.28, 1.3);
+    up.rotation.x = 0.18;
+    group.add(up);
+    group.add(box(0.02, 0.3, 0.34, carbon, s * 0.72, 1.56, 1.38)); // end plate
+  }
+  const wing = rbox(1.46, 0.045, 0.36, carbon, 0, 1.56, 1.38, 0.02);
+  wing.rotation.x = 0.22;
+  group.add(wing);
+  const wingLip = box(1.46, 0.03, 0.03, neonA, 0, 1.6, 1.55);
+  wingLip.rotation.x = 0.22;
+  group.add(wingLip);
+
+  // ---- neon side skirts + front splitter + underglow pool
+  for (const s of [-1, 1]) {
+    group.add(box(0.03, 0.07, 1.9, neonB, s * 0.56, 0.16, 0.1));
+    group.add(box(0.03, 0.05, 0.7, neonA, s * 0.56, 0.88, -0.35));
+  }
+  group.add(box(1.06, 0.06, 0.22, carbon, 0, 0.14, -0.86)); // splitter
+  group.add(box(1.06, 0.025, 0.03, neonA, 0, 0.18, -0.97));
+  const pool = new THREE.Mesh(
+    new THREE.PlaneGeometry(2.3, 3.9),
+    new THREE.MeshBasicMaterial({
+      color: 0xff2fd6, transparent: true, opacity: 0.3,
+      blending: THREE.AdditiveBlending, depthWrite: false,
+    }),
+  );
+  pool.rotation.x = -Math.PI / 2;
+  pool.position.set(0, 0.03, 0.15);
+  pool.renderOrder = 2;
+  group.add(pool);
+  const underglow = new THREE.PointLight(0xff2fd6, 14, 6.5, 1.8);
+  underglow.position.set(0, 0.35, 0.15);
+  group.add(underglow);
+
+  // ---- roof light bar across the overhead guard front
+  group.add(rbox(1.06, 0.09, 0.09, carbon, 0, 2.42, -0.66, 0.03));
+  for (let i = 0; i < 5; i++) {
+    const pod = cyl(0.045, 0.045, 0.05, i % 2 ? neonB : neonA,
+      -0.4 + i * 0.2, 2.42, -0.72, 14);
+    pod.rotation.x = Math.PI / 2;
+    group.add(pod);
+    const halo = glowSprite(0.42, i % 2 ? 0x22d3ee : 0xff2fd6, 0.5);
+    halo.position.set(-0.4 + i * 0.2, 2.42, -0.78);
+    group.add(halo);
+  }
+
+  // ---- gold crown perched on the guard (troll royalty)
+  const crown = new THREE.Group();
+  const band = cyl(0.21, 0.23, 0.13, gold, 0, 0, 0, 20);
+  crown.add(band);
+  for (let i = 0; i < 6; i++) {
+    const a = (i / 6) * Math.PI * 2;
+    const spike = cyl(0.001, 0.055, 0.2, gold,
+      Math.cos(a) * 0.19, 0.15, Math.sin(a) * 0.19, 8);
+    crown.add(spike);
+    crown.add(ball(0.032, i % 2 ? neonA : neonB,
+      Math.cos(a) * 0.19, 0.27, Math.sin(a) * 0.19));
+  }
+  crown.position.set(0.28, 2.48, 0.55);
+  crown.rotation.z = 0.12;
+  group.add(crown);
+
+  // ---- twin exhaust stacks with boost flames out the back
+  const flames: THREE.Mesh[] = [];
+  for (const s of [-1, 1]) {
+    const stack = cyl(0.045, 0.055, 0.5, MAT.chrome, s * 0.34, 0.52, 1.42, 14);
+    stack.rotation.x = Math.PI / 2 - 0.25;
+    group.add(stack);
+    const flame = new THREE.Mesh(
+      new THREE.ConeGeometry(0.075, 0.62, 14, 1, true),
+      new THREE.MeshBasicMaterial({
+        color: 0x38b6ff, transparent: true, opacity: 0.75,
+        blending: THREE.AdditiveBlending, depthWrite: false,
+        side: THREE.DoubleSide, fog: false,
+      }),
+    );
+    flame.rotation.x = -Math.PI / 2 - 0.25; // cone tip points +Z, out the back
+    flame.position.set(s * 0.34, 0.46, 1.78);
+    flame.visible = false;
+    group.add(flame);
+    flames.push(flame);
+  }
+
+  // ---- neon mast strips (ride the tilt with the mast)
+  const extras: THREE.Object3D[] = [];
+  for (const s of [-1, 1]) {
+    const strip = box(0.03, 2.7, 0.03, s < 0 ? neonA : neonB,
+      s * 0.535, 1.5, -0.02);
+    strip.visible = false;
+    rig.mast.add(strip);
+    extras.push(strip);
+  }
+  // ---- glowing wheel rings, spinning with the wheels
+  const ring = (r: number, m: THREE.Material, x: number) => {
+    const t = new THREE.Mesh(new THREE.TorusGeometry(r, 0.02, 8, 36), m);
+    t.rotation.y = Math.PI / 2;
+    t.position.x = x;
+    return t;
+  };
+  rig.frontWheels.forEach((w, i) => {
+    const r = ring(0.3, i ? neonB : neonA, i ? 0.15 : -0.15);
+    r.visible = false;
+    w.add(r);
+    extras.push(r);
+  });
+  rig.rearWheels.forEach((pivot, i) => {
+    const w = pivot.children[0];
+    if (w) {
+      const r = ring(0.21, i ? neonA : neonB, i ? 0.12 : -0.12);
+      r.visible = false;
+      w.add(r);
+      extras.push(r);
+    }
+  });
+
+  group.visible = false;
+  rig.group.add(group);
+  return { group, extras, neon: [neonA, neonB], flames, crown, underglow };
+}
+
+// ------------------------------------------------------------------ drone
+export interface DroneRig {
+  group: THREE.Group;
+  props: THREE.Group[]; // spin these
+  strobe: THREE.Mesh;
+  gimbal: THREE.Group;
+}
+
+/** Quadcopter survey drone (David's HOTAS toy): carbon X frame,
+ *  four motors with blurred prop discs + real blades, gimbal
+ *  camera underneath, nav LEDs (red left / green right / white
+ *  strobe rear), landing legs. Origin at body centre, nose -Z. */
+export function buildDrone(): DroneRig {
+  const group = new THREE.Group();
+  const carbon = new THREE.MeshStandardMaterial({
+    color: 0x171a20, roughness: 0.35, metalness: 0.6,
+  });
+  const accent = new THREE.MeshStandardMaterial({
+    color: 0xff6200, roughness: 0.4, metalness: 0.3,
+    emissive: 0x431a00, emissiveIntensity: 0.5,
+  });
+  // body: rounded shell + top battery hump + nose sensor bar
+  group.add(rbox(0.34, 0.13, 0.46, carbon, 0, 0, 0, 0.05));
+  group.add(rbox(0.24, 0.07, 0.3, carbon, 0, 0.09, 0.03, 0.03));
+  group.add(box(0.2, 0.02, 0.05, accent, 0, 0.135, -0.1));
+  group.add(rbox(0.26, 0.07, 0.06, MAT.blackPlastic, 0, -0.01, -0.25, 0.02));
+  for (const sx of [-1, 1]) {
+    const eye = ball(0.028, MAT.chrome, sx * 0.07, -0.01, -0.285);
+    group.add(eye);
+  }
+  // DG tail fin so it reads as ours from behind
+  const fin = box(0.02, 0.14, 0.12, accent, 0, 0.1, 0.24);
+  fin.rotation.x = -0.35;
+  group.add(fin);
+
+  const props: THREE.Group[] = [];
+  const propDiscMat = new THREE.MeshBasicMaterial({
+    color: 0xcfd6de, transparent: true, opacity: 0.16,
+    side: THREE.DoubleSide, depthWrite: false,
+  });
+  for (const sx of [-1, 1]) {
+    for (const sz of [-1, 1]) {
+      const mx = sx * 0.34;
+      const mz = sz * 0.34;
+      // arm out to the motor, angled in plan (X quad)
+      const arm = rodBetween(
+        new THREE.Vector3(sx * 0.1, 0.02, sz * 0.12),
+        new THREE.Vector3(mx, 0.05, mz), 0.028, carbon, 0.024);
+      group.add(arm);
+      group.add(cyl(0.045, 0.055, 0.07, MAT.darkSteel, mx, 0.07, mz, 14));
+      group.add(cyl(0.02, 0.02, 0.05, MAT.chrome, mx, 0.12, mz, 10));
+      const prop = new THREE.Group();
+      prop.position.set(mx, 0.145, mz);
+      const disc = new THREE.Mesh(
+        new THREE.CircleGeometry(0.21, 28), propDiscMat);
+      disc.rotation.x = -Math.PI / 2;
+      prop.add(disc);
+      for (let b = 0; b < 2; b++) {
+        const blade = box(0.4, 0.006, 0.045, MAT.blackPlastic, 0, 0, 0);
+        blade.rotation.y = b * Math.PI / 2 + 0.4;
+        blade.rotation.z = 0.12;
+        prop.add(blade);
+      }
+      const tipA = box(0.05, 0.008, 0.05, accent, 0.185, 0, 0);
+      const tipB = box(0.05, 0.008, 0.05, accent, -0.185, 0, 0);
+      prop.add(tipA, tipB);
+      group.add(prop);
+      props.push(prop);
+      // landing leg under each motor
+      group.add(rodBetween(
+        new THREE.Vector3(mx * 0.82, -0.04, mz * 0.82),
+        new THREE.Vector3(mx * 0.9, -0.24, mz * 0.9), 0.016, carbon));
+      group.add(ball(0.026, MAT.rubber, mx * 0.9, -0.25, mz * 0.9));
+    }
+  }
+  // nav LEDs: red port / green starboard on the front arms
+  const led = (color: number, x: number, z: number) => {
+    const m = new THREE.MeshStandardMaterial({
+      color, emissive: color, emissiveIntensity: 2.6, roughness: 0.3,
+    });
+    const s = ball(0.032, m, x, 0.02, z);
+    group.add(s);
+    const halo = glowSprite(0.34, color, 0.55);
+    halo.position.set(x, 0.02, z);
+    group.add(halo);
+    return s;
+  };
+  led(0xff2222, -0.36, -0.36);
+  led(0x22ff66, 0.36, -0.36);
+  const strobe = led(0xffffff, 0, 0.27);
+  // gimbal camera underneath, lens forward-down
+  const gimbal = new THREE.Group();
+  gimbal.position.set(0, -0.1, -0.14);
+  gimbal.add(ball(0.075, MAT.blackPlastic, 0, 0, 0));
+  const lens = cyl(0.04, 0.045, 0.05, MAT.chrome, 0, -0.01, -0.06, 16);
+  lens.rotation.x = Math.PI / 2 - 0.5;
+  gimbal.add(lens);
+  const glass = ball(0.032, new THREE.MeshStandardMaterial({
+    color: 0x0a1a2e, roughness: 0.1, metalness: 0.8,
+    emissive: 0x113355, emissiveIntensity: 0.7,
+  }), 0, -0.03, -0.085);
+  gimbal.add(glass);
+  group.add(gimbal);
+  // downward spotlight pool so it reads at dusk
+  const spot = new THREE.SpotLight(0xfff2d8, 30, 16, 0.6, 0.7, 1.4);
+  spot.position.set(0, -0.08, 0);
+  spot.target.position.set(0, -6, 0);
+  group.add(spot);
+  group.add(spot.target);
+  return { group, props, strobe, gimbal };
+}
+
+export interface HeliRig {
+  group: THREE.Group;
+  mainRotor: THREE.Group;
+  tailRotor: THREE.Group;
+  strobe: THREE.Mesh;
+}
+
+/** RC helicopter (David's second HOTAS toy): glossy canopy pod,
+ *  tail boom + fin + tail rotor, skid gear, two-blade main rotor
+ *  with a blur disc. Origin at body centre, nose -Z. Bigger than
+ *  the quad — it's a proper 700-size RC heli. */
+export function buildHeli(): HeliRig {
+  const group = new THREE.Group();
+  const shell = new THREE.MeshStandardMaterial({
+    color: 0xc0272d, roughness: 0.22, metalness: 0.35,
+    emissive: 0x2a0505, emissiveIntensity: 0.4,
+  });
+  const carbon = new THREE.MeshStandardMaterial({
+    color: 0x171a20, roughness: 0.35, metalness: 0.6,
+  });
+  const white = new THREE.MeshStandardMaterial({
+    color: 0xf2f0ea, roughness: 0.3, metalness: 0.2,
+  });
+  // canopy pod: teardrop body, tinted bubble, white cheatline
+  const body = ball(0.34, shell, 0, 0, -0.08, 0.78, 0.82, 1.55);
+  group.add(body);
+  const bubble = ball(0.27, new THREE.MeshStandardMaterial({
+    color: 0x0d1b2a, roughness: 0.08, metalness: 0.7,
+    emissive: 0x0a2438, emissiveIntensity: 0.5,
+  }), 0, 0.06, -0.3, 0.72, 0.72, 1.05);
+  group.add(bubble);
+  group.add(rbox(0.56, 0.07, 0.7, white, 0, -0.16, -0.05, 0.03));
+  group.add(box(0.1, 0.05, 0.3, carbon, 0, 0.3, 0.05)); // doghouse
+  // tail boom + fins + tail rotor
+  const boom = rodBetween(
+    new THREE.Vector3(0, 0.05, 0.32),
+    new THREE.Vector3(0, 0.14, 1.55), 0.055, carbon, 0.032);
+  group.add(boom);
+  group.add(box(0.34, 0.025, 0.16, shell, 0, 0.1, 1.28)); // stab
+  const fin = box(0.025, 0.42, 0.2, shell, 0, 0.22, 1.56);
+  fin.rotation.x = 0.15;
+  group.add(fin);
+  group.add(box(0.025, 0.2, 0.14, white, 0, -0.05, 1.58));
+  const tailRotor = new THREE.Group();
+  tailRotor.position.set(0.06, 0.24, 1.56);
+  for (let b = 0; b < 2; b++) {
+    const blade = box(0.012, 0.44, 0.05, carbon, 0, 0, 0);
+    blade.rotation.x = b * Math.PI / 2;
+    tailRotor.add(blade);
+  }
+  const tailDisc = new THREE.Mesh(
+    new THREE.CircleGeometry(0.23, 24),
+    new THREE.MeshBasicMaterial({
+      color: 0xcfd6de, transparent: true, opacity: 0.14,
+      side: THREE.DoubleSide, depthWrite: false,
+    }));
+  tailDisc.rotation.y = Math.PI / 2;
+  tailRotor.add(tailDisc);
+  group.add(tailRotor);
+  // mast + swashplate + main rotor
+  group.add(cyl(0.035, 0.035, 0.3, MAT.chrome, 0, 0.42, 0, 12));
+  group.add(cyl(0.11, 0.11, 0.035, MAT.darkSteel, 0, 0.4, 0, 18));
+  const mainRotor = new THREE.Group();
+  mainRotor.position.set(0, 0.58, 0);
+  mainRotor.add(cyl(0.07, 0.07, 0.07, carbon, 0, 0, 0, 14));
+  const disc = new THREE.Mesh(
+    new THREE.CircleGeometry(1.45, 40),
+    new THREE.MeshBasicMaterial({
+      color: 0xdfe6ee, transparent: true, opacity: 0.13,
+      side: THREE.DoubleSide, depthWrite: false,
+    }));
+  disc.rotation.x = -Math.PI / 2;
+  mainRotor.add(disc);
+  for (let b = 0; b < 2; b++) {
+    const blade = rbox(2.9, 0.015, 0.11, carbon, 0, 0, 0, 0.006);
+    blade.rotation.y = b * Math.PI / 2 + 0.3;
+    mainRotor.add(blade);
+    for (const e of [-1, 1]) {
+      const tip = box(0.16, 0.018, 0.11, shell,
+        Math.cos(b * Math.PI / 2 + 0.3) * e * 1.38, 0,
+        -Math.sin(b * Math.PI / 2 + 0.3) * e * 1.38);
+      tip.rotation.y = b * Math.PI / 2 + 0.3;
+      mainRotor.add(tip);
+    }
+  }
+  group.add(mainRotor);
+  // skid gear
+  for (const sx of [-1, 1]) {
+    const skid = cyl(0.028, 0.028, 1.05, carbon, sx * 0.3, -0.52, -0.02, 12);
+    skid.rotation.x = Math.PI / 2;
+    group.add(skid);
+    const toe = cyl(0.028, 0.028, 0.3, carbon, sx * 0.3, -0.46, -0.62, 12);
+    toe.rotation.x = Math.PI / 2 - 0.6;
+    group.add(toe);
+    for (const zz of [-0.32, 0.3]) {
+      group.add(rodBetween(
+        new THREE.Vector3(sx * 0.16, -0.24, zz),
+        new THREE.Vector3(sx * 0.3, -0.5, zz), 0.02, carbon));
+    }
+  }
+  // nav LEDs + strobe
+  const led = (color: number, x: number, y: number, z: number) => {
+    const m = new THREE.MeshStandardMaterial({
+      color, emissive: color, emissiveIntensity: 2.6, roughness: 0.3,
+    });
+    const s = ball(0.035, m, x, y, z);
+    group.add(s);
+    const halo = glowSprite(0.36, color, 0.55);
+    halo.position.set(x, y, z);
+    group.add(halo);
+    return s;
+  };
+  led(0xff2222, -0.28, -0.05, -0.3);
+  led(0x22ff66, 0.28, -0.05, -0.3);
+  const strobe = led(0xffffff, 0, 0.46, 1.56);
+  return { group, mainRotor, tailRotor, strobe };
+}
+
 // ------------------------------------------------------------------ freight
 export type FreightKind = "boxes" | "drums" | "crate" | "machinery" | "tires" | "totes" | "flat" | "long";
 
@@ -1553,13 +1963,6 @@ export function buildPallet(): THREE.Group {
   for (const sx of [-0.27, 0.27]) {
     g.add(box(0.36, 0.082, 0.94, channelMat, sx, 0.075, 0));
   }
-  // hi-vis edge strips on both entry faces
-  const edgeMat2 = new THREE.MeshStandardMaterial({
-    color: 0xff6200, roughness: 0.6, emissive: 0x5a2400, emissiveIntensity: 0.4,
-  });
-  for (const sz of [-0.518, 0.518]) {
-    g.add(box(1.22, 0.028, 0.012, edgeMat2, 0, 0.148, sz));
-  }
   mergeStaticMeshes(g);
   // fork-entry highlights: glowing frames around both openings on
   // both faces, shown while lining up (amber = not lined up,
@@ -1579,6 +1982,15 @@ export function buildPallet(): THREE.Group {
         hl.add(box(0.024, 0.156, 0.016, hlMat, ox + sx, 0.075, fz));
       }
     }
+  }
+  // hi-vis edge strips live INSIDE the highlight group (David:
+  // skids only light up while you're approaching on the lift —
+  // no always-on orange strips from the yard or on foot)
+  const edgeMat2 = new THREE.MeshStandardMaterial({
+    color: 0xff6200, roughness: 0.6, emissive: 0x5a2400, emissiveIntensity: 0.4,
+  });
+  for (const sz of [-0.518, 0.518]) {
+    hl.add(box(1.22, 0.028, 0.012, edgeMat2, 0, 0.148, sz));
   }
   hl.visible = false;
   g.add(hl);
@@ -1986,12 +2398,6 @@ export function buildFreight(kind: FreightKind, height: number): THREE.Group {
     for (const sx of [-0.27, 0.27]) {
       g.add(box(0.36, 0.082, 0.82, channelMat, sx, 0.075, 0));
     }
-    const edgeMat = new THREE.MeshStandardMaterial({
-      color: 0xff6200, roughness: 0.6, emissive: 0x5a2400, emissiveIntensity: 0.4,
-    });
-    for (const sz of [-0.458, 0.458]) {
-      g.add(box(len, 0.028, 0.012, edgeMat, 0, 0.148, sz));
-    }
     // fork-entry highlights on the LONG sides
     const hl = new THREE.Group();
     hl.name = "forkHighlights";
@@ -2007,6 +2413,13 @@ export function buildFreight(kind: FreightKind, height: number): THREE.Group {
           hl.add(box(0.024, 0.156, 0.016, hlMat, ox + sx, 0.075, fz));
         }
       }
+    }
+    // edge strips inside the highlight group too (see buildPallet)
+    const edgeMat = new THREE.MeshStandardMaterial({
+      color: 0xff6200, roughness: 0.6, emissive: 0x5a2400, emissiveIntensity: 0.4,
+    });
+    for (const sz of [-0.458, 0.458]) {
+      hl.add(box(len, 0.028, 0.012, edgeMat, 0, 0.148, sz));
     }
     hl.visible = false;
     g.add(hl);

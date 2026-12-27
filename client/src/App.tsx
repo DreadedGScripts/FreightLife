@@ -5,8 +5,9 @@ import { api } from "./api";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import {
-  Game, DEFAULT_BINDS, RADIO_STATIONS,
-  type HudState, type Keybinds,
+  Game, DEFAULT_BINDS, DEFAULT_HOTAS, FANCY_LIFT, LIFT_COLORS,
+  RADIO_STATIONS,
+  type HotasSettings, type HudState, type Keybinds,
 } from "./game/engine";
 
 const FIELDS = actionFields<typeof Actions>();
@@ -101,7 +102,9 @@ function ControlItem({ keys, label }: { keys: string[]; label: string }) {
 
 /** Every action with its current key right next to it. Remappable binds
  *  come from live state, so rebinding updates this bar immediately. */
-function ControlsList({ binds, compact }: { binds: Keybinds; compact?: boolean }) {
+function ControlsList({ binds, compact, fancy }: {
+  binds: Keybinds; compact?: boolean; fancy?: boolean;
+}) {
   const up = (k: string) => k.toUpperCase();
   return (
     <div className={`flex flex-wrap items-center ${compact ? "gap-x-2.5 gap-y-1" : "gap-x-3.5 gap-y-1.5"}`}>
@@ -118,11 +121,17 @@ function ControlsList({ binds, compact }: { binds: Keybinds; compact?: boolean }
       <ControlItem keys={[up(binds.mount)]} label="Get off / on lift" />
       <ControlItem keys={["SPACE"]} label="Interact: dock lock / deck bars / board / strap hazmat" />
       <ControlItem keys={["H"]} label="Horn" />
+      <ControlItem keys={["N"]} label="Deploy / recall drone or RC heli" />
+      <ControlItem keys={["Q", "E"]} label="Aircraft yaw (pedals)" />
+      <ControlItem keys={["R", "F"]} label="Aircraft climb / descend" />
       <ControlItem keys={["C"]} label="Camera (incl. Terminal overhead)" />
       <ControlItem keys={["←", "→", "↑", "↓"]} label="Arrows: camera orbit / height" />
       <ControlItem keys={["V"]} label="Reset camera" />
       <ControlItem keys={["B"]} label="Seatbelt" />
       <ControlItem keys={["SHIFT"]} label="Hurry on foot" />
+      {fancy && (
+        <ControlItem keys={["SHIFT"]} label="Admin lift: drift + boost" />
+      )}
       <ControlItem keys={["SPACE"]} label="Hostler: couple / glad hands / uncouple" />
       <ControlItem keys={[up(binds.mount)]} label="Hostler: get out / in cab" />
       <span className="text-[11px] font-semibold text-white/70">
@@ -176,6 +185,179 @@ function gradeFor(hud: HudState, goalMet: boolean): string {
   if (pts >= 72) return "C";
   if (pts >= 55) return "D";
   return "F";
+}
+
+/** Live HOTAS/gamepad axis bars for the settings section: wiggle
+ *  the stick/throttle and watch which device + axis moves, then
+ *  set the mapping below. Deadzone band shaded in the middle. */
+/** Always-visible HOTAS status in the menu, so detection (or the
+ *  lack of it) is obvious without opening Settings. */
+function HotasChip({ onOpen }: { onOpen: () => void }) {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const id = window.setInterval(() => setTick((v) => v + 1), 800);
+    const bump = () => setTick((v) => v + 1);
+    window.addEventListener("gamepadconnected", bump);
+    window.addEventListener("gamepaddisconnected", bump);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener("gamepadconnected", bump);
+      window.removeEventListener("gamepaddisconnected", bump);
+    };
+  }, []);
+  const pads = readPads();
+  return (
+    <button
+      type="button"
+      aria-label="HOTAS status — open HOTAS settings"
+      onClick={onOpen}
+      className={`plate-sm mt-2 w-full px-3 py-2 text-left text-[12px] font-bold ${
+        pads.length
+          ? "bg-emerald-600/80 text-white"
+          : "bg-white/10 text-amber-200"
+      }`}
+    >
+      {pads.length
+        ? `🎮 HOTAS detected: ${pads.map((g) =>
+            g.id.replace(/\s*\(.*\)\s*/g, "").slice(0, 26)).join(" + ")} — tap to tune/bind`
+        : "🎮 No HOTAS detected — click here, then press a button on the stick + throttle"}
+    </button>
+  );
+}
+
+function readPads(): Gamepad[] {
+  try {
+    return (navigator.getGamepads?.() ?? [])
+      .filter((g): g is Gamepad => !!g && g.connected);
+  } catch { return []; }
+}
+
+/** Live HOTAS detection: device list, axis bars, button state, and
+ *  diagnostics so a no-detect is debuggable from a screenshot.
+ *  Browsers hide gamepads until a button is pressed on them. */
+function HotasMonitor({ deadzone }: { deadzone: number }) {
+  const [, setTick] = useState(0);
+  const [lastEvent, setLastEvent] = useState("");
+  useEffect(() => {
+    const id = window.setInterval(() => setTick((v) => v + 1), 60);
+    const onConn = (e: GamepadEvent) => {
+      setLastEvent(`connected: ${e.gamepad.id.slice(0, 48)}`);
+      setTick((v) => v + 1);
+    };
+    const onGone = (e: GamepadEvent) => {
+      setLastEvent(`disconnected: ${e.gamepad.id.slice(0, 48)}`);
+      setTick((v) => v + 1);
+    };
+    window.addEventListener("gamepadconnected", onConn);
+    window.addEventListener("gamepaddisconnected", onGone);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener("gamepadconnected", onConn);
+      window.removeEventListener("gamepaddisconnected", onGone);
+    };
+  }, []);
+  const pads = readPads();
+  const apiOk = typeof navigator !== "undefined" &&
+    typeof navigator.getGamepads === "function";
+  const diag = (
+    <div className="mt-1 font-mono text-[10px] text-white/45">
+      gamepad API {apiOk ? "available" : "BLOCKED"} · {pads.length}{" "}
+      device{pads.length === 1 ? "" : "s"}
+      {lastEvent ? ` · last: ${lastEvent}` : ""}
+      {window.isSecureContext ? "" : " · NOT a secure context"}
+      {" · "}{document.hasFocus() ? "page focused" : "page NOT focused — click it"}
+      {" · "}{/Edg\//.test(navigator.userAgent) ? "Edge"
+        : /Chrome\//.test(navigator.userAgent) ? "Chrome"
+        : /Firefox\//.test(navigator.userAgent) ? "Firefox" : "other browser"}
+    </div>
+  );
+  if (!pads.length) {
+    return (
+      <div className="bg-black/40 px-3 py-2 text-[12px] font-semibold text-amber-200">
+        No HOTAS/gamepad detected yet. Browsers hide controllers
+        until you press a button on them — click this page first,
+        then press any button on the stick AND the throttle (each
+        wakes separately). Still nothing? Try a different USB port
+        (direct, no hub) and Chrome/Edge. Keyboard flies too:
+        WASD + Q/E yaw + R/F climb.
+        {diag}
+      </div>
+    );
+  }
+  return (
+    <div className="space-y-2">
+      {pads.map((g, dev) => (
+        <div key={dev} className="bg-black/40 px-3 py-2">
+          <div className="truncate text-[12px] font-bold text-emerald-300">
+            🎮 Device {dev}: {g.id.replace(/\s*\(.*\)\s*/g, "")}
+            <span className="text-[var(--dim)]">
+              {" "}· {g.axes.length} axes · {g.buttons.length} buttons
+              {g.mapping ? ` · ${g.mapping}` : ""}
+            </span>
+          </div>
+          <div className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-1">
+            {g.axes.slice(0, 10).map((v, ax) => (
+              <div key={ax} className="flex items-center gap-1.5">
+                <span className="w-7 shrink-0 font-mono text-[10px] font-bold text-white/70">
+                  ax{ax}
+                </span>
+                <span className="relative h-2.5 min-w-0 flex-1 bg-white/10">
+                  <span
+                    className="absolute top-0 bottom-0 bg-white/15"
+                    style={{
+                      left: `${50 - deadzone * 50}%`,
+                      width: `${deadzone * 100}%`,
+                    }}
+                  />
+                  <span
+                    className="absolute top-0 bottom-0 w-1 bg-[#ff6200]"
+                    style={{
+                      left: `calc(${((v + 1) / 2) * 100}% - 2px)`,
+                    }}
+                  />
+                </span>
+                <span className="tnum w-9 shrink-0 text-right font-mono text-[10px] text-white/70">
+                  {v.toFixed(2)}
+                </span>
+              </div>
+            ))}
+          </div>
+          {g.buttons.some((b) => b.pressed) && (
+            <div className="mt-1 text-[11px] font-bold text-amber-300">
+              Buttons down: {g.buttons
+                .map((b, i) => (b.pressed ? i : -1))
+                .filter((i) => i >= 0).join(", ")}
+            </div>
+          )}
+        </div>
+      ))}
+      {diag}
+    </div>
+  );
+}
+
+function HotasSlider({
+  label, value, min, max, step, format, onChange,
+}: {
+  label: string; value: number; min: number; max: number;
+  step: number; format: (v: number) => string;
+  onChange: (v: number) => void;
+}) {
+  return (
+    <label className="flex items-center gap-2 text-[12px] font-semibold text-[var(--dim)]">
+      <span className="w-32 shrink-0">{label}</span>
+      <input
+        type="range"
+        aria-label={label}
+        min={min} max={max} step={step} value={value}
+        onChange={(e) => onChange(Number(e.target.value))}
+        className="min-w-0 flex-1 accent-[#ff6200]"
+      />
+      <span className="tnum w-12 shrink-0 text-right text-white">
+        {format(value)}
+      </span>
+    </label>
+  );
 }
 
 export function App() {
@@ -290,6 +472,106 @@ export function App() {
       return Number.isInteger(v) && v >= 0 && v < 6 ? v : 0;
     } catch { return 0; }
   });
+  // lift paint (public picker) + the hidden admin troll lift:
+  // only the Space owner sees it in Muse; on the standalone
+  // deploy it's behind a code (7 taps on the logo, then enter it)
+  // and never rendered for anyone else
+  const [lift, setLift] = useState(() => {
+    try {
+      const v = Number(localStorage.getItem("forklift-lift"));
+      return Number.isInteger(v) && v >= 0 && v < LIFT_COLORS.length ? v : 0;
+    } catch { return 0; }
+  });
+  // server-issued token from adminUnlock (code checked server-side;
+  // the hash never ships in the client)
+  const [adminToken, setAdminToken] = useState(() => {
+    try { return localStorage.getItem("forklift-admin-token") ?? ""; }
+    catch { return ""; }
+  });
+  // a stored token counts only after the server re-validates it —
+  // a forged localStorage value reveals nothing
+  const [adminVerified, setAdminVerified] = useState(false);
+  const adminCodeOk = adminToken.length > 0 && adminVerified;
+  const adminTokenRef = useRef(adminToken);
+  adminTokenRef.current = adminToken;
+  const isAdmin = adminCodeOk || viewer?.you?.owner === true;
+  const isAdminRef = useRef(isAdmin);
+  isAdminRef.current = isAdmin;
+  const liftRef = useRef(lift);
+  liftRef.current = lift;
+  const [hotas, setHotas] = useState<HotasSettings>(() => {
+    try {
+      const raw = localStorage.getItem("forklift-hotas");
+      if (raw) return { ...DEFAULT_HOTAS, ...(JSON.parse(raw) as Partial<HotasSettings>) };
+    } catch { /* defaults */ }
+    return { ...DEFAULT_HOTAS };
+  });
+  const hotasRef = useRef(hotas);
+  hotasRef.current = hotas;
+  const changeHotas = (patch: Partial<HotasSettings>) => {
+    const next = { ...hotasRef.current, ...patch };
+    setHotas(next);
+    hotasRef.current = next;
+    try {
+      localStorage.setItem("forklift-hotas", JSON.stringify(next));
+    } catch { /* noop */ }
+    gameRef.current?.setHotasSettings(next);
+  };
+  // bind-by-input: tap Bind, then move that stick/throttle axis or
+  // press that button — whichever input moves most gets assigned
+  const [hotasBind, setHotasBind] = useState<{
+    label: string; kind: "axis" | "button";
+    devKey: keyof HotasSettings; valKey: keyof HotasSettings;
+  } | null>(null);
+  useEffect(() => {
+    if (!hotasBind) return;
+    const base = readPads().map((g) => ({
+      axes: [...g.axes],
+      buttons: g.buttons.map((b) => b.pressed),
+    }));
+    const started = Date.now();
+    const id = window.setInterval(() => {
+      if (Date.now() - started > 15000) { setHotasBind(null); return; }
+      const pads = readPads();
+      if (hotasBind.kind === "axis") {
+        let best = 0.45; let hit: [number, number] | null = null;
+        pads.forEach((g, dev) => {
+          g.axes.forEach((v, ax) => {
+            const was = base[dev]?.axes[ax] ?? v;
+            const delta = Math.abs(v - was);
+            if (delta > best) { best = delta; hit = [dev, ax]; }
+          });
+        });
+        if (hit) {
+          changeHotas({
+            [hotasBind.devKey]: hit[0],
+            [hotasBind.valKey]: hit[1],
+          } as Partial<HotasSettings>);
+          setHotasBind(null);
+        }
+      } else {
+        for (let dev = 0; dev < pads.length; dev++) {
+          const g = pads[dev];
+          if (!g) continue;
+          const bi = g.buttons.findIndex(
+            (b, i) => b.pressed && !(base[dev]?.buttons[i]));
+          if (bi >= 0) {
+            changeHotas({
+              [hotasBind.devKey]: dev,
+              [hotasBind.valKey]: bi,
+            } as Partial<HotasSettings>);
+            setHotasBind(null);
+            break;
+          }
+        }
+      }
+    }, 40);
+    return () => window.clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hotasBind]);
+  const [logoTaps, setLogoTaps] = useState(0);
+  const [codeEntry, setCodeEntry] = useState("");
+  const [codeError, setCodeError] = useState("");
   const characterLabel = character === "brock" ? "Driver Brock"
     : character === "jeremy" ? "Driver Jeremy"
     : character[0]?.toUpperCase() + character.slice(1);
@@ -510,7 +792,9 @@ export function App() {
     void api.updateRoomPlayer({
       code: roomCodeRef.current, clientId: clientIdRef.current,
       name: (nameRef.current || characterRef.current).slice(0, 24),
-      character: ch, role: ro, vest: ve, ready: re,
+      character: ch, role: ro, vest: ve, lift: liftRef.current,
+      adminToken: adminTokenRef.current,
+      ready: re,
     }).catch(() => {});
   };
   const createRoom = async () => {
@@ -518,7 +802,8 @@ export function App() {
     try {
       const r = await api.createRoom({
         clientId: clientIdRef.current, name: roomName(),
-        character, role, vest, goal: goalSel, shiftMins: minsSel,
+        character, role, vest, lift, adminToken,
+        goal: goalSel, shiftMins: minsSel,
         logId: logIdRef.current,
       });
       setMyPlayerId(r.playerId);
@@ -535,7 +820,8 @@ export function App() {
     try {
       const r = await api.joinRoom({
         code, clientId: clientIdRef.current, name: roomName(),
-        character, role, vest, logId: logIdRef.current,
+        character, role, vest, lift, adminToken,
+        logId: logIdRef.current,
       });
       if (!r.ok) { setRoomError(r.error); return; }
       setMyPlayerId(r.playerId);
@@ -700,6 +986,8 @@ export function App() {
     });
     game.setKeybinds(loadBinds());
     game.setCharacter(characterRef.current, vestRef.current);
+    game.setLiftStyle(liftRef.current, isAdminRef.current);
+    game.setHotasSettings(hotasRef.current);
     game.setRadioVolume(radioVol);
     // initial saved station, stamped 0 so a crew station overrides it
     game.setRadioStation(radioStation, 0, true);
@@ -758,7 +1046,7 @@ export function App() {
       sideShift: p.sideShift,
       carrying: p.carrying !== "", carryingKind: p.carrying,
       carryingH: p.carryingH, character: p.character,
-      vest: p.vest, mode: p.mode,
+      vest: p.vest, lift: p.lift, mode: p.mode,
       emote: Date.now() - p.emoteAt < 6000 ? p.emote : "",
       // one door + drop-off area per player, by dock-crew slot
       door: p.role === "hostler" ? 0
@@ -995,6 +1283,25 @@ export function App() {
     );
   };
 
+  const startRc = () => {
+    const game = gameRef.current;
+    if (!game) return;
+    setPaused(false);
+    game.setPaused(false);
+    savedForShiftRef.current = false;
+    setStarted(true);
+    game.unlockAudio();
+    ensureVoiceEl();
+    game.setCharacter(character, vest);
+    authorityRef.current = true;
+    game.setSyncAuthority(true);
+    game.setAiCount(0);
+    game.setAiHostler(false);
+    game.setPartyDoors(false, []);
+    game.startShift({ rc: true });
+    sendPresence("dock", { shiftStarted: false });
+  };
+
   const toggleVoice = () => {
     const next = !voiceOn;
     setVoiceOn(next);
@@ -1045,6 +1352,68 @@ export function App() {
     gameRef.current?.unlockAudio();
     gameRef.current?.setRadioStation(id);
   };
+  const changeLift = (idx: number) => {
+    setLift(idx);
+    liftRef.current = idx;
+    try { localStorage.setItem("forklift-lift", String(idx)); } catch { /* noop */ }
+    gameRef.current?.setLiftStyle(idx, isAdminRef.current);
+    pushLobby(character, role, vest, ready);
+  };
+  // owner identity arrives async in Muse — if the admin lift was
+  // equipped last session, put it back on once we know it's him
+  useEffect(() => {
+    if (!isAdmin) return;
+    try {
+      if (localStorage.getItem("forklift-lift") === String(FANCY_LIFT) &&
+          liftRef.current !== FANCY_LIFT) {
+        setLift(FANCY_LIFT);
+        liftRef.current = FANCY_LIFT;
+        gameRef.current?.setLiftStyle(FANCY_LIFT, true);
+      }
+    } catch { /* noop */ }
+  }, [isAdmin]);
+  const tryAdminCode = async () => {
+    if (!codeEntry.trim()) { setCodeError("Type the code first."); return; }
+    try {
+      const r = await api.adminUnlock({ code: codeEntry });
+      if (r.ok && r.token) {
+        setAdminToken(r.token);
+        setAdminVerified(true);
+        adminTokenRef.current = r.token;
+        isAdminRef.current = true;
+        try {
+          localStorage.setItem("forklift-admin-token", r.token);
+        } catch { /* noop */ }
+        setCodeEntry("");
+        setCodeError("");
+        setLogoTaps(0);
+        changeLift(FANCY_LIFT);
+      } else {
+        setCodeError("Nope. That's not it.");
+      }
+    } catch {
+      setCodeError("Couldn't check that here.");
+    }
+  };
+  useEffect(() => {
+    const token = adminTokenRef.current;
+    if (!token) return;
+    let live = true;
+    api.adminVerify({ token })
+      .then((r) => {
+        if (!live) return;
+        if (r.ok) setAdminVerified(true);
+        else {
+          setAdminToken("");
+          adminTokenRef.current = "";
+          try { localStorage.removeItem("forklift-admin-token"); }
+          catch { /* noop */ }
+        }
+      })
+      .catch(() => { /* offline: stay unverified, code re-entry works */ });
+    return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const changeRadioVol = (v: number) => {
     setRadioVol(v);
     try { localStorage.setItem("forklift-radio-vol-v4", String(v)); } catch { /* noop */ }
@@ -1233,9 +1602,9 @@ export function App() {
               <button
                 type="button"
                 className="plate-sm bg-white/10 px-4 py-3 text-left font-cond text-xl font-bold text-white"
-                onClick={() => startShift(lastModeRef.current)}
+                onClick={() => (hud?.rcMode ? startRc() : startShift(lastModeRef.current))}
               >
-                ⟲ RESET SHIFT
+                {hud?.rcMode ? "⟲ RESET RC MODE" : "⟲ RESET SHIFT"}
               </button>
               <button
                 type="button"
@@ -1260,6 +1629,13 @@ export function App() {
       <div className="pt-safe pointer-events-none absolute inset-x-0 top-0 z-20">
         {phase !== "menu" && (
           <div className="flex items-center gap-1.5 px-2 pt-2 sm:px-3">
+            {hud?.rcMode ? (
+              <div className="plate-sm flex items-baseline gap-1.5 bg-[#0e7490]/85 px-2.5 py-1 backdrop-blur-sm">
+                <span className="font-cond text-lg leading-none font-extrabold tracking-wide text-white">
+                  🛸 RC MODE — CLEAR DOCK
+                </span>
+              </div>
+            ) : (<>
             <div className="plate-sm flex items-baseline gap-1.5 bg-black/70 px-2.5 py-1 backdrop-blur-sm">
               <span className="font-cond text-[10px] font-semibold tracking-[0.16em] text-orange-400">CUTOFF</span>
               <span className={`font-cond tnum text-2xl leading-none font-bold ${hud && hud.timeLeft < 60 && running ? "text-red-400" : "text-white"}`}>
@@ -1295,6 +1671,7 @@ export function App() {
                 </span>
               )}
             </div>
+            </>)}
             <div
               className="plate-sm hidden items-baseline gap-1.5 bg-black/70 px-2.5 py-1 backdrop-blur-sm md:flex"
               title={hud ? `${hud.perf.drawCalls} draw calls · ${(hud.perf.tris / 1000).toFixed(0)}k tris · quality ${hud.perf.quality} (auto)` : ""}
@@ -1333,6 +1710,38 @@ export function App() {
           </div>
         )}
 
+        {/* aircraft banner: altitude, HOTAS status, recall */}
+        {phase === "playing" && hud?.drone.active && (
+          <div className="pointer-events-auto mx-2 mt-1.5 flex flex-wrap items-center gap-1.5 sm:mx-3">
+            <span className="plate-sm bg-black/75 px-2.5 py-1 text-[12px] font-bold text-white backdrop-blur-sm">
+              {hud.drone.aircraft === "heli" ? "🚁 LITTLE BIRD" : "🛸 DRONE"}
+              {" · "}{hud.drone.altFt} ft
+              {" · "}{hud.drone.fpv ? "FPV" : "CHASE"}
+              {" · "}{hud.drone.padName
+                ? `🎮 ${hud.drone.padName}`
+                : "⌨ WASD/QE/RF"}
+            </span>
+            <button
+              type="button"
+              aria-label="Recall aircraft"
+              onClick={() => gameRef.current?.toggleDrone()}
+              className="plate-sm bg-[#ff6200] px-2.5 py-1 text-[12px] font-extrabold text-white"
+            >
+              RECALL [N]
+            </button>
+            <button
+              type="button"
+              aria-label="Swap aircraft"
+              onClick={() => changeHotas({
+                aircraft: hotas.aircraft === "quad" ? "heli" : "quad",
+              })}
+              className="plate-sm bg-black/75 px-2.5 py-1 text-[12px] font-extrabold text-orange-300 backdrop-blur-sm"
+            >
+              {hotas.aircraft === "quad" ? "🚁 LITTLE BIRD" : "🛸 DRONE"}
+            </button>
+          </div>
+        )}
+
         {/* panel toggles: small chips, one panel open at a time */}
         {phase === "playing" && (
           <div className="pointer-events-auto mx-2 mt-1.5 flex flex-wrap gap-1.5 sm:mx-3">
@@ -1354,8 +1763,18 @@ export function App() {
                 {label} {hudPanel === id ? "▾" : "▸"}
               </button>
             ))}
+            {!hud?.drone.active && (
+              <button
+                type="button"
+                aria-label="Deploy drone or RC heli"
+                onClick={() => gameRef.current?.toggleDrone()}
+                className="plate-sm bg-black/60 px-2 py-1 font-cond text-[11px] font-bold tracking-[0.12em] text-orange-300 backdrop-blur-sm"
+              >
+                {hotas.aircraft === "heli" ? "🚁 BIRD [N]" : "🛸 DRONE [N]"}
+              </button>
+            )}
             {/* urgent door alerts stay visible even with panels closed */}
-            {hud?.doors.filter((d) => d.status.includes("waiting") || d.status.includes("ready to pull")).map((d) => (
+            {!hud?.rcMode && hud?.doors.filter((d) => d.status.includes("waiting") || d.status.includes("ready to pull")).map((d) => (
               <span
                 key={d.num}
                 className={`self-center px-1.5 py-0.5 text-[11px] font-bold backdrop-blur-sm ${
@@ -1443,7 +1862,9 @@ export function App() {
                   ))}
                 </div>
               )}
-              {hudPanel === "controls" && <ControlsList binds={binds} compact />}
+              {hudPanel === "controls" && (
+                <ControlsList binds={binds} compact fancy={hud?.fancyLift} />
+              )}
               {hudPanel === "crew" && (
                 <div className="max-w-xl text-[12px] text-white/90">
                   <div>On the dock: {presentNames.join(" · ")}</div>
@@ -1836,6 +2257,18 @@ export function App() {
                 >
                   <span className="leading-none">▶<span className="block text-[9px] font-bold tracking-wider">STEER RIGHT</span></span>
                 </HoldButton>
+                {hud.mode === "drive" && hud.fancyLift && (
+                  <HoldButton
+                    label="Drift and boost"
+                    onHold={(v) => {
+                      if (gameRef.current) {
+                        gameRef.current.touch.drift = v ? 1 : 0;
+                      }
+                    }}
+                  >
+                    <span className="leading-none">👑<span className="block text-[9px] font-bold tracking-wider">DRIFT</span></span>
+                  </HoldButton>
+                )}
                 {hud.mode === "drive" ? (
                   <button
                     type="button"
@@ -2005,9 +2438,40 @@ export function App() {
                     </button>
                   </div>
                 </div>
-                <h1 className="font-cond text-[clamp(2.4rem,9vw,3.6rem)] leading-none font-extrabold tracking-wide text-white">
+                <h1
+                  className="font-cond text-[clamp(2.4rem,9vw,3.6rem)] leading-none font-extrabold tracking-wide text-white"
+                  onClick={() => setLogoTaps((v) => Math.min(v + 1, 7))}
+                >
                   FREIGHT<span className="text-[#ff6200]">LIFE</span>
                 </h1>
+                {logoTaps >= 7 && !isAdmin && (
+                  <div className="mt-2 flex items-center gap-2">
+                    <input
+                      {...FIELDS.adminUnlock.code}
+                      aria-label="Admin code"
+                      value={codeEntry}
+                      onChange={(e) => setCodeEntry(e.target.value.slice(0, 32))}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void tryAdminCode();
+                      }}
+                      placeholder="code"
+                      className="min-w-0 flex-1 bg-white/10 px-3 py-2 font-mono text-sm font-bold text-white placeholder:text-[var(--dim)] focus:outline-2 focus:outline-[#ff6200]"
+                    />
+                    <button
+                      type="button"
+                      aria-label="Unlock admin lift"
+                      onClick={() => void tryAdminCode()}
+                      className="plate-sm shrink-0 bg-[#4d148c] px-3 py-2 text-[12px] font-extrabold text-white"
+                    >
+                      UNLOCK
+                    </button>
+                    {codeError && (
+                      <span className="text-[11px] font-bold text-red-300">
+                        {codeError}
+                      </span>
+                    )}
+                  </div>
+                )}
                 <div
                   className="mt-3 flex gap-1"
                   role="tablist"
@@ -2111,6 +2575,44 @@ export function App() {
                       </span>
                     </div>
 
+                    <div className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1.5">
+                      <span className="text-[11px] font-bold text-white/80">
+                        LIFT
+                      </span>
+                      {LIFT_COLORS.map((c, i) => (
+                        <button
+                          key={c.name}
+                          type="button"
+                          aria-label={`Lift colour: ${c.name}`}
+                          aria-pressed={lift === i}
+                          onClick={() => changeLift(i)}
+                          className={`h-6 w-6 rounded-full border-2 ${lift === i ? "border-white" : "border-white/25"}`}
+                          style={{ background: c.css }}
+                        />
+                      ))}
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          aria-label="Admin lift"
+                          aria-pressed={lift === FANCY_LIFT}
+                          onClick={() => changeLift(FANCY_LIFT)}
+                          className={`plate-sm px-2 py-1 text-[11px] font-extrabold text-white ${lift === FANCY_LIFT ? "bg-[#ff2fd6]" : "bg-[#4d148c]"}`}
+                          style={{
+                            backgroundImage: lift === FANCY_LIFT
+                              ? "linear-gradient(90deg,#ff2fd6,#7a2fd0,#22d3ee)"
+                              : undefined,
+                          }}
+                        >
+                          👑 ADMIN
+                        </button>
+                      )}
+                      <span className="text-[11.5px] text-[var(--dim)]">
+                        {lift === FANCY_LIFT && isAdmin
+                          ? "Rainbow paint, light trails, 24 mph. SHIFT drifts + boosts."
+                          : (LIFT_COLORS[lift]?.name ?? "")}
+                      </span>
+                    </div>
+
                     <input
                       {...FIELDS.createRoom.name}
                       aria-label="Your name on the dock"
@@ -2139,6 +2641,17 @@ export function App() {
                         SOLO HOSTLER — DAY-CAB SEMI
                       </span>
                     </button>
+                    <button
+                      type="button"
+                      aria-label="Start RC mode on a clear dock"
+                      onClick={startRc}
+                      className="plate-sm mt-2 w-full bg-[#0e7490] px-5 py-3"
+                    >
+                      <span className="font-cond text-[clamp(1rem,4.6vw,1.45rem)] font-extrabold tracking-wide whitespace-nowrap text-white">
+                        🛸 RC MODE — CLEAR DOCK
+                      </span>
+                    </button>
+                    <HotasChip onOpen={() => setMenuTab("settings")} />
                     <p className="mt-2 text-[12px] leading-snug text-[var(--dim)]">
                       Dock: break inbound, dimension every skid, load
                       your own door (orange drop-off box out front)
@@ -2596,6 +3109,181 @@ export function App() {
                       </div>
                     </div>
 
+                    <div className="font-cond mt-3 text-xs font-bold tracking-[0.2em] text-amber-300">
+                      🛸 HOTAS / DRONE + LITTLE BIRD
+                    </div>
+                    <div className="bg-white/5 px-3 py-2.5">
+                      <div className="text-[11.5px] leading-snug text-[var(--dim)]">
+                        Press <b className="text-white">N</b> in a shift
+                        to deploy the aircraft over wherever you are;
+                        N again recalls it. Stick flies it; the throttle
+                        is a real collective — bottom of travel is idle,
+                        hover sits ~55% up, push past it to climb,
+                        twist/pedals/Q/E yaw, C swaps chase/FPV. The
+                        Little Bird flies WARDOGS-style, arcadey:
+                        momentum carries, banking turns the nose,
+                        flare (nose up) brakes, release everything to
+                        settle into an auto-hover. On keys that's
+                        SHIFT/CTRL collective, W/S + A/D cyclic, Q/E
+                        yaw. Tune it here — changes apply live, even
+                        mid-flight.
+                      </div>
+                      <div className="mt-2 flex gap-1.5" role="group" aria-label="Aircraft">
+                        {([
+                          ["quad", "🛸 Survey drone"],
+                          ["heli", "🚁 Little Bird"],
+                        ] as Array<["quad" | "heli", string]>).map(([a, label]) => (
+                          <button
+                            key={a}
+                            type="button"
+                            aria-pressed={hotas.aircraft === a}
+                            aria-label={`Aircraft: ${label}`}
+                            onClick={() => changeHotas({ aircraft: a })}
+                            className={`plate-sm flex-1 px-2 py-2 text-[12px] font-extrabold ${
+                              hotas.aircraft === a
+                                ? "bg-[#ff6200] text-white"
+                                : "bg-white/10 text-white/70"
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="mt-2.5">
+                        <HotasMonitor deadzone={hotas.deadzone} />
+                      </div>
+                      <div className="mt-2.5 space-y-1.5">
+                        <HotasSlider
+                          label="Stick sensitivity"
+                          value={hotas.sensitivity} min={0.3} max={2} step={0.05}
+                          format={(v) => v.toFixed(2)}
+                          onChange={(v) => changeHotas({ sensitivity: v })}
+                        />
+                        <HotasSlider
+                          label="Yaw sensitivity"
+                          value={hotas.yawSensitivity} min={0.3} max={2} step={0.05}
+                          format={(v) => v.toFixed(2)}
+                          onChange={(v) => changeHotas({ yawSensitivity: v })}
+                        />
+                        <HotasSlider
+                          label="Throttle sensitivity"
+                          value={hotas.throttleSensitivity} min={0.3} max={2} step={0.05}
+                          format={(v) => v.toFixed(2)}
+                          onChange={(v) => changeHotas({ throttleSensitivity: v })}
+                        />
+                        <HotasSlider
+                          label="Deadzone"
+                          value={hotas.deadzone} min={0} max={0.3} step={0.01}
+                          format={(v) => `${Math.round(v * 100)}%`}
+                          onChange={(v) => changeHotas({ deadzone: v })}
+                        />
+                        <HotasSlider
+                          label="Expo (soft centre)"
+                          value={hotas.expo} min={0} max={1} step={0.05}
+                          format={(v) => v.toFixed(2)}
+                          onChange={(v) => changeHotas({ expo: v })}
+                        />
+                      </div>
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        {([
+                          ["invertPitch", "Invert pitch"],
+                          ["invertRoll", "Invert roll"],
+                          ["invertYaw", "Invert yaw"],
+                          ["invertThrottle", "Invert throttle"],
+                        ] as Array<[keyof HotasSettings, string]>).map(([key, label]) => (
+                          <button
+                            key={key}
+                            type="button"
+                            aria-pressed={hotas[key] === true}
+                            aria-label={label}
+                            onClick={() => changeHotas({
+                              [key]: !(hotas[key] === true),
+                            } as Partial<HotasSettings>)}
+                            className={`plate-sm px-2 py-1.5 text-[11px] font-extrabold ${
+                              hotas[key] === true
+                                ? "bg-[#4d148c] text-white"
+                                : "bg-white/10 text-white/70"
+                            }`}
+                          >
+                            {label}{hotas[key] === true ? " ✓" : ""}
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          aria-label="Reset HOTAS settings"
+                          onClick={() => changeHotas({ ...DEFAULT_HOTAS, aircraft: hotas.aircraft })}
+                          className="plate-sm bg-white/10 px-2 py-1.5 text-[11px] font-extrabold text-white/70"
+                        >
+                          Reset tuning
+                        </button>
+                      </div>
+                      <div className="mt-2.5 text-[11px] font-bold text-white/80">
+                        BIND BY INPUT — TAP BIND, THEN MOVE THE STICK /
+                        THROTTLE OR PRESS THE BUTTON. AUTO IS FINE FOR
+                        MOST RIGS.
+                      </div>
+                      <div className="mt-1 space-y-1">
+                        {([
+                          ["Pitch (stick fwd/back)", "axis", "pitchDev", "pitchAxis"],
+                          ["Roll (stick left/right)", "axis", "rollDev", "rollAxis"],
+                          ["Yaw (twist/pedals)", "axis", "yawDev", "yawAxis"],
+                          ["Throttle / collective", "axis", "throttleDev", "throttleAxis"],
+                          ["Boost button", "button", "boostDev", "boostBtn"],
+                          ["Camera (FPV/chase) button", "button", "camDev", "camBtn"],
+                        ] as Array<[
+                          string, "axis" | "button",
+                          keyof HotasSettings, keyof HotasSettings,
+                        ]>).map(([label, kind, devKey, valKey]) => {
+                          const listening =
+                            hotasBind?.valKey === valKey;
+                          const bound = Number(hotas[valKey]) >= 0;
+                          return (
+                            <div key={label} className="flex items-center gap-1.5">
+                              <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-[var(--dim)]">
+                                {label}
+                              </span>
+                              <span className="shrink-0 font-mono text-[11px] font-bold text-white/80">
+                                {listening
+                                  ? kind === "axis"
+                                    ? "move it…"
+                                    : "press it…"
+                                  : bound
+                                    ? `dev ${Number(hotas[devKey])} · ${kind} ${Number(hotas[valKey])}`
+                                    : "auto"}
+                              </span>
+                              <button
+                                type="button"
+                                aria-label={`Bind ${label} by ${kind === "axis" ? "moving the axis" : "pressing a button"}`}
+                                aria-pressed={listening}
+                                onClick={() => setHotasBind(listening
+                                  ? null
+                                  : { label, kind, devKey, valKey })}
+                                className={`plate-sm shrink-0 px-2.5 py-1.5 text-[11px] font-extrabold ${
+                                  listening
+                                    ? "bg-[#ff6200] text-white"
+                                    : "bg-white/10 text-white/80"
+                                }`}
+                              >
+                                {listening ? "CANCEL" : "BIND"}
+                              </button>
+                              {bound && !listening && (
+                                <button
+                                  type="button"
+                                  aria-label={`Reset ${label} to auto`}
+                                  onClick={() => changeHotas({
+                                    [devKey]: -1, [valKey]: -1,
+                                  } as Partial<HotasSettings>)}
+                                  className="plate-sm shrink-0 bg-white/10 px-2 py-1.5 text-[11px] font-extrabold text-white/60"
+                                >
+                                  AUTO
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
                     <div className="font-cond mt-2 text-xs font-bold tracking-[0.2em] text-amber-300">
                       KEYBINDS — TAP ONE, THEN PRESS A KEY
                     </div>
@@ -2624,7 +3312,10 @@ export function App() {
                       CONTROLS — ACTION NEXT TO ITS KEY
                     </div>
                     <div className="bg-white/5 px-2.5 py-2">
-                      <ControlsList binds={binds} compact />
+                      <ControlsList
+                        binds={binds} compact
+                        fancy={lift === FANCY_LIFT && isAdmin}
+                      />
                     </div>
                     <p className="text-[11.5px] leading-snug text-[var(--dim)]">
                       Lift tip: tap {binds.liftUp.toUpperCase()}/{binds.liftDown.toUpperCase()} to

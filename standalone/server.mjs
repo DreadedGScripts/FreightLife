@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 const root = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const distDir = join(root, "client", "dist");
@@ -50,6 +50,19 @@ function touchPlayerLog(id, name, character, activity, opts = {}) {
 }
 
 const now = () => Date.now();
+// lift paint index; 99 = admin troll lift, honoured only with a
+// server-issued admin token (code verified in adminUnlock below —
+// the hash lives server-side, never in the client bundle)
+const ADMIN_CODE_HASH =
+  "04ff1651b5c75f84068ccb0b3b72d6bd8ebd3a5efd1ee66975ebef60151e3970";
+const adminTokens = new Set();
+const liftFor = (a) => {
+  const n = Math.round(Number(a?.lift) || 0);
+  if (n === 99) {
+    return a?.adminToken && adminTokens.has(a.adminToken) ? 99 : 0;
+  }
+  return Math.min(9, Math.max(0, n));
+};
 function roomOrNull(code) {
   return rooms.get(String(code || "").toUpperCase()) ?? null;
 }
@@ -66,6 +79,18 @@ function pushEvent(room, playerId, name, kind, text) {
 }
 
 const actions = {
+  adminUnlock(a) {
+    const norm = String(a?.code || "").toLowerCase()
+      .replace(/[^a-z0-9]/g, "");
+    const hash = createHash("sha256").update(norm).digest("hex");
+    if (!norm || hash !== ADMIN_CODE_HASH) return { ok: false, token: "" };
+    const token = randomUUID();
+    adminTokens.add(token);
+    return { ok: true, token };
+  },
+  adminVerify(a) {
+    return { ok: !!a?.token && adminTokens.has(a.token) };
+  },
   getShift() {
     const since = now() - 20000;
     return {
@@ -149,7 +174,7 @@ const actions = {
     };
     room.players.set(a.clientId, {
       playerId: a.clientId, name: a.name, character: a.character,
-      role: a.role, vest: a.vest, ready: true, isHost: true,
+      role: a.role, vest: a.vest, lift: liftFor(a), ready: true, isHost: true,
       x: 0, z: 0, heading: 0, forkH: 0, tilt: 0, mode: "drive",
       carrying: "", emote: "", emoteAt: 0, loads: 0, flips: 0,
       decks: 0, straps: 0, scans: 0, hostlerMoves: 0, brendonHits: 0,
@@ -187,7 +212,7 @@ const actions = {
         safety: 100, worldState: "", sideShift: 0, carryingH: 0,
       }),
       playerId: a.clientId, name: a.name, character: a.character,
-      role: a.role, vest: a.vest, ready: existing?.ready ?? false,
+      role: a.role, vest: a.vest, lift: liftFor(a), ready: existing?.ready ?? false,
       isHost: room.hostId === a.clientId, updatedAt: now(),
       secret: existing?.secret ?? randomUUID(),
     });
@@ -233,7 +258,7 @@ const actions = {
     if (p) {
       Object.assign(p, {
         name: a.name, character: a.character, role: a.role,
-        vest: a.vest, ready: a.ready, updatedAt: now(),
+        vest: a.vest, lift: liftFor(a), ready: a.ready, updatedAt: now(),
       });
     }
     return { ok: true };
@@ -260,8 +285,13 @@ const actions = {
     if (!verifyPlayer(room, a)) return { ok: true };
     const p = room?.players.get(a.clientId);
     if (p) {
-      const { code, clientId, token, ...rest } = a;
-      Object.assign(p, rest, { updatedAt: now() });
+      const { code, clientId, token, adminToken, lift, ...rest } = a;
+      // lift never rides the sync spread: 99 only with a verified
+      // admin token, anything else clamps like create/join
+      Object.assign(p, rest, {
+        lift: lift === undefined ? p.lift : liftFor({ lift, adminToken }),
+        updatedAt: now(),
+      });
     }
     return { ok: true };
   },
