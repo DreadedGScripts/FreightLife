@@ -5,10 +5,27 @@ import { api } from "./api";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import {
-  Game, DEFAULT_BINDS, DEFAULT_HOTAS, FANCY_LIFT, LIFT_COLORS,
-  RADIO_STATIONS,
-  type HotasSettings, type HudState, type Keybinds,
+  Game, AIRCRAFT_INFO, AIRCRAFT_ORDER, DEFAULT_BINDS, DEFAULT_HOTAS,
+  FANCY_LIFT, LIFT_COLORS, RADIO_STATIONS,
+  type AircraftKind, type HotasSettings, type HudState, type Keybinds,
 } from "./game/engine";
+
+const AIRCRAFT_BUTTONS: Array<{
+  id: AircraftKind; label: string; bg: string; blurb: string;
+}> = [
+  { id: "quad", label: "🛸 RC DRONE", bg: "bg-[#0e7490]",
+    blurb: "stable survey drone, Y for acro flips" },
+  { id: "heli", label: "🚁 LITTLE BIRD", bg: "bg-[#9a3412]",
+    blurb: "agile, full manual" },
+  { id: "bubble", label: "🫧 DG BUBBLE", bg: "bg-[#b91c1c]",
+    blurb: "light + floaty glass bubble" },
+  { id: "huey", label: "🚁 UH-1Y VENOM", bg: "bg-[#3f4a3a]",
+    blurb: "heavy — slow rates, big inertia" },
+  { id: "plane", label: "✈ TINY PLANE", bg: "bg-[#6d28d9]",
+    blurb: "tiny trainer, throttle is speed" },
+];
+const isHeliAircraft = (a: AircraftKind) =>
+  a === "heli" || a === "bubble" || a === "huey";
 
 const FIELDS = actionFields<typeof Actions>();
 import { BARK_CLIPS } from "./game/barks";
@@ -22,6 +39,8 @@ const BIND_LABELS: Array<{ key: keyof Keybinds; label: string }> = [
   { key: "sideLeft", label: "Side shift left" },
   { key: "sideRight", label: "Side shift right" },
   { key: "mount", label: "Get on / off lift" },
+  { key: "engine", label: "Heli engine on/off (autorotate)" },
+  { key: "resetCraft", label: "Reset aircraft (damage/stuck)" },
 ];
 
 function loadBinds(): Keybinds {
@@ -123,12 +142,14 @@ function ControlsList({ binds, compact, fancy }: {
       <ControlItem keys={[up(binds.mount)]} label="Get off / on lift" />
       <ControlItem keys={["SPACE"]} label="Interact: dock lock / deck bars / board / strap hazmat" />
       <ControlItem keys={["H"]} label="Horn" />
-      <ControlItem keys={["N"]} label="Deploy / recall drone or Little Bird (works in co-op too)" />
-      <ControlItem keys={["M"]} label="Swap drone ↔ Little Bird" />
-      <ControlItem keys={["Y"]} label="Drone acro flips ↔ stable (Little Bird is always full manual)" />
+      <ControlItem keys={["N"]} label="Deploy / recall aircraft (works in co-op too)" />
+      <ControlItem keys={["M"]} label="Swap aircraft: drone → Little Bird → DG Bubble → UH-1Y → tiny plane" />
+      <ControlItem keys={[up(binds.engine)]} label="Heli engine on/off — off = autorotation glide on collective" />
+      <ControlItem keys={[up(binds.resetCraft)]} label="Reset aircraft — repaired + upright at spawn (damage/stuck)" />
+      <ControlItem keys={["Y"]} label="Drone acro flips ↔ stable (helis are always full manual)" />
       <ControlItem keys={["Q", "E"]} label="Aircraft yaw (pedals)" />
       <ControlItem keys={["R", "F"]} label="Aircraft climb / descend" />
-      <ControlItem keys={["C"]} label="Camera — in the Little Bird: cockpit seat ↔ chase (drag = look around)" />
+      <ControlItem keys={["C"]} label="Camera — in a heli: cockpit seat ↔ chase (drag = look around)" />
       <ControlItem keys={["←", "→", "↑", "↓"]} label="Arrows: camera orbit / height" />
       <ControlItem keys={["V"]} label="Reset camera" />
       <ControlItem keys={["B"]} label="Seatbelt" />
@@ -364,6 +385,213 @@ function HotasSlider({
   );
 }
 
+/** Full HOTAS tuning panel — same panel in menu Settings and in
+ *  the escape/pause menu (David: change HOTAS settings from the
+ *  escape menu). Changes apply live + save automatically. */
+function HotasPanel({
+  hotas, changeHotas, hotasBind, setHotasBind,
+}: {
+  hotas: HotasSettings;
+  changeHotas: (patch: Partial<HotasSettings>) => void;
+  hotasBind: {
+    label: string; kind: "axis" | "button";
+    devKey: keyof HotasSettings; valKey: keyof HotasSettings;
+  } | null;
+  setHotasBind: (b: {
+    label: string; kind: "axis" | "button";
+    devKey: keyof HotasSettings; valKey: keyof HotasSettings;
+  } | null) => void;
+}) {
+  return (
+    <div className="bg-white/5 px-3 py-2.5">
+      <div className="text-[11.5px] leading-snug text-[var(--dim)]">
+        Press <b className="text-white">N</b> in a shift
+        to deploy the aircraft over wherever you are;
+        N again recalls it. All three helis are full
+        manual with realistic handling and nothing
+        extra — no torque yaw, no auto-hover, no
+        self-levelling. Cyclic commands rotation:
+        hold roll and she rolls all the way around,
+        centre the stick and she holds that attitude.
+        Collective is a position that stays put —
+        bottom is idle, hover is mid-travel, top is
+        full power. Little Bird is agile, the DG
+        Bubble is light and floaty, the UH-1Y is
+        HEAVY with slow rates and big inertia. Kill
+        the engine (K, remappable) and she
+        autorotates: lower collective to keep rotor
+        speed, glide down, flare + pull collective
+        at the bottom to cushion. The tiny plane
+        flies like a plane — throttle is speed, bank
+        to turn, land on any strip. C sits you in
+        the cockpit (drag to look around). On keys:
+        SHIFT/CTRL collective/throttle, W/S + A/D
+        cyclic, Q/E pedals. Tune it here — changes
+        apply live and every setting saves
+        automatically, so it's the same when you
+        come back.
+      </div>
+      <div className="mt-2 grid grid-cols-2 gap-1.5 sm:grid-cols-3"
+        role="group" aria-label="Aircraft">
+        {AIRCRAFT_BUTTONS.map(({ id, label, blurb }) => (
+          <button
+            key={id}
+            type="button"
+            aria-pressed={hotas.aircraft === id}
+            aria-label={`Aircraft: ${label} — ${blurb}`}
+            onClick={() => changeHotas({ aircraft: id })}
+            className={`plate-sm px-2 py-2 text-left text-[12px] font-extrabold ${
+              hotas.aircraft === id
+                ? "bg-[#ff6200] text-white"
+                : "bg-white/10 text-white/70"
+            }`}
+          >
+            {label}
+            <span className="block text-[10px] font-semibold opacity-80">
+              {blurb}
+            </span>
+          </button>
+        ))}
+      </div>
+      <div className="mt-2.5">
+        <HotasMonitor deadzone={hotas.deadzone} />
+      </div>
+      <div className="mt-2.5 space-y-1.5">
+        <HotasSlider
+          label="Stick sensitivity"
+          value={hotas.sensitivity} min={0.3} max={2} step={0.05}
+          format={(v) => v.toFixed(2)}
+          onChange={(v) => changeHotas({ sensitivity: v })}
+        />
+        <HotasSlider
+          label="Yaw sensitivity"
+          value={hotas.yawSensitivity} min={0.3} max={2} step={0.05}
+          format={(v) => v.toFixed(2)}
+          onChange={(v) => changeHotas({ yawSensitivity: v })}
+        />
+        <HotasSlider
+          label="Throttle sensitivity"
+          value={hotas.throttleSensitivity} min={0.3} max={2} step={0.05}
+          format={(v) => v.toFixed(2)}
+          onChange={(v) => changeHotas({ throttleSensitivity: v })}
+        />
+        <HotasSlider
+          label="Deadzone"
+          value={hotas.deadzone} min={0} max={0.3} step={0.01}
+          format={(v) => `${Math.round(v * 100)}%`}
+          onChange={(v) => changeHotas({ deadzone: v })}
+        />
+        <HotasSlider
+          label="Expo (soft centre)"
+          value={hotas.expo} min={0} max={1} step={0.05}
+          format={(v) => v.toFixed(2)}
+          onChange={(v) => changeHotas({ expo: v })}
+        />
+      </div>
+      <div className="mt-2 flex flex-wrap gap-1.5">
+        {([
+          ["invertPitch", "Invert pitch"],
+          ["invertRoll", "Invert roll"],
+          ["invertYaw", "Invert yaw"],
+          ["invertThrottle", "Invert throttle"],
+          ["acro", "🤸 Drone acro flips"],
+          ["cockpit", "🪟 Start in cockpit (helis)"],
+        ] as Array<[keyof HotasSettings, string]>).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            aria-pressed={hotas[key] === true}
+            aria-label={label}
+            onClick={() => changeHotas({
+              [key]: !(hotas[key] === true),
+            } as Partial<HotasSettings>)}
+            className={`plate-sm px-2 py-1.5 text-[11px] font-extrabold ${
+              hotas[key] === true
+                ? "bg-[#4d148c] text-white"
+                : "bg-white/10 text-white/70"
+            }`}
+          >
+            {label}{hotas[key] === true ? " ✓" : ""}
+          </button>
+        ))}
+        <button
+          type="button"
+          aria-label="Reset HOTAS settings"
+          onClick={() => changeHotas({ ...DEFAULT_HOTAS, aircraft: hotas.aircraft, acro: hotas.acro, cockpit: hotas.cockpit })}
+          className="plate-sm bg-white/10 px-2 py-1.5 text-[11px] font-extrabold text-white/70"
+        >
+          Reset tuning
+        </button>
+      </div>
+      <div className="mt-2.5 text-[11px] font-bold text-white/80">
+        BIND BY INPUT — TAP BIND, THEN MOVE THE STICK /
+        THROTTLE OR PRESS THE BUTTON. AUTO IS FINE FOR
+        MOST RIGS.
+      </div>
+      <div className="mt-1 space-y-1">
+        {([
+          ["Pitch (stick fwd/back)", "axis", "pitchDev", "pitchAxis"],
+          ["Roll (stick left/right)", "axis", "rollDev", "rollAxis"],
+          ["Yaw (twist/pedals)", "axis", "yawDev", "yawAxis"],
+          ["Throttle / collective", "axis", "throttleDev", "throttleAxis"],
+          ["Boost button", "button", "boostDev", "boostBtn"],
+          ["Camera (FPV/chase) button", "button", "camDev", "camBtn"],
+        ] as Array<[
+          string, "axis" | "button",
+          keyof HotasSettings, keyof HotasSettings,
+        ]>).map(([label, kind, devKey, valKey]) => {
+          const listening =
+            hotasBind?.valKey === valKey;
+          const bound = Number(hotas[valKey]) >= 0;
+          return (
+            <div key={label} className="flex items-center gap-1.5">
+              <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-[var(--dim)]">
+                {label}
+              </span>
+              <span className="shrink-0 font-mono text-[11px] font-bold text-white/80">
+                {listening
+                  ? kind === "axis"
+                    ? "move it…"
+                    : "press it…"
+                  : bound
+                    ? `dev ${Number(hotas[devKey])} · ${kind} ${Number(hotas[valKey])}`
+                    : "auto"}
+              </span>
+              <button
+                type="button"
+                aria-label={`Bind ${label} by ${kind === "axis" ? "moving the axis" : "pressing a button"}`}
+                aria-pressed={listening}
+                onClick={() => setHotasBind(listening
+                  ? null
+                  : { label, kind, devKey, valKey })}
+                className={`plate-sm shrink-0 px-2.5 py-1.5 text-[11px] font-extrabold ${
+                  listening
+                    ? "bg-[#ff6200] text-white"
+                    : "bg-white/10 text-white/80"
+                }`}
+              >
+                {listening ? "CANCEL" : "BIND"}
+              </button>
+              {bound && !listening && (
+                <button
+                  type="button"
+                  aria-label={`Reset ${label} to auto`}
+                  onClick={() => changeHotas({
+                    [devKey]: -1, [valKey]: -1,
+                  } as Partial<HotasSettings>)}
+                  className="plate-sm shrink-0 bg-white/10 px-2 py-1.5 text-[11px] font-extrabold text-white/60"
+                >
+                  AUTO
+                </button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 export function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const gameRef = useRef<Game | null>(null);
@@ -506,7 +734,16 @@ export function App() {
   const [hotas, setHotas] = useState<HotasSettings>(() => {
     try {
       const raw = localStorage.getItem("forklift-hotas");
-      if (raw) return { ...DEFAULT_HOTAS, ...(JSON.parse(raw) as Partial<HotasSettings>) };
+      if (raw) {
+        const merged = {
+          ...DEFAULT_HOTAS,
+          ...(JSON.parse(raw) as Partial<HotasSettings>),
+        };
+        if (!AIRCRAFT_ORDER.includes(merged.aircraft)) {
+          merged.aircraft = "quad";
+        }
+        return merged;
+      }
     } catch { /* defaults */ }
     return { ...DEFAULT_HOTAS };
   });
@@ -545,7 +782,7 @@ export function App() {
       localStorage.setItem("forklift-hotas", JSON.stringify(next));
     } catch { /* noop */ }
   }, [hudAcro]);
-  const hudFpv = hud?.drone.active && hud.drone.aircraft === "heli"
+  const hudFpv = hud?.drone.active && isHeliAircraft(hud.drone.aircraft)
     ? hud.drone.fpv : undefined;
   useEffect(() => {
     if (hudFpv === undefined || hudFpv === hotasRef.current.cockpit) return;
@@ -644,6 +881,7 @@ export function App() {
   const [started, setStarted] = useState(false);
   const [paused, setPaused] = useState(false);
   const [pauseSettings, setPauseSettings] = useState(false);
+  const [pauseHotas, setPauseHotas] = useState(false);
   const lastModeRef = useRef<"dock" | "hostler">("dock");
   const [binds, setBinds] = useState<Keybinds>(loadBinds);
   const [bindingKey, setBindingKey] = useState<keyof Keybinds | null>(null);
@@ -695,6 +933,7 @@ export function App() {
       const next = {
         ...DEFAULT_HOTAS, ...(p.hotas as Partial<HotasSettings>),
       };
+      if (!AIRCRAFT_ORDER.includes(next.aircraft)) next.aircraft = "quad";
       hotasRef.current = next;
       setHotas(next);
       try {
@@ -1146,7 +1385,7 @@ export function App() {
         if (!s) return s;
         setPaused((p) => {
           gameRef.current?.setPaused(!p);
-          if (!p) setPauseSettings(false);
+          if (!p) { setPauseSettings(false); setPauseHotas(false); }
           return !p;
         });
         return s;
@@ -1867,7 +2106,7 @@ export function App() {
 
       {paused && phase !== "menu" && (
         <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-          <div className="plate hud-panel panel-in w-full max-w-sm p-5">
+          <div className={`plate hud-panel panel-in max-h-[94dvh] w-full overflow-y-auto p-5 ${pauseHotas ? "max-w-lg" : "max-w-sm"}`}>
             <div className="font-cond text-3xl font-extrabold tracking-wide text-white">
               PAUSED
             </div>
@@ -1936,6 +2175,21 @@ export function App() {
                     </span>
                   </button>
                 </div>
+              )}
+              <button
+                type="button"
+                aria-expanded={pauseHotas}
+                aria-label="HOTAS settings"
+                className="plate-sm bg-white/10 px-4 py-3 text-left font-cond text-xl font-bold text-white"
+                onClick={() => setPauseHotas((v) => !v)}
+              >
+                🎮 HOTAS SETTINGS {pauseHotas ? "▾" : "▸"}
+              </button>
+              {pauseHotas && (
+                <HotasPanel
+                  hotas={hotas} changeHotas={changeHotas}
+                  hotasBind={hotasBind} setHotasBind={setHotasBind}
+                />
               )}
               <button
                 type="button"
@@ -2035,7 +2289,7 @@ export function App() {
             <button
               type="button"
               aria-label="Pause menu"
-              onClick={() => { setPaused(true); setPauseSettings(false); gameRef.current?.setPaused(true); }}
+              onClick={() => { setPaused(true); setPauseSettings(false); setPauseHotas(false); gameRef.current?.setPaused(true); }}
               className="plate-sm pointer-events-auto bg-black/70 px-2.5 py-1.5 text-base text-white backdrop-blur-sm"
             >
               ⏸
@@ -2057,18 +2311,25 @@ export function App() {
         {phase === "playing" && hud?.drone.active && (
           <div className="pointer-events-auto mx-2 mt-1.5 flex flex-wrap items-center gap-1.5 sm:mx-3">
             <span className="plate-sm bg-black/75 px-2.5 py-1 text-[12px] font-bold text-white backdrop-blur-sm">
-              {hud.drone.aircraft === "heli" ? "🚁 LITTLE BIRD" : "🛸 DRONE"}
-              {" · "}{hud.drone.aircraft === "heli"
-                ? "FULL MANUAL"
+              {AIRCRAFT_INFO[hud.drone.aircraft].icon}{" "}
+              {AIRCRAFT_INFO[hud.drone.aircraft].name.toUpperCase()}
+              {" · "}{isHeliAircraft(hud.drone.aircraft)
+                ? hud.drone.engineOn ? "FULL MANUAL" : "🪂 ENGINE OFF"
+                : hud.drone.aircraft === "plane" ? "THROTTLE = SPEED"
                 : hud.drone.acro ? "🤸 ACRO" : "🧭 STABLE"}
               {" · "}{hud.drone.altFt} ft
-              {hud.drone.aircraft === "heli" && (
+              {isHeliAircraft(hud.drone.aircraft) && (
                 <>{" · "}COLL {Math.round(hud.drone.collective * 100)}%
                 {hud.drone.landed ? " · 🛬 LANDED" : ""}</>
               )}
+              {hud.drone.aircraft === "plane" && (
+                <>{" · "}THR {Math.round(hud.drone.collective * 100)}%
+                {hud.drone.landed ? " · 🛬 ON GEAR" : ""}</>
+              )}
               {hud.drone.gate && <>{" · "}🏁 {hud.drone.gate}</>}
               {" · "}{hud.drone.fpv
-                ? hud.drone.aircraft === "heli" ? "🪟 COCKPIT" : "FPV"
+                ? isHeliAircraft(hud.drone.aircraft)
+                  ? "🪟 COCKPIT" : "FPV"
                 : "CHASE"}
               {" · "}{hud.drone.padName
                 ? `🎮 ${hud.drone.padName}`
@@ -2082,6 +2343,29 @@ export function App() {
             >
               RECALL [N]
             </button>
+            <button
+              type="button"
+              aria-label="Reset aircraft: repaired and upright at spawn"
+              onClick={() => gameRef.current?.resetAircraft()}
+              className="plate-sm bg-black/75 px-2.5 py-1 text-[12px] font-extrabold text-amber-300 backdrop-blur-sm"
+            >
+              ↺ RESET [{binds.resetCraft.toUpperCase()}]
+            </button>
+            {isHeliAircraft(hud.drone.aircraft) && (
+              <button
+                type="button"
+                aria-label={hud.drone.engineOn
+                  ? "Turn heli engine off and autorotate down"
+                  : "Restart heli engine"}
+                aria-pressed={!hud.drone.engineOn}
+                onClick={() => gameRef.current?.toggleHeliEngine()}
+                className={`plate-sm px-2.5 py-1 text-[12px] font-extrabold backdrop-blur-sm ${hud.drone.engineOn ? "bg-black/75 text-orange-300" : "bg-[#b91c1c] text-white"}`}
+              >
+                {hud.drone.engineOn
+                  ? `🔑 ENGINE OFF [${binds.engine.toUpperCase()}]`
+                  : `🪂 AUTOROTATING — RESTART [${binds.engine.toUpperCase()}]`}
+              </button>
+            )}
             {hud.drone.aircraft === "quad" ? (
               <button
                 type="button"
@@ -2104,18 +2388,26 @@ export function App() {
                 onClick={() => changeHotas({ cockpit: !hotas.cockpit })}
                 className={`plate-sm px-2.5 py-1 text-[12px] font-extrabold backdrop-blur-sm ${hud.drone.fpv ? "bg-[#0e7490] text-white" : "bg-black/75 text-orange-300"}`}
               >
-                {hud.drone.fpv ? "🪟 COCKPIT [C]" : "🪟 COCKPIT [C]"}
+                {isHeliAircraft(hud.drone.aircraft)
+                  ? "🪟 COCKPIT [C]" : "🎥 NOSE CAM [C]"}
               </button>
             )}
             <button
               type="button"
               aria-label="Swap aircraft"
               onClick={() => changeHotas({
-                aircraft: hotas.aircraft === "quad" ? "heli" : "quad",
+                aircraft: AIRCRAFT_ORDER[
+                  (AIRCRAFT_ORDER.indexOf(hotas.aircraft) + 1) %
+                  AIRCRAFT_ORDER.length] ?? "quad",
               })}
               className="plate-sm bg-black/75 px-2.5 py-1 text-[12px] font-extrabold text-orange-300 backdrop-blur-sm"
             >
-              {hotas.aircraft === "quad" ? "🚁 LITTLE BIRD" : "🛸 DRONE"}
+              {(() => {
+                const next = AIRCRAFT_ORDER[
+                  (AIRCRAFT_ORDER.indexOf(hotas.aircraft) + 1) %
+                  AIRCRAFT_ORDER.length] ?? "quad";
+                return `${AIRCRAFT_INFO[next].icon} ${AIRCRAFT_INFO[next].name.toUpperCase()} [M]`;
+              })()}
             </button>
           </div>
         )}
@@ -2146,11 +2438,12 @@ export function App() {
             {!hud?.drone.active && (
               <button
                 type="button"
-                aria-label="Deploy drone or RC heli"
+                aria-label="Deploy RC aircraft"
                 onClick={() => gameRef.current?.toggleDrone()}
                 className="plate-sm bg-black/60 px-2 py-1 font-cond text-[11px] font-bold tracking-[0.12em] text-orange-300 backdrop-blur-sm"
               >
-                {hotas.aircraft === "heli" ? "🚁 BIRD [N]" : "🛸 DRONE [N]"}
+                {AIRCRAFT_INFO[hotas.aircraft].icon}{" "}
+                {AIRCRAFT_INFO[hotas.aircraft].name.toUpperCase()} [N]
               </button>
             )}
             {/* urgent door alerts stay visible even with panels closed */}
@@ -3050,33 +3343,29 @@ export function App() {
                         SOLO HOSTLER — DAY-CAB SEMI
                       </span>
                     </button>
-                    <div className="mt-2 grid grid-cols-2 gap-1.5">
-                      <button
-                        type="button"
-                        aria-label="Start RC mode flying the drone on a clear dock"
-                        onClick={() => {
-                          changeHotas({ aircraft: "quad" });
-                          startRc();
-                        }}
-                        className="plate-sm bg-[#0e7490] px-3 py-3"
-                      >
-                        <span className="font-cond text-[clamp(0.95rem,4.2vw,1.3rem)] font-extrabold tracking-wide whitespace-nowrap text-white">
-                          🛸 RC DRONE
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        aria-label="Start RC mode flying the Little Bird helicopter on a clear dock"
-                        onClick={() => {
-                          changeHotas({ aircraft: "heli" });
-                          startRc();
-                        }}
-                        className="plate-sm bg-[#9a3412] px-3 py-3"
-                      >
-                        <span className="font-cond text-[clamp(0.95rem,4.2vw,1.3rem)] font-extrabold tracking-wide whitespace-nowrap text-white">
-                          🚁 RC LITTLE BIRD
-                        </span>
-                      </button>
+                    <div className="mt-2 font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
+                      🛸 FLYING FUN — PICK YOUR AIRCRAFT
+                    </div>
+                    <div className="mt-1.5 grid grid-cols-2 gap-1.5">
+                      {AIRCRAFT_BUTTONS.map(({ id, label, bg, blurb }) => (
+                        <button
+                          key={id}
+                          type="button"
+                          aria-label={`Start flying fun mode in the ${AIRCRAFT_INFO[id].name} — ${blurb}`}
+                          onClick={() => {
+                            changeHotas({ aircraft: id });
+                            startRc();
+                          }}
+                          className={`plate-sm ${bg} px-3 py-2.5 text-left ${id === "plane" ? "col-span-2" : ""}`}
+                        >
+                          <span className="font-cond block text-[clamp(0.95rem,4.2vw,1.25rem)] font-extrabold tracking-wide whitespace-nowrap text-white">
+                            {label}
+                          </span>
+                          <span className="block text-[11px] font-semibold text-white/85">
+                            {blurb}
+                          </span>
+                        </button>
+                      ))}
                     </div>
                     <button
                       type="button"
@@ -3092,17 +3381,23 @@ export function App() {
                       </span>
                     </button>
                     <p className="mt-1.5 text-[12px] leading-snug text-[var(--dim)]">
-                      RC mode: clear dock, nobody home — obstacle
-                      course up: 8 pulsing gates, slalom pylons,
-                      crate stacks, a fly-under arch and landing
-                      pads (one raised). Your character stands on
-                      the pilot line with goggles + transmitter.
-                      Little Bird is full manual — hold roll to go
-                      all the way around, C sits you in the cockpit,
-                      ease the collective down to land. M swaps
-                      aircraft mid-flight. Co-op RC puts the whole
-                      crew on that same course: one person creates
-                      the room, everyone else joins with the code.
+                      Flying Fun: the whole building is open,
+                      the map runs way out past the yard and up
+                      high, and the place is cluttered with
+                      landing strips, pads and giant dock stuff
+                      to thread — coffee mug handle, roof donut,
+                      tire tunnel, cardboard box tunnel, tape
+                      roll over the pond. Walls, trailers and
+                      roofs are solid, so mind the gaps. Helis
+                      are full manual (Little Bird agile, DG
+                      Bubble floaty, UH-1Y heavy), K kills the
+                      engine for an autorotation glide, C sits
+                      you in the cockpit, M swaps aircraft
+                      mid-flight. Your character stands on the
+                      pilot line with goggles + transmitter.
+                      Co-op RC puts the whole crew up there
+                      together: one person creates the room,
+                      everyone else joins with the code.
                     </p>
                     <HotasChip onOpen={() => setMenuTab("settings")} />
                     <p className="mt-2 text-[12px] leading-snug text-[var(--dim)]">
@@ -3182,7 +3477,8 @@ export function App() {
                             ? "Share the room code and friends join from their own device — joining mid-flight drops them straight into the air with the crew."
                             : "Create an RC room and share the code, or type a friend's code below to join theirs. Host starts the session; joining mid-flight drops you straight into the air with the crew."}{" "}
                           Pick your aircraft below (M swaps
-                          mid-flight, Y is ACRO flips). You're{" "}
+                          mid-flight, K kills a heli engine for
+                          autorotation). You're{" "}
                           <b className="text-white">{characterLabel}</b>.
                         </>
                       ) : (
@@ -3192,7 +3488,7 @@ export function App() {
                           starts; joining mid-shift keeps the team's
                           progress. AI crew fills empty roles and
                           drops out as people join. Press N mid-shift
-                          to deploy the drone or Little Bird (M swaps)
+                          to deploy your aircraft (M swaps)
                           — teammates see you fly the terminal.
                           You're{" "}
                           <b className="text-white">{characterLabel}</b> —
@@ -3201,11 +3497,8 @@ export function App() {
                       )}
                     </p>
                     {coopUiMode === "rc" ? (
-                      <div className="mt-2.5 grid grid-cols-2 gap-1.5">
-                        {([
-                          ["quad", "🛸 Drone"],
-                          ["heli", "🚁 Little Bird"],
-                        ] as const).map(([id, label]) => (
+                      <div className="mt-2.5 grid grid-cols-2 gap-1.5 sm:grid-cols-3">
+                        {AIRCRAFT_BUTTONS.map(({ id, label }) => (
                           <button
                             key={id}
                             type="button"
@@ -3668,185 +3961,10 @@ export function App() {
                     <div className="font-cond mt-3 text-xs font-bold tracking-[0.2em] text-amber-300">
                       🛸 HOTAS / DRONE + LITTLE BIRD
                     </div>
-                    <div className="bg-white/5 px-3 py-2.5">
-                      <div className="text-[11.5px] leading-snug text-[var(--dim)]">
-                        Press <b className="text-white">N</b> in a shift
-                        to deploy the aircraft over wherever you are;
-                        N again recalls it. The Little Bird is full
-                        manual with realistic handling and nothing
-                        extra — no torque yaw, no auto-hover, no
-                        self-levelling. Cyclic commands rotation:
-                        hold roll and she rolls all the way around,
-                        centre the stick and she holds that attitude.
-                        Collective is a position that stays put —
-                        bottom is idle, ~55% hovers, top is full
-                        power. Ease it down level and slow to land
-                        on her skids; she spools down to idle and
-                        lifts off again when you raise it. C sits
-                        you in the cockpit (drag to look around).
-                        On keys: SHIFT/CTRL collective, W/S + A/D
-                        cyclic, Q/E pedals. Tune it here — changes
-                        apply live and every setting saves
-                        automatically, so it's the same when you
-                        come back.
-                      </div>
-                      <div className="mt-2 flex gap-1.5" role="group" aria-label="Aircraft">
-                        {([
-                          ["quad", "🛸 Survey drone"],
-                          ["heli", "🚁 Little Bird"],
-                        ] as Array<["quad" | "heli", string]>).map(([a, label]) => (
-                          <button
-                            key={a}
-                            type="button"
-                            aria-pressed={hotas.aircraft === a}
-                            aria-label={`Aircraft: ${label}`}
-                            onClick={() => changeHotas({ aircraft: a })}
-                            className={`plate-sm flex-1 px-2 py-2 text-[12px] font-extrabold ${
-                              hotas.aircraft === a
-                                ? "bg-[#ff6200] text-white"
-                                : "bg-white/10 text-white/70"
-                            }`}
-                          >
-                            {label}
-                          </button>
-                        ))}
-                      </div>
-                      <div className="mt-2.5">
-                        <HotasMonitor deadzone={hotas.deadzone} />
-                      </div>
-                      <div className="mt-2.5 space-y-1.5">
-                        <HotasSlider
-                          label="Stick sensitivity"
-                          value={hotas.sensitivity} min={0.3} max={2} step={0.05}
-                          format={(v) => v.toFixed(2)}
-                          onChange={(v) => changeHotas({ sensitivity: v })}
-                        />
-                        <HotasSlider
-                          label="Yaw sensitivity"
-                          value={hotas.yawSensitivity} min={0.3} max={2} step={0.05}
-                          format={(v) => v.toFixed(2)}
-                          onChange={(v) => changeHotas({ yawSensitivity: v })}
-                        />
-                        <HotasSlider
-                          label="Throttle sensitivity"
-                          value={hotas.throttleSensitivity} min={0.3} max={2} step={0.05}
-                          format={(v) => v.toFixed(2)}
-                          onChange={(v) => changeHotas({ throttleSensitivity: v })}
-                        />
-                        <HotasSlider
-                          label="Deadzone"
-                          value={hotas.deadzone} min={0} max={0.3} step={0.01}
-                          format={(v) => `${Math.round(v * 100)}%`}
-                          onChange={(v) => changeHotas({ deadzone: v })}
-                        />
-                        <HotasSlider
-                          label="Expo (soft centre)"
-                          value={hotas.expo} min={0} max={1} step={0.05}
-                          format={(v) => v.toFixed(2)}
-                          onChange={(v) => changeHotas({ expo: v })}
-                        />
-                      </div>
-                      <div className="mt-2 flex flex-wrap gap-1.5">
-                        {([
-                          ["invertPitch", "Invert pitch"],
-                          ["invertRoll", "Invert roll"],
-                          ["invertYaw", "Invert yaw"],
-                          ["invertThrottle", "Invert throttle"],
-                          ["acro", "🤸 Drone acro flips"],
-                          ["cockpit", "🪟 Start in cockpit (Little Bird)"],
-                        ] as Array<[keyof HotasSettings, string]>).map(([key, label]) => (
-                          <button
-                            key={key}
-                            type="button"
-                            aria-pressed={hotas[key] === true}
-                            aria-label={label}
-                            onClick={() => changeHotas({
-                              [key]: !(hotas[key] === true),
-                            } as Partial<HotasSettings>)}
-                            className={`plate-sm px-2 py-1.5 text-[11px] font-extrabold ${
-                              hotas[key] === true
-                                ? "bg-[#4d148c] text-white"
-                                : "bg-white/10 text-white/70"
-                            }`}
-                          >
-                            {label}{hotas[key] === true ? " ✓" : ""}
-                          </button>
-                        ))}
-                        <button
-                          type="button"
-                          aria-label="Reset HOTAS settings"
-                          onClick={() => changeHotas({ ...DEFAULT_HOTAS, aircraft: hotas.aircraft, acro: hotas.acro, cockpit: hotas.cockpit })}
-                          className="plate-sm bg-white/10 px-2 py-1.5 text-[11px] font-extrabold text-white/70"
-                        >
-                          Reset tuning
-                        </button>
-                      </div>
-                      <div className="mt-2.5 text-[11px] font-bold text-white/80">
-                        BIND BY INPUT — TAP BIND, THEN MOVE THE STICK /
-                        THROTTLE OR PRESS THE BUTTON. AUTO IS FINE FOR
-                        MOST RIGS.
-                      </div>
-                      <div className="mt-1 space-y-1">
-                        {([
-                          ["Pitch (stick fwd/back)", "axis", "pitchDev", "pitchAxis"],
-                          ["Roll (stick left/right)", "axis", "rollDev", "rollAxis"],
-                          ["Yaw (twist/pedals)", "axis", "yawDev", "yawAxis"],
-                          ["Throttle / collective", "axis", "throttleDev", "throttleAxis"],
-                          ["Boost button", "button", "boostDev", "boostBtn"],
-                          ["Camera (FPV/chase) button", "button", "camDev", "camBtn"],
-                        ] as Array<[
-                          string, "axis" | "button",
-                          keyof HotasSettings, keyof HotasSettings,
-                        ]>).map(([label, kind, devKey, valKey]) => {
-                          const listening =
-                            hotasBind?.valKey === valKey;
-                          const bound = Number(hotas[valKey]) >= 0;
-                          return (
-                            <div key={label} className="flex items-center gap-1.5">
-                              <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-[var(--dim)]">
-                                {label}
-                              </span>
-                              <span className="shrink-0 font-mono text-[11px] font-bold text-white/80">
-                                {listening
-                                  ? kind === "axis"
-                                    ? "move it…"
-                                    : "press it…"
-                                  : bound
-                                    ? `dev ${Number(hotas[devKey])} · ${kind} ${Number(hotas[valKey])}`
-                                    : "auto"}
-                              </span>
-                              <button
-                                type="button"
-                                aria-label={`Bind ${label} by ${kind === "axis" ? "moving the axis" : "pressing a button"}`}
-                                aria-pressed={listening}
-                                onClick={() => setHotasBind(listening
-                                  ? null
-                                  : { label, kind, devKey, valKey })}
-                                className={`plate-sm shrink-0 px-2.5 py-1.5 text-[11px] font-extrabold ${
-                                  listening
-                                    ? "bg-[#ff6200] text-white"
-                                    : "bg-white/10 text-white/80"
-                                }`}
-                              >
-                                {listening ? "CANCEL" : "BIND"}
-                              </button>
-                              {bound && !listening && (
-                                <button
-                                  type="button"
-                                  aria-label={`Reset ${label} to auto`}
-                                  onClick={() => changeHotas({
-                                    [devKey]: -1, [valKey]: -1,
-                                  } as Partial<HotasSettings>)}
-                                  className="plate-sm shrink-0 bg-white/10 px-2 py-1.5 text-[11px] font-extrabold text-white/60"
-                                >
-                                  AUTO
-                                </button>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
+                    <HotasPanel
+                      hotas={hotas} changeHotas={changeHotas}
+                      hotasBind={hotasBind} setHotasBind={setHotasBind}
+                    />
 
                     <div className="font-cond mt-2 text-xs font-bold tracking-[0.2em] text-amber-300">
                       KEYBINDS — TAP ONE, THEN PRESS A KEY

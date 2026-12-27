@@ -1672,6 +1672,7 @@ export interface DroneRig {
  *  strobe rear), landing legs. Origin at body centre, nose -Z. */
 export function buildDrone(): DroneRig {
   const group = new THREE.Group();
+  group.scale.setScalar(0.75); // real-RC size (David)
   const carbon = new THREE.MeshStandardMaterial({
     color: 0x171a20, roughness: 0.35, metalness: 0.6,
   });
@@ -1793,10 +1794,14 @@ export interface HeliRig {
 
 /** RC helicopter (David's second HOTAS toy): glossy canopy pod,
  *  tail boom + fin + tail rotor, skid gear, two-blade main rotor
- *  with a blur disc. Origin at body centre, nose -Z. Bigger than
- *  the quad — it's a proper 700-size RC heli. */
+ *  with a blur disc. Origin at body centre, nose -Z. Scaled 0.8
+ *  (David: a bit smaller) — still bigger than the quad, a proper
+ *  600-size RC heli. Detail pass: FLIR turret, bench planks,
+ *  exhausts/intake, hub + pitch links, wire cutters, antennas,
+ *  pitot, door outlines, boom decals, blade markings. */
 export function buildHeli(): HeliRig {
   const group = new THREE.Group();
+  group.scale.setScalar(0.44); // real-RC size (David): ~700-class
   const shell = new THREE.MeshStandardMaterial({
     color: 0xc0272d, roughness: 0.22, metalness: 0.35,
     emissive: 0x2a0505, emissiveIntensity: 0.4,
@@ -1873,6 +1878,11 @@ export function buildHeli(): HeliRig {
         -Math.sin(b * Math.PI / 2 + 0.3) * e * 1.38);
       tip.rotation.y = b * Math.PI / 2 + 0.3;
       mainRotor.add(tip);
+      const stripe = box(0.07, 0.019, 0.112, white,
+        Math.cos(b * Math.PI / 2 + 0.3) * e * 1.24, 0,
+        -Math.sin(b * Math.PI / 2 + 0.3) * e * 1.24);
+      stripe.rotation.y = b * Math.PI / 2 + 0.3;
+      mainRotor.add(stripe);
     }
   }
   group.add(mainRotor);
@@ -2073,6 +2083,153 @@ export function buildHeli(): HeliRig {
   };
   const pedalL = pedalAt(-1);
   const pedalR = pedalAt(1);
+
+  // ---- detail pass (David: more detail on the helicopter) ----
+  const gunmetal = new THREE.MeshStandardMaterial({
+    color: 0x2c3138, roughness: 0.42, metalness: 0.65,
+  });
+  // engine deck: intake screen, exhaust stacks, cooling vents
+  group.add(rbox(0.3, 0.09, 0.34, gunmetal, 0, 0.33, 0.16, 0.03));
+  for (let i = 0; i < 5; i++) {
+    group.add(box(0.24, 0.012, 0.03, carbon, 0, 0.382, 0.05 + i * 0.055));
+  }
+  for (const sx of [-1, 1]) {
+    const stack = cyl(0.045, 0.055, 0.22, gunmetal, sx * 0.17, 0.3, 0.3, 12);
+    stack.rotation.x = 0.9;
+    stack.rotation.z = sx * 0.35;
+    group.add(stack);
+    const stackLip = cyl(0.052, 0.052, 0.03, carbon, sx * 0.2, 0.34, 0.39, 12);
+    stackLip.rotation.x = 0.9;
+    stackLip.rotation.z = sx * 0.35;
+    group.add(stackLip);
+    // cheek vents + door outline + handle + step
+    for (let i = 0; i < 3; i++) {
+      group.add(box(0.012, 0.02, 0.16, carbon, sx * 0.265, 0.12 - i * 0.05, 0.22));
+    }
+    const doorFrame = new THREE.Mesh(
+      new THREE.TorusGeometry(0.21, 0.008, 6, 28), carbon);
+    doorFrame.position.set(sx * 0.245, -0.02, -0.08);
+    doorFrame.rotation.y = Math.PI / 2;
+    doorFrame.scale.set(1, 1.15, 1);
+    group.add(doorFrame);
+    group.add(box(0.02, 0.025, 0.09, MAT.chrome, sx * 0.26, -0.02, 0.08));
+    group.add(box(0.16, 0.025, 0.3, gunmetal, sx * 0.34, -0.42, -0.05));
+    // bench plank (Little Bird external seats) + support struts
+    group.add(rbox(0.2, 0.035, 0.85, mat(0x4a5238, 0.9), sx * 0.42, -0.28, 0.02, 0.012));
+    for (const zz of [-0.32, 0.36]) {
+      group.add(rodBetween(
+        new THREE.Vector3(sx * 0.2, -0.34, zz),
+        new THREE.Vector3(sx * 0.5, -0.29, zz), 0.014, gunmetal));
+    }
+    // ammo can + tie-down rings on the bench
+    group.add(rbox(0.13, 0.11, 0.24, mat(0x55603e, 0.8, 0.2), sx * 0.42, -0.205, 0.28, 0.015));
+    group.add(box(0.14, 0.02, 0.25, carbon, sx * 0.42, -0.145, 0.28));
+  }
+  // white cheatline + tail band
+  for (const sx of [-1, 1]) {
+    const line = box(0.012, 0.07, 0.72, white, sx * 0.255, -0.1, 0.05);
+    line.rotation.x = 0.04;
+    group.add(line);
+  }
+  const tailBand = cyl(0.052, 0.046, 0.14, white, 0, 0.125, 1.32, 14);
+  tailBand.rotation.x = Math.PI / 2 - 0.06;
+  group.add(tailBand);
+  // boom decals both sides
+  const boomTex = canvasTex(512, 80, (g, w, h) => {
+    g.clearRect(0, 0, w, h);
+    g.fillStyle = "#f2f0ea";
+    g.font = "900 52px Arial";
+    g.textAlign = "center";
+    g.fillText("LITTLE BIRD · DG-27", w / 2, 58);
+  });
+  for (const sx of [-1, 1]) {
+    const decal = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.85, 0.13),
+      new THREE.MeshStandardMaterial({
+        map: boomTex, transparent: true, roughness: 0.5,
+      }));
+    decal.position.set(sx * 0.052, 0.1, 0.95);
+    decal.rotation.y = sx * Math.PI / 2;
+    decal.rotation.x = 0; // boom tapers; decal rides the side
+    group.add(decal);
+  }
+  // FLIR turret under the chin + landing/search light
+  const flir = new THREE.Group();
+  flir.position.set(0.12, -0.36, -0.42);
+  flir.add(cyl(0.05, 0.06, 0.07, gunmetal, 0, 0.05, 0, 12));
+  flir.add(ball(0.075, gunmetal, 0, -0.03, 0));
+  flir.add(ball(0.032, new THREE.MeshStandardMaterial({
+    color: 0x0e2a3a, roughness: 0.08, metalness: 0.7,
+    emissive: 0x1a5a7a, emissiveIntensity: 0.8,
+  }), 0, -0.045, -0.055));
+  group.add(flir);
+  const search = cyl(0.045, 0.055, 0.07, gunmetal, -0.13, -0.37, -0.4, 12);
+  search.rotation.x = Math.PI / 2 - 0.35;
+  group.add(search);
+  group.add(ball(0.036, MAT.headlamp, -0.13, -0.385, -0.435));
+  // wire cutters above/below the bubble + pitot tube
+  const cutterTop = box(0.015, 0.16, 0.05, gunmetal, 0, 0.42, -0.3);
+  cutterTop.rotation.x = -0.5;
+  group.add(cutterTop);
+  const cutterBot = box(0.015, 0.14, 0.05, gunmetal, 0, -0.42, -0.32);
+  cutterBot.rotation.x = 0.5;
+  group.add(cutterBot);
+  group.add(rodBetween(
+    new THREE.Vector3(0.24, -0.08, -0.42),
+    new THREE.Vector3(0.3, -0.06, -0.68), 0.008, MAT.chrome));
+  // antennas: blade under boom, whip on fin, GPS puck on deck
+  const bladeAnt = box(0.012, 0.11, 0.07, carbon, 0, -0.02, 0.85);
+  bladeAnt.rotation.x = 0.35;
+  group.add(bladeAnt);
+  group.add(rodBetween(
+    new THREE.Vector3(0, 0.42, 1.58),
+    new THREE.Vector3(0, 0.72, 1.66), 0.006, carbon));
+  group.add(cyl(0.045, 0.05, 0.025, white, 0.1, 0.39, -0.05, 14));
+  // fuel cap + formation light strips
+  const fuelCap = cyl(0.035, 0.035, 0.012, MAT.chrome, 0.24, 0.05, 0.34, 14);
+  fuelCap.rotation.z = Math.PI / 2;
+  group.add(fuelCap);
+  for (const sx of [-1, 1]) {
+    group.add(box(0.012, 0.025, 0.3, new THREE.MeshStandardMaterial({
+      color: 0x9fe8c8, emissive: 0x2a7a52, emissiveIntensity: 1.1,
+      roughness: 0.4,
+    }), sx * 0.05, 0.16, 1.05));
+  }
+  // swashplate detail: stationary star + rotating ring + pitch links
+  group.add(cyl(0.085, 0.085, 0.02, gunmetal, 0, 0.455, 0, 18));
+  const swashRing = new THREE.Mesh(
+    new THREE.TorusGeometry(0.095, 0.012, 8, 24), MAT.chrome);
+  swashRing.rotation.x = Math.PI / 2;
+  swashRing.position.y = 0.475;
+  group.add(swashRing);
+  for (let i = 0; i < 3; i++) {
+    const a = i / 3 * Math.PI * 2 + 0.5;
+    group.add(rodBetween(
+      new THREE.Vector3(Math.cos(a) * 0.1, 0.47, Math.sin(a) * 0.1),
+      new THREE.Vector3(Math.cos(a) * 0.05, 0.56, Math.sin(a) * 0.05),
+      0.007, MAT.chrome));
+  }
+  // hub grips + teeter bolt
+  for (const e of [-1, 1]) {
+    const grip = rbox(0.22, 0.045, 0.07, gunmetal,
+      Math.cos(0.3) * e * 0.16, 0.58, -Math.sin(0.3) * e * 0.16, 0.015);
+    grip.rotation.y = 0.3;
+    group.add(grip);
+  }
+  group.add(cyl(0.028, 0.028, 0.12, MAT.chrome, 0, 0.58, 0, 10));
+  // skid wear plates + cross-tube fairings
+  for (const sx of [-1, 1]) {
+    group.add(box(0.07, 0.015, 0.7, gunmetal, sx * 0.3, -0.555, -0.02));
+    for (const zz of [-0.32, 0.3]) {
+      const fair = cyl(0.035, 0.035, 0.34, shell, sx * 0.23, -0.38, zz, 10);
+      fair.rotation.z = Math.PI / 2 - sx * 0.5;
+      group.add(fair);
+    }
+  }
+  // horizontal stab endplates
+  for (const sx of [-1, 1]) {
+    group.add(box(0.015, 0.11, 0.15, shell, sx * 0.17, 0.13, 1.28));
+  }
   // nav LEDs + strobe
   const led = (color: number, x: number, y: number, z: number) => {
     const m = new THREE.MeshStandardMaterial({
@@ -2096,6 +2253,768 @@ export function buildHeli(): HeliRig {
   };
 }
 
+
+
+/** Shared cockpit kit for the Bubble + UH-1Y: panel with live
+ *  needles, cyclic/collective/pedals, pilot — same HeliRig
+ *  contract as the Little Bird so engine posing just works.
+ *  `at` positions the seat in airframe space, `w` panel width. */
+function cockpitKit(
+  group: THREE.Group, at: THREE.Vector3, w: number,
+  suitColor: number, helmetColor: number,
+): Pick<HeliRig,
+  "cyclic" | "collectiveLever" | "pedalL" | "pedalR" |
+  "needleSpeed" | "needleAlt" | "needleColl" | "attitude" | "pilotBody"> {
+  const cockpit = new THREE.Group();
+  cockpit.position.copy(at);
+  group.add(cockpit);
+  const darkTrim = mat(0x22262c, 0.85, 0.1);
+  const suit = mat(suitColor, 0.95);
+  const glove = mat(0x8a6f4d, 0.9);
+  const skin = mat(0xd9a678, 0.8);
+  const carbon = new THREE.MeshStandardMaterial({
+    color: 0x171a20, roughness: 0.4, metalness: 0.5,
+  });
+  const gaugeTex = canvasTex(512, 256, (g, gw, gh) => {
+    g.fillStyle = "#191d23"; g.fillRect(0, 0, gw, gh);
+    const labels = ["SPEED", "ALT", "ATT", "COLL", "ROTOR", "VSI"];
+    labels.forEach((label, i) => {
+      const cx = (0.18 + (i % 3) * 0.32) * gw;
+      const cy = (i < 3 ? 0.28 : 0.72) * gh;
+      g.beginPath(); g.arc(cx, cy, 52, 0, Math.PI * 2);
+      g.fillStyle = "#0c0f13"; g.fill();
+      g.strokeStyle = "#9fb4c4"; g.lineWidth = 3; g.stroke();
+      for (let t = 0; t <= 10; t++) {
+        const a = Math.PI * 0.75 + t / 10 * Math.PI * 1.5;
+        g.beginPath();
+        g.moveTo(cx + Math.cos(a) * 42, cy + Math.sin(a) * 42);
+        g.lineTo(cx + Math.cos(a) * 50, cy + Math.sin(a) * 50);
+        g.strokeStyle = t > 8 ? "#ff5544" : "#dfe9f2";
+        g.stroke();
+      }
+      g.fillStyle = "#ffb35c";
+      g.font = "bold 19px sans-serif";
+      g.textAlign = "center";
+      g.fillText(label, cx, cy + 38);
+    });
+  });
+  const panel = new THREE.Mesh(
+    new THREE.PlaneGeometry(w, w / 2),
+    new THREE.MeshStandardMaterial({ map: gaugeTex, roughness: 0.7 }));
+  panel.position.set(0, 0.02, -0.48);
+  panel.rotation.x = -0.16;
+  cockpit.add(panel);
+  cockpit.add(rbox(w + 0.04, w / 2 + 0.04, 0.05, darkTrim, 0, 0.01, -0.505, 0.02));
+  cockpit.add(rbox(w + 0.06, 0.035, 0.15, darkTrim, 0, 0.145, -0.46, 0.015));
+  const needleAt = (col: number, row: number) => {
+    const pivot = new THREE.Group();
+    const px = (0.18 + col * 0.32 - 0.5) * w;
+    const py = (0.5 - (row === 0 ? 0.28 : 0.72)) * (w / 2);
+    pivot.position.set(
+      px, 0.02 + py * Math.cos(0.16) + 0.012, -0.48 + py * Math.sin(0.16));
+    pivot.rotation.x = -0.16;
+    const n = box(0.006, 0.042, 0.003,
+      new THREE.MeshBasicMaterial({ color: 0xffcc33 }), 0, 0.016, 0);
+    n.castShadow = false;
+    pivot.add(n);
+    cockpit.add(pivot);
+    return pivot;
+  };
+  const needleSpeed = needleAt(0, 0);
+  const needleAlt = needleAt(1, 0);
+  const needleColl = needleAt(0, 1);
+  const attitude = new THREE.Mesh(
+    new THREE.CircleGeometry(0.042, 24),
+    new THREE.MeshBasicMaterial({
+      map: canvasTex(128, 128, (g, gw, gh) => {
+        g.fillStyle = "#3a7bd5"; g.fillRect(0, 0, gw, gh / 2);
+        g.fillStyle = "#7a5a34"; g.fillRect(0, gh / 2, gw, gh / 2);
+        g.fillStyle = "#ffffff"; g.fillRect(0, gh / 2 - 2, gw, 4);
+      }),
+    }));
+  {
+    const px = (0.18 + 2 * 0.32 - 0.5) * w;
+    const py = (0.5 - 0.28) * (w / 2);
+    attitude.position.set(
+      px, 0.02 + py * Math.cos(0.16) + 0.01, -0.48 + py * Math.sin(0.16));
+    attitude.rotation.x = -0.16;
+  }
+  cockpit.add(attitude);
+  cockpit.add(rbox(0.15, 0.2, 0.42, darkTrim, 0, -0.3, -0.26, 0.03));
+  const seatMat = mat(0x3d4a3a, 0.95);
+  cockpit.add(rbox(0.36, 0.08, 0.36, seatMat, 0, -0.28, 0.14, 0.03));
+  const seatBack = rbox(0.36, 0.52, 0.08, seatMat, 0, -0.02, 0.32, 0.03);
+  seatBack.rotation.x = 0.12;
+  cockpit.add(seatBack);
+  const pilotBody = new THREE.Group();
+  cockpit.add(pilotBody);
+  const torso = rbox(0.31, 0.38, 0.19, suit, 0, 0.0, 0.2, 0.06);
+  torso.rotation.x = 0.1;
+  pilotBody.add(torso);
+  for (const sx of [-1, 1]) {
+    const strap = box(0.055, 0.34, 0.012, mat(0x2c3324, 0.9),
+      sx * 0.08, 0.02, 0.095);
+    strap.rotation.x = 0.1;
+    pilotBody.add(strap);
+  }
+  pilotBody.add(ball(0.082, skin, 0, 0.24, 0.17));
+  pilotBody.add(ball(0.095, mat(helmetColor, 0.4, 0.2), 0, 0.265, 0.185, 1, 0.92, 1.05));
+  pilotBody.add(rbox(0.13, 0.055, 0.03,
+    new THREE.MeshStandardMaterial({
+      color: 0x14202c, roughness: 0.1, metalness: 0.6,
+    }), 0, 0.245, 0.085, 0.01));
+  for (const sx of [-1, 1]) {
+    cockpit.add(rodBetween(
+      new THREE.Vector3(sx * 0.11, -0.2, 0.14),
+      new THREE.Vector3(sx * 0.15, -0.15, -0.22), 0.058, suit));
+    cockpit.add(rodBetween(
+      new THREE.Vector3(sx * 0.15, -0.15, -0.22),
+      new THREE.Vector3(sx * 0.11, -0.33, -0.42), 0.045, suit));
+    cockpit.add(rodBetween(
+      new THREE.Vector3(sx * 0.17, 0.1, 0.18),
+      new THREE.Vector3(sx * 0.24, -0.09, 0.03), 0.048, suit));
+  }
+  const cyclic = new THREE.Group();
+  cyclic.position.set(0, -0.32, -0.14);
+  cockpit.add(cyclic);
+  cyclic.add(rodBetween(
+    new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0.23, -0.05),
+    0.016, carbon));
+  cyclic.add(rbox(0.045, 0.11, 0.055, darkTrim, 0, 0.27, -0.06, 0.015));
+  cyclic.add(ball(0.045, glove, 0.01, 0.26, -0.05));
+  cyclic.add(rodBetween(
+    new THREE.Vector3(0.24, 0.23, 0.17),
+    new THREE.Vector3(0.03, 0.26, -0.04), 0.04, suit));
+  const collectiveLever = new THREE.Group();
+  collectiveLever.position.set(-0.24, -0.28, 0.04);
+  cockpit.add(collectiveLever);
+  collectiveLever.add(rodBetween(
+    new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0.15, -0.3),
+    0.017, carbon));
+  const collGrip = cyl(0.026, 0.026, 0.13, darkTrim, 0, 0.16, -0.33, 10);
+  collGrip.rotation.x = Math.PI / 2.4;
+  collectiveLever.add(collGrip);
+  collectiveLever.add(ball(0.045, glove, 0, 0.16, -0.32));
+  collectiveLever.add(rodBetween(
+    new THREE.Vector3(0, 0.19, 0.01),
+    new THREE.Vector3(0, 0.16, -0.3), 0.04, suit));
+  const pedalAt = (sx: number) => {
+    const pedal = new THREE.Group();
+    pedal.position.set(sx * 0.11, -0.38, -0.44);
+    const plate = rbox(0.09, 0.13, 0.02, carbon, 0, 0.05, 0, 0.01);
+    plate.rotation.x = -0.5;
+    pedal.add(plate);
+    const boot = rbox(0.075, 0.06, 0.17, mat(0x1c1a17, 0.9),
+      0, 0.03, 0.06, 0.02);
+    boot.rotation.x = -0.35;
+    pedal.add(boot);
+    cockpit.add(pedal);
+    return pedal;
+  };
+  const pedalL = pedalAt(-1);
+  const pedalR = pedalAt(1);
+  return {
+    cyclic, collectiveLever, pedalL, pedalR,
+    needleSpeed, needleAlt, needleColl, attitude, pilotBody,
+  };
+}
+
+function heliNavLeds(
+  group: THREE.Group, lx: number, ly: number, lz: number,
+  strobePos: [number, number, number],
+): THREE.Mesh {
+  const led = (color: number, x: number, y: number, z: number) => {
+    const m = new THREE.MeshStandardMaterial({
+      color, emissive: color, emissiveIntensity: 2.6, roughness: 0.3,
+    });
+    const s = ball(0.035, m, x, y, z);
+    group.add(s);
+    const halo = glowSprite(0.36, color, 0.55);
+    halo.position.set(x, y, z);
+    group.add(halo);
+    return s;
+  };
+  led(0xff2222, -lx, ly, lz);
+  led(0x22ff66, lx, ly, lz);
+  return led(0xffffff, strobePos[0], strobePos[1], strobePos[2]);
+}
+
+/** DG Bubble (David's reference): Bell-47-style bubble canopy,
+ *  red/white, exposed engine + round fuel tank, lattice tail boom,
+ *  long teetering two-blade rotor, skid gear, N47DG. Light and
+ *  floaty handling in the engine. Origin body centre, nose -Z. */
+export function buildBubbleHeli(): HeliRig {
+  const group = new THREE.Group();
+  group.scale.setScalar(0.46); // real-RC size (David)
+  const red = new THREE.MeshStandardMaterial({
+    color: 0xc0272d, roughness: 0.24, metalness: 0.3,
+    emissive: 0x2a0505, emissiveIntensity: 0.35,
+  });
+  const white = new THREE.MeshStandardMaterial({
+    color: 0xf2f0ea, roughness: 0.3, metalness: 0.18,
+  });
+  const steel = mat(0x9aa2ae, 0.35, 0.75);
+  const dark = mat(0x23262b, 0.6, 0.4);
+  // lower body shell red/white with panel stripe
+  group.add(ball(0.34, red, 0, -0.12, 0.05, 0.82, 0.72, 1.35));
+  group.add(rbox(0.52, 0.2, 0.85, white, 0, -0.13, -0.02, 0.05));
+  group.add(box(0.54, 0.035, 0.87, red, 0, -0.015, -0.02));
+  // the BUBBLE: big glass sphere, frame hoops + centre post
+  const bubble = ball(0.37, new THREE.MeshStandardMaterial({
+    color: 0xbfe0ee, roughness: 0.04, metalness: 0.08,
+    transparent: true, opacity: 0.2, depthWrite: false,
+    side: THREE.DoubleSide,
+    emissive: 0x1a3a4a, emissiveIntensity: 0.3,
+  }), 0, 0.14, -0.22, 0.88, 0.95, 1.12);
+  bubble.castShadow = false;
+  group.add(bubble);
+  for (const [rz, rr2] of [[-0.52, 0.26], [-0.3, 0.345], [-0.02, 0.33]] as const) {
+    const hoop = new THREE.Mesh(
+      new THREE.TorusGeometry(rr2, 0.012, 8, 36), dark);
+    hoop.position.set(0, 0.14, rz);
+    hoop.scale.set(0.88, 0.95, 1);
+    group.add(hoop);
+  }
+  group.add(rodBetween(
+    new THREE.Vector3(0, -0.14, -0.58),
+    new THREE.Vector3(0, 0.46, -0.34), 0.012, dark));
+  for (const sx of [-1, 1]) {
+    group.add(rodBetween(
+      new THREE.Vector3(sx * 0.3, -0.12, -0.42),
+      new THREE.Vector3(sx * 0.29, 0.42, -0.18), 0.012, dark));
+    group.add(rodBetween(
+      new THREE.Vector3(sx * 0.3, 0.42, -0.18),
+      new THREE.Vector3(sx * 0.26, 0.3, 0.3), 0.012, dark));
+  }
+  // exposed engine + round red fuel tank + exhaust, behind bubble
+  group.add(rbox(0.34, 0.3, 0.36, dark, 0, 0.18, 0.34, 0.04));
+  for (let i = 0; i < 4; i++) {
+    group.add(box(0.36, 0.03, 0.3, steel, 0, 0.08 + i * 0.07, 0.34));
+  }
+  group.add(ball(0.19, red, 0, 0.34, 0.52, 1, 0.92, 1));
+  group.add(cyl(0.045, 0.045, 0.05, MAT.chrome, 0, 0.52, 0.52, 12));
+  const exh = cyl(0.04, 0.05, 0.34, mat(0xb08a4a, 0.45, 0.7), 0.2, 0.02, 0.5, 12);
+  exh.rotation.x = Math.PI / 2.3;
+  group.add(exh);
+  // side grille panel + registration (reference details)
+  for (const sx of [-1, 1]) {
+    group.add(rbox(0.03, 0.2, 0.42, dark, sx * 0.28, -0.2, 0.12, 0.01));
+    for (let i = 0; i < 4; i++) {
+      group.add(box(0.035, 0.025, 0.4, steel, sx * 0.285, -0.27 + i * 0.05, 0.12));
+    }
+    const reg = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.42, 0.11),
+      new THREE.MeshStandardMaterial({
+        map: canvasTex(256, 64, (g, w, h) => {
+          g.clearRect(0, 0, w, h);
+          g.fillStyle = "#23262b";
+          g.font = "900 44px Arial";
+          g.textAlign = "center";
+          g.fillText("N47DG", w / 2, 46);
+        }),
+        transparent: true, roughness: 0.5,
+      }));
+    reg.position.set(sx * 0.272, -0.1, -0.28);
+    reg.rotation.y = sx * Math.PI / 2;
+    group.add(reg);
+  }
+  // lattice tail boom: 4 longerons + cross braces, tapering
+  const boomZ0 = 0.45;
+  const boomZ1 = 2.35;
+  const corner = (sx: number, sy: number, t: number) =>
+    new THREE.Vector3(
+      sx * (0.17 - t * 0.12), 0.22 + sy * (0.15 - t * 0.1) + t * 0.06,
+      boomZ0 + (boomZ1 - boomZ0) * t);
+  for (const sx of [-1, 1]) {
+    for (const sy of [-1, 1]) {
+      group.add(rodBetween(corner(sx, sy, 0), corner(sx, sy, 1), 0.016, red));
+    }
+  }
+  for (let i = 0; i < 7; i++) {
+    const t0 = i / 7;
+    const t1 = (i + 1) / 7;
+    for (const sx of [-1, 1]) {
+      group.add(rodBetween(corner(sx, -1, t0), corner(sx, 1, t1), 0.009, steel));
+      group.add(rodBetween(corner(sx, 1, t0), corner(sx, -1, t1), 0.009, steel));
+    }
+    group.add(rodBetween(corner(-1, 1, t0), corner(1, 1, t0), 0.009, steel));
+    group.add(rodBetween(corner(-1, -1, t0), corner(1, -1, t0), 0.009, steel));
+  }
+  // tail fin red/white + DG BUBBLE, stabilizer, tail rotor
+  const fin = rbox(0.035, 0.52, 0.34, red, 0, 0.42, 2.38, 0.02);
+  fin.rotation.x = 0.1;
+  group.add(fin);
+  group.add(box(0.04, 0.18, 0.35, white, 0, 0.34, 2.38));
+  group.add(box(0.04, 0.3, 0.2, white, 0, 0.02, 2.42));
+  for (const sx of [-1, 1]) {
+    const decal = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.34, 0.09),
+      new THREE.MeshStandardMaterial({
+        map: canvasTex(320, 80, (g, w, h) => {
+          g.clearRect(0, 0, w, h);
+          g.fillStyle = "#ffffff";
+          g.font = "900 52px Arial";
+          g.textAlign = "center";
+          g.fillText("DG BUBBLE", w / 2, 58);
+        }),
+        transparent: true, roughness: 0.5,
+      }));
+    decal.position.set(sx * 0.025, 0.52, 2.38);
+    decal.rotation.y = sx * Math.PI / 2;
+    group.add(decal);
+  }
+  group.add(box(0.55, 0.025, 0.18, red, 0, 0.3, 2.15));
+  const tailRotor = new THREE.Group();
+  tailRotor.position.set(0.07, 0.42, 2.4);
+  for (let b = 0; b < 2; b++) {
+    const blade = box(0.014, 0.62, 0.06, dark, 0, 0, 0);
+    blade.rotation.x = b * Math.PI / 2 + 0.5;
+    tailRotor.add(blade);
+    const tip = box(0.016, 0.1, 0.062, mat(0xffd21f, 0.5),
+      0, Math.cos(b * Math.PI / 2 + 0.5) * 0.28,
+      Math.sin(b * Math.PI / 2 + 0.5) * -0.28);
+    tip.rotation.x = b * Math.PI / 2 + 0.5;
+    tailRotor.add(tip);
+  }
+  const tailDisc = new THREE.Mesh(
+    new THREE.CircleGeometry(0.32, 24),
+    new THREE.MeshBasicMaterial({
+      color: 0xcfd6de, transparent: true, opacity: 0.12,
+      side: THREE.DoubleSide, depthWrite: false,
+    }));
+  tailDisc.rotation.y = Math.PI / 2;
+  tailRotor.add(tailDisc);
+  group.add(tailRotor);
+  group.add(rodBetween(
+    new THREE.Vector3(0, 0.05, 2.45),
+    new THREE.Vector3(0, -0.28, 2.62), 0.014, steel)); // tail skid
+  // mast, teeter hub, stabilizer bar, LONG two-blade rotor
+  group.add(cyl(0.035, 0.045, 0.42, steel, 0, 0.52, 0.12, 12));
+  group.add(cyl(0.1, 0.1, 0.035, dark, 0, 0.5, 0.12, 18));
+  const mainRotor = new THREE.Group();
+  mainRotor.position.set(0, 0.74, 0.12);
+  mainRotor.add(ball(0.075, white, 0, 0.03, 0, 1, 0.7, 1));
+  mainRotor.add(cyl(0.03, 0.03, 0.14, steel, 0, 0, 0, 10));
+  const rotorDisc = new THREE.MeshBasicMaterial({
+    color: 0xdfe6ee, transparent: true, opacity: 0.1,
+    side: THREE.DoubleSide, depthWrite: false,
+  });
+  const disc = new THREE.Mesh(new THREE.CircleGeometry(1.85, 44), rotorDisc);
+  disc.rotation.x = -Math.PI / 2;
+  mainRotor.add(disc);
+  for (let b = 0; b < 2; b++) {
+    const blade = rbox(3.7, 0.014, 0.1, dark, 0, 0, 0, 0.006);
+    blade.rotation.y = b * Math.PI / 2 + 0.25;
+    mainRotor.add(blade);
+    for (const e of [-1, 1]) {
+      const tip = box(0.2, 0.017, 0.1, red,
+        Math.cos(b * Math.PI / 2 + 0.25) * e * 1.74, 0,
+        -Math.sin(b * Math.PI / 2 + 0.25) * e * 1.74);
+      tip.rotation.y = b * Math.PI / 2 + 0.25;
+      mainRotor.add(tip);
+    }
+  }
+  // Bell stabilizer bar with end weights, perpendicular-ish
+  const stabBar = cyl(0.012, 0.012, 1.1, steel, 0, -0.09, 0, 8);
+  stabBar.rotation.z = Math.PI / 2;
+  stabBar.rotation.y = 0.25;
+  mainRotor.add(stabBar);
+  for (const e of [-1, 1]) {
+    mainRotor.add(ball(0.04, dark,
+      Math.cos(0.25) * e * 0.55, -0.09, -Math.sin(0.25) * e * 0.55));
+  }
+  group.add(mainRotor);
+  // skid gear, tall + splayed like the reference
+  for (const sx of [-1, 1]) {
+    const skid = cyl(0.026, 0.026, 1.35, steel, sx * 0.38, -0.62, -0.05, 12);
+    skid.rotation.x = Math.PI / 2;
+    group.add(skid);
+    const toe = cyl(0.026, 0.026, 0.34, steel, sx * 0.38, -0.55, -0.82, 12);
+    toe.rotation.x = Math.PI / 2 - 0.62;
+    group.add(toe);
+    for (const zz of [-0.38, 0.34]) {
+      group.add(rodBetween(
+        new THREE.Vector3(sx * 0.18, -0.3, zz),
+        new THREE.Vector3(sx * 0.38, -0.6, zz), 0.02, steel));
+    }
+    group.add(rodBetween(
+      new THREE.Vector3(sx * 0.38, -0.6, -0.38),
+      new THREE.Vector3(-sx * 0.38, -0.6, -0.38), 0.016, steel));
+  }
+  const kit = cockpitKit(
+    group, new THREE.Vector3(0, -0.02, 0.08), 0.42, 0x6b4a2f, 0xc0272d);
+  const strobe = heliNavLeds(group, 0.3, -0.05, -0.42, [0, 0.72, 2.42]);
+  group.traverse((o) => {
+    if (o instanceof THREE.Mesh && o.material !== bubble.material) {
+      o.castShadow = true;
+    }
+  });
+  return { group, mainRotor, tailRotor, strobe, rotorDisc, ...kit };
+}
+
+/** UH-1Y Venom (David): twin-engine Huey — big cabin, four-blade
+ *  rotor, twin exhausts, door guns' mounts, wire cutters, FLIR.
+ *  HEAVY handling in the engine: lots of inertia, slow rates,
+ *  strong thrust. Origin body centre, nose -Z. Bigger than the
+ *  Little Bird. */
+export function buildHuey(): HeliRig {
+  const group = new THREE.Group();
+  group.scale.setScalar(0.52); // real-RC size (David), biggest of the fleet
+  const olive = new THREE.MeshStandardMaterial({
+    color: 0x4c5548, roughness: 0.42, metalness: 0.3,
+  });
+  const oliveDark = mat(0x39413a, 0.5, 0.3);
+  const dark = mat(0x1e2126, 0.55, 0.45);
+  const glass = new THREE.MeshStandardMaterial({
+    color: 0x8fc4dc, roughness: 0.06, metalness: 0.15,
+    transparent: true, opacity: 0.32, depthWrite: false,
+    side: THREE.DoubleSide,
+    emissive: 0x14303e, emissiveIntensity: 0.35,
+  });
+  // cabin: boxy Huey fuselage, rounded nose, roof doghouse
+  group.add(rbox(0.78, 0.72, 1.5, olive, 0, 0, 0.05, 0.14));
+  group.add(ball(0.36, olive, 0, -0.08, -0.68, 1.05, 0.85, 0.9));
+  group.add(rbox(0.62, 0.22, 1.05, oliveDark, 0, 0.44, 0.12, 0.06));
+  // windshield pair + chin bubbles + side windows/doors
+  for (const sx of [-1, 1]) {
+    const shield = rbox(0.34, 0.44, 0.04, glass, sx * 0.2, 0.16, -0.72, 0.02);
+    shield.rotation.x = -0.22;
+    shield.rotation.y = sx * 0.18;
+    shield.castShadow = false;
+    group.add(shield);
+    group.add(ball(0.13, glass, sx * 0.24, -0.26, -0.66, 1, 0.9, 1));
+    group.add(box(0.03, 0.4, 0.05, oliveDark, sx * 0.4, 0.14, -0.7));
+    // cabin door outline + window + handle, open-door rail
+    group.add(rbox(0.03, 0.52, 0.62, oliveDark, sx * 0.4, 0.02, 0.08, 0.02));
+    group.add(box(0.035, 0.26, 0.4, glass, sx * 0.405, 0.16, 0.08));
+    group.add(box(0.04, 0.03, 0.12, MAT.chrome, sx * 0.41, -0.02, -0.16));
+    group.add(box(0.03, 0.04, 0.95, dark, sx * 0.41, 0.34, 0.12));
+    // door gun mount + stub winglet with rocket pod
+    group.add(rodBetween(
+      new THREE.Vector3(sx * 0.4, -0.05, 0.42),
+      new THREE.Vector3(sx * 0.62, -0.12, 0.42), 0.025, dark));
+    group.add(rbox(0.09, 0.13, 0.5, dark, sx * 0.66, -0.1, 0.42, 0.02));
+    const barrel = cyl(0.018, 0.018, 0.42, dark, sx * 0.66, -0.08, 0.08, 8);
+    barrel.rotation.x = Math.PI / 2;
+    group.add(barrel);
+    const pod = cyl(0.11, 0.11, 0.62, oliveDark, sx * 0.58, -0.3, -0.05, 16);
+    pod.rotation.x = Math.PI / 2;
+    group.add(pod);
+    for (let i = 0; i < 7; i++) {
+      const a = i / 7 * Math.PI * 2;
+      const tube = cyl(0.026, 0.026, 0.03, dark,
+        sx * 0.58 + Math.cos(a) * 0.06, -0.3 + Math.sin(a) * 0.06,
+        -0.37, 8);
+      tube.rotation.x = Math.PI / 2;
+      group.add(tube);
+    }
+    // twin exhausts angled out/up
+    const exh = cyl(0.09, 0.11, 0.34, dark, sx * 0.34, 0.42, 0.62, 14);
+    exh.rotation.x = Math.PI / 2.4;
+    exh.rotation.z = sx * 0.4;
+    group.add(exh);
+    // intake screens on the doghouse
+    group.add(box(0.2, 0.1, 0.3, dark, sx * 0.2, 0.56, -0.18));
+  }
+  group.add(box(0.05, 0.5, 0.05, oliveDark, 0, 0.16, -0.76)); // centre post
+  // wire cutters + FLIR ball + pitot + antennas
+  const cutter = box(0.02, 0.2, 0.06, dark, 0, 0.52, -0.62);
+  cutter.rotation.x = -0.5;
+  group.add(cutter);
+  const cutter2 = box(0.02, 0.16, 0.06, dark, 0, -0.48, -0.6);
+  cutter2.rotation.x = 0.5;
+  group.add(cutter2);
+  group.add(ball(0.11, dark, 0.16, -0.42, -0.62));
+  group.add(ball(0.045, new THREE.MeshStandardMaterial({
+    color: 0x0e2a3a, roughness: 0.08, metalness: 0.7,
+    emissive: 0x1a5a7a, emissiveIntensity: 0.9,
+  }), 0.16, -0.46, -0.71));
+  group.add(rodBetween(
+    new THREE.Vector3(-0.3, 0.05, -0.78),
+    new THREE.Vector3(-0.36, 0.08, -1.05), 0.009, MAT.chrome));
+  group.add(rodBetween(
+    new THREE.Vector3(0, 0.56, 0.5),
+    new THREE.Vector3(0, 0.78, 0.62), 0.008, dark));
+  // tail boom, fin, stab, tail rotor (left side like the real Y)
+  const boom = rodBetween(
+    new THREE.Vector3(0, 0.12, 0.75),
+    new THREE.Vector3(0, 0.3, 2.5), 0.17, olive, 0.07);
+  group.add(boom);
+  for (const sx of [-1, 1]) {
+    const decal = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.9, 0.16),
+      new THREE.MeshStandardMaterial({
+        map: canvasTex(512, 96, (g, w, h) => {
+          g.clearRect(0, 0, w, h);
+          g.fillStyle = "#e8e4d8";
+          g.font = "900 58px Arial";
+          g.textAlign = "center";
+          g.fillText("MARINES · DG-1Y", w / 2, 66);
+        }),
+        transparent: true, roughness: 0.55,
+      }));
+    decal.position.set(sx * 0.135, 0.2, 1.55);
+    decal.rotation.y = sx * Math.PI / 2;
+    group.add(decal);
+  }
+  group.add(box(0.85, 0.035, 0.24, olive, 0, 0.34, 1.95)); // stab
+  const fin = rbox(0.05, 0.62, 0.36, olive, 0, 0.52, 2.52, 0.03);
+  fin.rotation.x = 0.14;
+  group.add(fin);
+  group.add(box(0.055, 0.16, 0.37, mat(0xc0272d, 0.45), 0, 0.74, 2.52));
+  const tailRotor = new THREE.Group();
+  tailRotor.position.set(-0.09, 0.56, 2.54);
+  for (let b = 0; b < 2; b++) {
+    const blade = box(0.016, 0.78, 0.07, dark, 0, 0, 0);
+    blade.rotation.x = b * Math.PI / 2 + 0.4;
+    tailRotor.add(blade);
+  }
+  const tailDisc = new THREE.Mesh(
+    new THREE.CircleGeometry(0.4, 24),
+    new THREE.MeshBasicMaterial({
+      color: 0xcfd6de, transparent: true, opacity: 0.12,
+      side: THREE.DoubleSide, depthWrite: false,
+    }));
+  tailDisc.rotation.y = Math.PI / 2;
+  tailRotor.add(tailDisc);
+  group.add(tailRotor);
+  group.add(rodBetween(
+    new THREE.Vector3(0, 0.12, 2.6),
+    new THREE.Vector3(0, -0.3, 2.78), 0.016, dark));
+  // mast + FOUR-blade main rotor
+  group.add(cyl(0.05, 0.06, 0.34, dark, 0, 0.62, 0.05, 12));
+  group.add(cyl(0.14, 0.14, 0.045, dark, 0, 0.58, 0.05, 18));
+  const mainRotor = new THREE.Group();
+  mainRotor.position.set(0, 0.82, 0.05);
+  mainRotor.add(ball(0.11, oliveDark, 0, 0.02, 0, 1, 0.65, 1));
+  const rotorDisc = new THREE.MeshBasicMaterial({
+    color: 0xdfe6ee, transparent: true, opacity: 0.1,
+    side: THREE.DoubleSide, depthWrite: false,
+  });
+  const disc = new THREE.Mesh(new THREE.CircleGeometry(1.95, 44), rotorDisc);
+  disc.rotation.x = -Math.PI / 2;
+  mainRotor.add(disc);
+  for (let b = 0; b < 4; b++) {
+    const blade = rbox(3.9, 0.016, 0.13, dark, 0, 0, 0, 0.006);
+    blade.rotation.y = b * Math.PI / 4 + 0.2;
+    mainRotor.add(blade);
+    for (const e of [-1, 1]) {
+      const tip = box(0.22, 0.019, 0.13, mat(0xffd21f, 0.5),
+        Math.cos(b * Math.PI / 4 + 0.2) * e * 1.82, 0,
+        -Math.sin(b * Math.PI / 4 + 0.2) * e * 1.82);
+      tip.rotation.y = b * Math.PI / 4 + 0.2;
+      mainRotor.add(tip);
+    }
+  }
+  group.add(mainRotor);
+  // skid gear, wide + sturdy
+  for (const sx of [-1, 1]) {
+    const skid = cyl(0.035, 0.035, 1.5, dark, sx * 0.46, -0.62, -0.05, 12);
+    skid.rotation.x = Math.PI / 2;
+    group.add(skid);
+    const toe = cyl(0.035, 0.035, 0.36, dark, sx * 0.46, -0.54, -0.92, 12);
+    toe.rotation.x = Math.PI / 2 - 0.6;
+    group.add(toe);
+    for (const zz of [-0.42, 0.38]) {
+      group.add(rodBetween(
+        new THREE.Vector3(sx * 0.3, -0.34, zz),
+        new THREE.Vector3(sx * 0.46, -0.6, zz), 0.028, dark));
+    }
+  }
+  const kit = cockpitKit(
+    group, new THREE.Vector3(-0.18, 0.02, -0.18), 0.46, 0x4c5548, 0x39413a);
+  const strobe = heliNavLeds(group, 0.42, 0.1, -0.5, [0, 0.88, 2.56]);
+  group.traverse((o) => {
+    if (o instanceof THREE.Mesh && o.material !== glass) {
+      o.castShadow = true;
+    }
+  });
+  return { group, mainRotor, tailRotor, strobe, rotorDisc, ...kit };
+}
+
+export interface PlaneRig {
+  group: THREE.Group;
+  prop: THREE.Group;
+  propDisc: THREE.MeshBasicMaterial;
+  elevator: THREE.Group;
+  rudder: THREE.Group;
+  aileronL: THREE.Group;
+  aileronR: THREE.Group;
+  strobe: THREE.Mesh;
+}
+
+/** Mini RC plane (David): high-wing trainer in FreightLine colours,
+ *  detailed like the heli — spinning prop + blur disc, animated
+ *  elevator/rudder/ailerons, tricycle gear, canopy with pilot,
+ *  wing struts, decals, nav lights. Origin at body centre, nose -Z,
+ *  wingspan ~1.05m after the tiny scale (we are small — the world is the obstacle). */
+export function buildPlane(): PlaneRig {
+  const group = new THREE.Group();
+  group.scale.setScalar(0.36); // David: tiny park-flyer RC
+  const paint = new THREE.MeshStandardMaterial({
+    color: 0xf2f0ea, roughness: 0.28, metalness: 0.18,
+  });
+  const purple = new THREE.MeshStandardMaterial({
+    color: 0x4d148c, roughness: 0.3, metalness: 0.25,
+  });
+  const orange = new THREE.MeshStandardMaterial({
+    color: 0xff6200, roughness: 0.32, metalness: 0.2,
+  });
+  const carbon = new THREE.MeshStandardMaterial({
+    color: 0x171a20, roughness: 0.4, metalness: 0.5,
+  });
+  // fuselage: tapered pod, cowl, spinner
+  const fuse = ball(0.21, paint, 0, 0, 0.08, 0.82, 0.88, 2.6);
+  group.add(fuse);
+  group.add(ball(0.17, purple, 0, 0.01, -0.42, 0.92, 0.95, 0.9)); // cowl
+  for (const sx of [-1, 1]) {
+    group.add(box(0.02, 0.07, 0.2, carbon, sx * 0.14, -0.03, -0.44)); // cowl vents
+    const cheat = box(0.012, 0.055, 0.95, orange, sx * 0.165, -0.02, 0.05);
+    cheat.rotation.x = 0.03;
+    group.add(cheat);
+  }
+  const spinner = new THREE.Mesh(
+    new THREE.ConeGeometry(0.07, 0.16, 18), orange);
+  spinner.rotation.x = -Math.PI / 2;
+  spinner.position.set(0, 0.01, -0.62);
+  group.add(spinner);
+  const prop = new THREE.Group();
+  prop.position.set(0, 0.01, -0.56);
+  for (let b = 0; b < 2; b++) {
+    const blade = rbox(0.055, 0.78, 0.014, carbon, 0, 0, 0, 0.02);
+    blade.rotation.z = b * Math.PI / 2 + 0.4;
+    blade.rotation.y = 0.35;
+    prop.add(blade);
+    for (const e of [-1, 1]) {
+      const tip = box(0.057, 0.09, 0.015, orange,
+        Math.sin(b * Math.PI / 2 + 0.4) * -e * 0.35,
+        Math.cos(b * Math.PI / 2 + 0.4) * e * 0.35, 0);
+      tip.rotation.z = b * Math.PI / 2 + 0.4;
+      prop.add(tip);
+    }
+  }
+  const propDisc = new THREE.MeshBasicMaterial({
+    color: 0xdfe6ee, transparent: true, opacity: 0.1,
+    side: THREE.DoubleSide, depthWrite: false,
+  });
+  const disc = new THREE.Mesh(new THREE.CircleGeometry(0.4, 32), propDisc);
+  prop.add(disc);
+  group.add(prop);
+  // canopy + pilot head/shoulders
+  const canopy = ball(0.15, new THREE.MeshStandardMaterial({
+    color: 0x9fd4e8, roughness: 0.06, metalness: 0.15,
+    transparent: true, opacity: 0.35, depthWrite: false,
+    side: THREE.DoubleSide,
+    emissive: 0x1a3a4a, emissiveIntensity: 0.3,
+  }), 0, 0.13, -0.08, 0.85, 0.8, 1.5);
+  canopy.castShadow = false;
+  group.add(canopy);
+  group.add(rbox(0.2, 0.16, 0.2, mat(0x4a5238, 0.95), 0, 0.05, 0.02, 0.05));
+  group.add(ball(0.07, mat(0xd9a678, 0.8), 0, 0.17, 0.0));
+  group.add(ball(0.078, orange, 0, 0.19, 0.015, 1, 0.85, 1.05)); // helmet
+  // high wing with ailerons, struts, tip tanks/lights
+  const wing = rbox(1.9, 0.045, 0.34, paint, 0, 0.24, -0.05, 0.02);
+  group.add(wing);
+  group.add(box(1.9, 0.048, 0.09, purple, 0, 0.24, -0.19)); // leading edge band
+  for (const sx of [-1, 1]) {
+    group.add(box(0.34, 0.05, 0.35, orange, sx * 0.78, 0.24, -0.05)); // tip panels
+    group.add(rodBetween(
+      new THREE.Vector3(sx * 0.14, -0.14, -0.02),
+      new THREE.Vector3(sx * 0.62, 0.22, -0.05), 0.014, carbon));
+    group.add(rodBetween(
+      new THREE.Vector3(sx * 0.14, -0.14, 0.1),
+      new THREE.Vector3(sx * 0.62, 0.22, 0.06), 0.014, carbon));
+  }
+  const mkAileron = (sx: number) => {
+    const pivot = new THREE.Group();
+    pivot.position.set(sx * 0.62, 0.24, 0.12);
+    pivot.add(rbox(0.52, 0.03, 0.11, orange, sx * 0.0, 0, 0.055, 0.01));
+    group.add(pivot);
+    return pivot;
+  };
+  const aileronL = mkAileron(-1);
+  const aileronR = mkAileron(1);
+  // wing decal
+  const wingTex = canvasTex(512, 96, (g, w, h) => {
+    g.clearRect(0, 0, w, h);
+    g.fillStyle = "#4d148c";
+    g.font = "900 62px Arial";
+    g.textAlign = "center";
+    g.fillText("FREIGHTLINE AIR", w / 2, 68);
+  });
+  const wingDecal = new THREE.Mesh(
+    new THREE.PlaneGeometry(1.15, 0.21),
+    new THREE.MeshStandardMaterial({
+      map: wingTex, transparent: true, roughness: 0.5,
+    }));
+  wingDecal.rotation.x = -Math.PI / 2;
+  wingDecal.position.set(0, 0.266, -0.05);
+  group.add(wingDecal);
+  // tail: fin + rudder, stab + elevator
+  const fin = rbox(0.035, 0.34, 0.3, purple, 0, 0.2, 0.58, 0.02);
+  fin.rotation.x = 0.18;
+  group.add(fin);
+  group.add(box(0.04, 0.1, 0.3, orange, 0, 0.34, 0.6));
+  const rudder = new THREE.Group();
+  rudder.position.set(0, 0.18, 0.72);
+  rudder.add(rbox(0.03, 0.3, 0.14, orange, 0, 0.02, 0.07, 0.012));
+  group.add(rudder);
+  group.add(rbox(0.72, 0.035, 0.22, paint, 0, 0.06, 0.62, 0.015));
+  const elevator = new THREE.Group();
+  elevator.position.set(0, 0.06, 0.73);
+  elevator.add(rbox(0.7, 0.028, 0.12, purple, 0, 0, 0.06, 0.01));
+  group.add(elevator);
+  // tricycle gear with wheel pants + steerable nose wheel
+  const wheelAt = (x: number, z: number, r: number) => {
+    const w = cyl(r, r, 0.055, MAT.rubber, x, -0.34, z, 18);
+    w.rotation.z = Math.PI / 2;
+    group.add(w);
+    const hub = cyl(r * 0.45, r * 0.45, 0.06, MAT.chrome, x, -0.34, z, 12);
+    hub.rotation.z = Math.PI / 2;
+    group.add(hub);
+    group.add(rbox(0.09, r * 1.15, r * 2.6, purple, x, -0.3, z, 0.03));
+  };
+  wheelAt(-0.3, 0.02, 0.105);
+  wheelAt(0.3, 0.02, 0.105);
+  wheelAt(0, -0.42, 0.08);
+  for (const sx of [-1, 1]) {
+    group.add(rodBetween(
+      new THREE.Vector3(sx * 0.12, -0.16, 0.02),
+      new THREE.Vector3(sx * 0.3, -0.32, 0.02), 0.018, carbon));
+  }
+  group.add(rodBetween(
+    new THREE.Vector3(0, -0.16, -0.42),
+    new THREE.Vector3(0, -0.32, -0.42), 0.016, carbon));
+  // exhaust, antenna, pitot, steps, tie-downs
+  const exh = cyl(0.025, 0.03, 0.14, MAT.darkSteel, 0.13, -0.14, -0.36, 10);
+  exh.rotation.x = 0.7;
+  group.add(exh);
+  group.add(rodBetween(
+    new THREE.Vector3(0, 0.26, 0.18),
+    new THREE.Vector3(0, 0.44, 0.3), 0.006, carbon));
+  group.add(rodBetween(
+    new THREE.Vector3(-0.55, 0.2, -0.16),
+    new THREE.Vector3(-0.55, 0.12, -0.3), 0.007, MAT.chrome));
+  // nav LEDs + strobe
+  const led = (color: number, x: number, y: number, z: number) => {
+    const m = new THREE.MeshStandardMaterial({
+      color, emissive: color, emissiveIntensity: 2.6, roughness: 0.3,
+    });
+    const s = ball(0.03, m, x, y, z);
+    group.add(s);
+    const halo = glowSprite(0.3, color, 0.5);
+    halo.position.set(x, y, z);
+    group.add(halo);
+    return s;
+  };
+  led(0xff2222, -0.96, 0.24, -0.05);
+  led(0x22ff66, 0.96, 0.24, -0.05);
+  const strobe = led(0xffffff, 0, 0.4, 0.68);
+  group.traverse((o) => {
+    if (o instanceof THREE.Mesh) o.castShadow = true;
+  });
+  return { group, prop, propDisc, elevator, rudder, aileronL, aileronR, strobe };
+}
 
 /** RC pilot gear (David): FPV/VR goggles + a twin-stick RC
  *  transmitter on a neck strap, built in person-local space
