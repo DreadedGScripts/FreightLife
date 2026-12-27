@@ -1,7 +1,7 @@
 // David's semi tractor (day cab, FedEx Freight style) + 53' dry vans
 // for the yard job: back trailers squarely into dock doors and yard
 // spots with the real coupling procedure — kingpin, tug test, crank
-// landing gear, glad hands + light cord, chocks, seal check.
+// landing gear, glad hands + light cord, chocks.
 // A human drives David first; AI David only fills in when nobody does.
 import * as THREE from "three";
 import {
@@ -18,6 +18,8 @@ export interface HostlerRig {
   frontWheels: THREE.Group[];
   rearWheels: THREE.Group[];
   steerWheel: THREE.Mesh;
+  /** Dash radio display — same station as the dock boombox. */
+  setRadioDisplay: (genre: string, station: string) => void;
 }
 
 /** Semi geometry (metres, forward = -Z): steer axle z=-2.9, drive
@@ -81,7 +83,12 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
   const purple = mat(0x4d148c, 0.38, 0.15);
   const orange = mat(0xff6200, 0.42, 0.12);
   const dark = mat(0x23262b, 0.7, 0.3);
-  const glass = mat(0x1a2733, 0.14, 0.55);
+  // tinted but SEE-THROUGH glass (David: first person must see out
+  // the window) — opaque glass made the cab view blind
+  const glass = new THREE.MeshStandardMaterial({
+    color: 0x33506b, roughness: 0.08, metalness: 0.25,
+    transparent: true, opacity: 0.34, depthWrite: false,
+  });
 
   // frame rails + rear deck/catwalk
   for (const sx of [-0.42, 0.42]) {
@@ -246,28 +253,31 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
     }
   }
 
-  // ---- David in the cab: seat, wheel, dash aligned to his hands
+  // ---- driver in the LEFT seat (US day cab), wheel/dash aligned
+  // to his hands and to the first-person cab camera eye
   const operator = buildOperator(look);
-  operator.position.set(0, 1.84, -0.72);
+  operator.position.set(-0.38, 1.84, -0.72);
   operator.scale.setScalar(0.96);
   g.add(operator);
-  g.add(rbox(0.7, 0.15, 0.6, MAT.seatVinyl, 0, 1.78, -0.72, 0.05));
-  const seatBack = rbox(0.7, 0.85, 0.15, MAT.seatVinyl, 0, 2.24, -0.38, 0.05);
-  seatBack.rotation.x = 0.1;
-  g.add(seatBack);
-  g.add(box(0.52, 0.62, 0.52, dark, 0, 1.4, -0.72)); // air-ride pedestal
+  for (const seatX of [-0.38, 0.48]) { // driver + passenger seats
+    g.add(rbox(0.7, 0.15, 0.6, MAT.seatVinyl, seatX, 1.78, -0.72, 0.05));
+    const seatBack = rbox(0.7, 0.85, 0.15, MAT.seatVinyl, seatX, 2.24, -0.38, 0.05);
+    seatBack.rotation.x = 0.1;
+    g.add(seatBack);
+    g.add(box(0.52, 0.62, 0.52, dark, seatX, 1.4, -0.72)); // air-ride pedestal
+  }
   const wheelY = 1.84 + 0.34 * 0.96;
   const wheelZ = -0.72 - 0.5 * 0.96;
   const steerWheel = new THREE.Mesh(
     new THREE.TorusGeometry(0.23, 0.03, 12, 36), MAT.blackPlastic,
   );
-  steerWheel.position.set(0, wheelY, wheelZ);
+  steerWheel.position.set(-0.38, wheelY, wheelZ);
   steerWheel.rotation.x = Math.PI / 2 - 0.5;
   steerWheel.castShadow = true;
   g.add(steerWheel);
   g.add(rodBetween(
-    new THREE.Vector3(0, 1.92, -1.72),
-    new THREE.Vector3(0, wheelY, wheelZ), 0.04, dark, 0.034,
+    new THREE.Vector3(-0.38, 1.92, -1.72),
+    new THREE.Vector3(-0.38, wheelY, wheelZ), 0.04, dark, 0.034,
   ));
   // dash with gauge cluster
   const dash = rbox(2.2, 0.42, 0.5, MAT.blackPlastic, 0, 2.12, -1.78, 0.06);
@@ -299,9 +309,50 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
       emissive: 0xffffff, emissiveIntensity: 0.35, roughness: 0.4,
     }),
   );
-  gauges.position.set(-0.25, 2.2, -1.52);
+  gauges.position.set(-0.38, 2.2, -1.52);
   gauges.rotation.x = -0.25;
   g.add(gauges);
+  // dash radio (David): same station as the dock boombox, synced,
+  // playing in the cab at 3%. Display shows what's on.
+  const radioCanvas = document.createElement("canvas");
+  radioCanvas.width = 384;
+  radioCanvas.height = 128;
+  const radioTex = new THREE.CanvasTexture(radioCanvas);
+  radioTex.colorSpace = THREE.SRGBColorSpace;
+  const setRadioDisplay = (genre: string, station: string) => {
+    const gc = radioCanvas.getContext("2d");
+    if (!gc) return;
+    gc.fillStyle = "#0d1410";
+    gc.fillRect(0, 0, 384, 128);
+    gc.textAlign = "center";
+    gc.fillStyle = "#7dff9a";
+    gc.font = "900 44px Arial";
+    gc.fillText(genre ? genre.toUpperCase() : "RADIO OFF", 192, 54);
+    gc.font = "700 25px Arial";
+    gc.fillStyle = "#c9ffd6";
+    const label = station.length > 30 ? `${station.slice(0, 29)}…` : station;
+    gc.fillText(label || "—", 192, 96);
+    radioTex.needsUpdate = true;
+  };
+  setRadioDisplay("Paradise Rock", "Radio Paradise Rock Mix (ad-free)");
+  const radioUnit = rbox(0.62, 0.3, 0.1, MAT.blackPlastic, 0.42, 2.18, -1.56, 0.03);
+  radioUnit.rotation.x = -0.25;
+  g.add(radioUnit);
+  const radioScreen = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.52, 0.17),
+    new THREE.MeshStandardMaterial({
+      map: radioTex, emissive: 0xffffff, emissiveMap: radioTex,
+      emissiveIntensity: 0.75, roughness: 0.35,
+    }),
+  );
+  radioScreen.position.set(0.42, 2.2, -1.505);
+  radioScreen.rotation.x = -0.25;
+  g.add(radioScreen);
+  for (const kx of [0.18, 0.66]) { // volume / tune knobs
+    const knob = cyl(0.035, 0.035, 0.04, MAT.chrome, kx, 2.08, -1.52, 14);
+    knob.rotation.x = Math.PI / 2 - 0.25;
+    g.add(knob);
+  }
   // shifter, parking brake valves, pedals
   g.add(rodBetween(
     new THREE.Vector3(0.42, 1.55, -1.05),
@@ -322,7 +373,10 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
   mergeStaticMeshes(g, new Set<THREE.Object3D>([
     fifthWheel, operator, beacon, steerWheel, ...frontWheels, ...rearWheels,
   ]));
-  return { group: g, fifthWheel, beacon, operator, frontWheels, rearWheels, steerWheel };
+  return {
+    group: g, fifthWheel, beacon, operator, frontWheels, rearWheels,
+    steerWheel, setRadioDisplay,
+  };
 }
 
 export interface YardTrailer {
@@ -335,10 +389,10 @@ export interface YardTrailer {
   coupled: boolean;
   tugTested: boolean;
   gearDown: boolean;
+  gearT: number; // 0 = gear down, 1 = cranked up (animated)
   gladHands: boolean;
   chocked: boolean;
-  sealed: boolean;
-  sealChecked: boolean;
+  wheels: THREE.Group[]; // tandem wheels — roll when the van moves
   spot: string; // where it currently sits ("Yard N3", "Door 28", "coupled")
 }
 
@@ -386,30 +440,39 @@ export function buildYardTrailer(id: number, num: string): YardTrailer {
     g.add(box(0.04, 0.62, 6.5, mat(0xd8d5cd, 0.7), s * 1.24, 0.78, 0.6));
     g.add(box(0.03, 0.09, VAN.halfLen * 2 - 0.6, MAT.redLamp, s * 1.32, 1.42, 0));
   }
-  // rear doors with lock rods, lights, ICC bumper, seal tag
-  g.add(box(2.5, 2.78, 0.08, MAT.whitePaint, 0, 2.72, VAN.halfLen + 0.03));
-  g.add(box(0.05, 2.78, 0.04, MAT.darkSteel, 0, 2.72, VAN.halfLen + 0.08));
+  // rear open (David: no swing-door panels on the sides — removed),
+  // dark interior + floor lip
+  const vanInner = new THREE.MeshStandardMaterial({
+    color: 0x24262a, roughness: 0.95, side: THREE.DoubleSide,
+  });
+  g.add(box(2.44, 2.78, 0.06, vanInner, 0, 2.72, VAN.halfLen - 0.04));
+  g.add(box(2.44, 0.09, 0.55, MAT.woodDark, 0, 1.3, VAN.halfLen - 0.2));
+  for (const rz of [0.5, 1.5, 2.5]) {
+    g.add(box(2.44, 0.07, 0.04, MAT.steel, 0, 1.55 + rz * 0.72,
+      VAN.halfLen - 0.01));
+  }
   for (const sx of [-1, 1]) {
-    g.add(cyl(0.025, 0.025, 2.6, MAT.chrome, sx * 0.55, 2.72, VAN.halfLen + 0.1, 8));
     g.add(box(0.2, 0.16, 0.05, MAT.redLamp, sx * 1.08, 1.5, VAN.halfLen + 0.08));
     g.add(box(0.62, 0.66, 0.05, MAT.rubber, sx * 0.98, 0.44, 7.05)); // mudflaps
   }
   g.add(box(2.3, 0.18, 0.1, MAT.darkSteel, 0, 0.62, VAN.halfLen + 0.12)); // ICC bumper
-  const seal = box(0.16, 0.22, 0.03, mat(0xf5c518, 0.6), 0.14, 1.62, VAN.halfLen + 0.11);
-  seal.name = "sealTag";
-  g.add(seal);
-  // landing gear (crank on the right side), named so it can raise/lower
+  // landing gear (crank on the right side): static outer housing,
+  // telescoping inner leg + foot named so they crank up/down
   const gearParts: THREE.Mesh[] = [];
   for (const sx of [-1, 1]) {
-    const gear = box(0.12, 1.25, 0.12, MAT.darkSteel, sx * 1.0, 0.62, -6.2);
+    g.add(box(0.21, 0.9, 0.21, MAT.darkSteel, sx * 1.0, 0.95, -6.2));
+    g.add(box(0.26, 0.14, 0.26, MAT.steel, sx * 1.0, 1.42, -6.2));
+    const gear = box(0.13, 1.1, 0.13, MAT.steel, sx * 1.0, 0.55, -6.2);
     gear.name = sx < 0 ? "gearL" : "gearR";
     gearParts.push(gear);
     g.add(gear);
-    const foot = box(0.36, 0.06, 0.36, MAT.darkSteel, sx * 1.0, 0.03, -6.2);
+    const foot = box(0.4, 0.07, 0.4, MAT.darkSteel, sx * 1.0, 0.035, -6.2);
     foot.name = sx < 0 ? "gearFootL" : "gearFootR";
     gearParts.push(foot);
     g.add(foot);
-    g.add(box(0.08, 0.5, 0.08, MAT.steel, sx * 0.55, 0.95, -6.2)); // brace
+    const brace = box(0.07, 0.85, 0.07, MAT.steel, sx * 0.68, 0.85, -6.2);
+    brace.rotation.z = sx * 0.5;
+    g.add(brace);
   }
   const crossShaft = cyl(0.03, 0.03, 2.0, MAT.steel, 0, 1.12, -6.2, 10);
   crossShaft.rotation.z = Math.PI / 2;
@@ -420,7 +483,9 @@ export function buildYardTrailer(id: number, num: string): YardTrailer {
   crank.name = "gearCrank";
   gearParts.push(crank);
   g.add(crank);
-  // tandem axles + wheels + chocks
+  // tandem axles + wheels + chocks. Wheels stay unmerged with live
+  // references so they actually roll when the van is pulled/backed.
+  const wheels: THREE.Group[] = [];
   for (const wz of [5.0, 6.3]) {
     const axle = cyl(0.07, 0.07, 2.0, MAT.darkSteel, 0, 0.51, wz, 10);
     axle.rotation.z = Math.PI / 2;
@@ -429,6 +494,7 @@ export function buildYardTrailer(id: number, num: string): YardTrailer {
       const wheel = semiWheel(0.51, 0.62, true);
       wheel.position.set(sx * 0.98, 0.51, wz);
       g.add(wheel);
+      wheels.push(wheel);
     }
   }
   for (const sx of [-1, 1]) {
@@ -479,11 +545,13 @@ export function buildYardTrailer(id: number, num: string): YardTrailer {
   tag.position.set(0, 4.75, 0);
   tag.scale.setScalar(0.85);
   g.add(tag);
-  mergeStaticMeshes(g, new Set<THREE.Object3D>(gearParts));
+  mergeStaticMeshes(g, new Set<THREE.Object3D>(
+    [...gearParts, ...wheels]));
   g.position.y = RAMP.yardY;
   return {
     id, num, group: g, x: 0, z: 0, heading: 0,
-    coupled: false, tugTested: false, gearDown: true, gladHands: false,
-    chocked: true, sealed: true, sealChecked: false, spot: "yard",
+    coupled: false, tugTested: false, gearDown: true, gearT: 0,
+    gladHands: false,
+    chocked: true, wheels, spot: "yard",
   };
 }

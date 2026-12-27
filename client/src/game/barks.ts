@@ -4,8 +4,6 @@
 // One clip per bark line; ids match `<category>-<index>` in engine BARKS.
 import start_0 from "../assets/barks/start-0.mp3";
 import start_1 from "../assets/barks/start-1.mp3";
-import speeding_0 from "../assets/barks/speeding-0.mp3";
-import speeding_1 from "../assets/barks/speeding-1.mp3";
 import forksHigh_0 from "../assets/barks/forksHigh-0.mp3";
 import forksHigh_1 from "../assets/barks/forksHigh-1.mp3";
 import tiltFwd_0 from "../assets/barks/tiltFwd-0.mp3";
@@ -49,14 +47,36 @@ import hitBrendon_2 from "../assets/barks/hitBrendon-2.mp3";
 import hazmat_0 from "../assets/barks/hazmat-0.mp3";
 import hazmat_1 from "../assets/barks/hazmat-1.mp3";
 import voiceTest_0 from "../assets/barks/voiceTest-0.mp3";
+import unhinged_0 from "../assets/barks/unhinged-0.mp3";
+import unhinged_1 from "../assets/barks/unhinged-1.mp3";
+import unhinged_2 from "../assets/barks/unhinged-2.mp3";
+import unhinged_3 from "../assets/barks/unhinged-3.mp3";
+import unhinged_4 from "../assets/barks/unhinged-4.mp3";
+import unhinged_5 from "../assets/barks/unhinged-5.mp3";
+import unhinged_6 from "../assets/barks/unhinged-6.mp3";
+import unhinged_7 from "../assets/barks/unhinged-7.mp3";
+import unhinged_8 from "../assets/barks/unhinged-8.mp3";
+import unhinged_9 from "../assets/barks/unhinged-9.mp3";
+import unhinged_10 from "../assets/barks/unhinged-10.mp3";
+import unhinged_11 from "../assets/barks/unhinged-11.mp3";
+import dockLife_0 from "../assets/barks/dockLife-0.mp3";
+import dockLife_1 from "../assets/barks/dockLife-1.mp3";
+import dockLife_2 from "../assets/barks/dockLife-2.mp3";
+import dockLife_3 from "../assets/barks/dockLife-3.mp3";
+import dockLife_4 from "../assets/barks/dockLife-4.mp3";
+import dockLife_5 from "../assets/barks/dockLife-5.mp3";
+import dockLife_6 from "../assets/barks/dockLife-6.mp3";
+import dockLife_7 from "../assets/barks/dockLife-7.mp3";
+import dockLife_8 from "../assets/barks/dockLife-8.mp3";
+import dockLife_9 from "../assets/barks/dockLife-9.mp3";
+import dockLife_10 from "../assets/barks/dockLife-10.mp3";
+import dockLife_11 from "../assets/barks/dockLife-11.mp3";
 import jon_0 from "../assets/barks/jon-0.mp3";
 import jon_1 from "../assets/barks/jon-1.mp3";
 
 export const BARK_CLIPS: Record<string, string> = {
   "start-0": start_0,
   "start-1": start_1,
-  "speeding-0": speeding_0,
-  "speeding-1": speeding_1,
   "forksHigh-0": forksHigh_0,
   "forksHigh-1": forksHigh_1,
   "tiltFwd-0": tiltFwd_0,
@@ -100,6 +120,30 @@ export const BARK_CLIPS: Record<string, string> = {
   "hazmat-0": hazmat_0,
   "hazmat-1": hazmat_1,
   "voiceTest-0": voiceTest_0,
+  "unhinged-0": unhinged_0,
+  "unhinged-1": unhinged_1,
+  "unhinged-2": unhinged_2,
+  "unhinged-3": unhinged_3,
+  "unhinged-4": unhinged_4,
+  "unhinged-5": unhinged_5,
+  "unhinged-6": unhinged_6,
+  "unhinged-7": unhinged_7,
+  "unhinged-8": unhinged_8,
+  "unhinged-9": unhinged_9,
+  "unhinged-10": unhinged_10,
+  "unhinged-11": unhinged_11,
+  "dockLife-0": dockLife_0,
+  "dockLife-1": dockLife_1,
+  "dockLife-2": dockLife_2,
+  "dockLife-3": dockLife_3,
+  "dockLife-4": dockLife_4,
+  "dockLife-5": dockLife_5,
+  "dockLife-6": dockLife_6,
+  "dockLife-7": dockLife_7,
+  "dockLife-8": dockLife_8,
+  "dockLife-9": dockLife_9,
+  "dockLife-10": dockLife_10,
+  "dockLife-11": dockLife_11,
   "jon-0": jon_0,
   "jon-1": jon_1,
 };

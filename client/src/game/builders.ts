@@ -33,7 +33,13 @@ export function mergeStaticMeshes(
   }>();
   const visit = (o: THREE.Object3D) => {
     if (o !== root && exclude.has(o)) return;
-    if (o instanceof THREE.Mesh && !(o instanceof THREE.InstancedMesh) &&
+    // A mesh with children is a container (the wheel builders return a
+    // placeholder mesh wrapping the real parts). Never merge/remove it:
+    // removing it takes every unmerged child (hub, rim rings) with it —
+    // that is what ate the forklifts' front tires, whose wrap mesh was
+    // the merge root and got removed from the truck entirely.
+    if (o instanceof THREE.Mesh && o.children.length === 0 &&
+        !(o instanceof THREE.InstancedMesh) &&
         !Array.isArray(o.material)) {
       // spatial chunks keep frustum culling useful on the big terminal
       let key = o.material.uuid;
@@ -102,7 +108,7 @@ export function canvasTex(
   if (g) draw(g, w, h);
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = THREE.SRGBColorSpace;
-  t.anisotropy = 1;
+  t.anisotropy = 8; // grazing-angle walls/floor shimmer without it
   if (repeat) {
     t.wrapS = THREE.RepeatWrapping;
     t.wrapT = THREE.RepeatWrapping;
@@ -314,7 +320,7 @@ export interface CharacterLook {
   shirt?: number;
   pants?: number;
   build?: BodyBuild;
-  hat?: "hard" | "cap" | "beanie" | "none";
+  hat?: "hard" | "cap" | "beanie" | "bucket" | "none";
   hatColor?: number;
   hairColor?: number;
   hairStyle?: HairStyle;
@@ -323,6 +329,8 @@ export interface CharacterLook {
   beardLength?: number; // 0 = clean shaven
   beardScruffy?: boolean;
   female?: boolean;
+  supreme?: boolean; // Driver Brock's Supreme sweatshirt
+  jeremy?: boolean; // Driver Jeremy: camo bucket, stache+goatee, tattoo sleeve
   tired?: boolean;
   worn?: boolean;
   gloves?: number;
@@ -411,6 +419,21 @@ export function buildHead(look: CharacterLook): THREE.Group {
     }
   }
 
+  if (look.jeremy) {
+    // Driver Jeremy (reference): thick brows, big mustache, goatee
+    for (const s of [-1, 1]) {
+      const brow = box(r * 0.52, r * 0.16, r * 0.12, hair,
+        s * r * 0.4, r * 0.44, -r * 0.92);
+      brow.rotation.z = s * -0.12;
+      head.add(brow);
+      const stache = ball(r * 0.34, hair, s * r * 0.3, -r * 0.44, -r * 0.94,
+        1.25, 0.42, 0.55);
+      stache.rotation.z = s * 0.35;
+      head.add(stache);
+    }
+    head.add(ball(r * 0.3, hair, 0, -r * 0.78, -r * 0.78, 0.95, 1.15, 0.7));
+    head.add(ball(r * 0.2, hair, 0, -r * 1.05, -r * 0.66, 0.8, 0.9, 0.6));
+  }
   // ---- hair
   const style = look.hairStyle ?? "short";
   const hairLen = look.hairLength ?? 0.34;
@@ -563,6 +586,38 @@ export function buildHead(look: CharacterLook): THREE.Group {
       seam.rotation.x = 0.35;
       head.add(seam);
     }
+  } else if (hat === "bucket") {
+    // camo bucket hat with chin strap (Driver Jeremy's reference)
+    const camoTex = canvasTex(256, 256, (g, w, h) => {
+      g.fillStyle = "#6b6248";
+      g.fillRect(0, 0, w, h);
+      const cols = ["#4a4632", "#7d7355", "#3a3826", "#8a7d5c", "#55503a"];
+      for (let i = 0; i < 90; i++) {
+        g.fillStyle = cols[i % cols.length] ?? "#4a4632";
+        g.beginPath();
+        g.ellipse(Math.random() * w, Math.random() * h,
+          14 + Math.random() * 30, 8 + Math.random() * 18,
+          Math.random() * 3, 0, Math.PI * 2);
+        g.fill();
+      }
+    }, [2, 1]);
+    const camo = new THREE.MeshStandardMaterial({
+      map: camoTex, roughness: 0.95,
+    });
+    const crown = cyl(r * 1.02, r * 1.14, r * 0.85, camo, 0, r * 0.85, r * 0.05, 24);
+    head.add(crown);
+    const brim = cyl(r * 1.75, r * 1.9, r * 0.1, camo, 0, r * 0.48, r * 0.05, 28);
+    brim.rotation.x = 0.06;
+    head.add(brim);
+    head.add(cyl(r * 1.16, r * 1.18, r * 0.18, mat(0x2e2c22, 0.9),
+      0, r * 0.58, r * 0.05, 24)); // hat band
+    for (const s of [-1, 1]) {
+      head.add(rodBetween(
+        new THREE.Vector3(s * r * 1.05, r * 0.45, r * 0.05),
+        new THREE.Vector3(s * r * 0.25, -r * 1.15, -r * 0.35),
+        r * 0.045, mat(0x3a3826, 0.9)));
+    }
+    head.add(ball(r * 0.11, mat(0x2e2c22, 0.8), 0, -r * 1.18, -r * 0.38));
   } else if (hat === "beanie") {
     const dome = ball(r * 1.14, hatMat, 0, r * 0.48, r * 0.1, 0.98, 0.88, 1.02);
     head.add(dome);
@@ -684,7 +739,9 @@ export function buildOperator(look: CharacterLook = NOAH_LOOK): THREE.Group {
   op.add(torso);
   if (heavy) {
     op.add(ball(0.24, shirt, 0, 0.2, -0.13, 1.18, 1.05, 0.85));
-    op.add(ball(0.2, vest, 0, 0.42, -0.14, 1.3, 0.95, 0.7));
+    // vest forms around the belly: same shape, a hair larger —
+    // not a bigger flat panel floating in front of the chest
+    op.add(ball(0.252, vest, 0, 0.2, -0.13, 1.18, 1.05, 0.85));
   }
   for (const s of [-1, 1]) {
     const panel = rbox(torsoW * 0.46, 0.58, 0.035, vest,
@@ -693,16 +750,64 @@ export function buildOperator(look: CharacterLook = NOAH_LOOK): THREE.Group {
     op.add(panel);
     op.add(rbox(0.035, 0.56, torsoD * 0.92, vest,
       s * (torsoW / 2 + 0.008), 0.34, 0.02, 0.012));
-    // chest pocket + pen
-    op.add(box(torsoW * 0.3, 0.11, 0.02, vest,
-      s * torsoW * 0.26, 0.44, -torsoD / 2 - 0.035));
+    // chest pocket + pen (on the belly curve's top edge when heavy)
+    const pocket = box(torsoW * 0.3, 0.11, 0.02, vest,
+      s * torsoW * 0.26, 0.44, heavy ? -0.232 : -torsoD / 2 - 0.035);
+    if (heavy) pocket.rotation.x = -0.35;
+    op.add(pocket);
   }
   op.add(rbox(torsoW * 0.96, 0.58, 0.035, vest, 0, 0.34, torsoD / 2 + 0.03, 0.015));
-  // reflective bands wrapping the vest, zipper line
-  for (const y of [0.18, 0.46]) {
-    op.add(box(torsoW + 0.045, 0.055, torsoD + 0.075, MAT.chrome, 0, y, 0.02));
+  if (look.supreme) {
+    const logoTex = canvasTex(256, 64, (g, w, h) => {
+      g.fillStyle = "#c8102e";
+      g.fillRect(0, 0, w, h);
+      g.fillStyle = "#ffffff";
+      g.font = "italic 800 40px Arial, sans-serif";
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.fillText("Supreme", w / 2, h / 2 + 2);
+    });
+    const logo = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.34, 0.085),
+      new THREE.MeshStandardMaterial({ map: logoTex, roughness: 0.85 }));
+    logo.position.set(0, 0.5, -torsoD / 2 - 0.045);
+    logo.rotation.y = Math.PI;
+    op.add(logo);
   }
-  op.add(box(0.025, 0.56, 0.02, MAT.darkSteel, 0, 0.34, -torsoD / 2 - 0.035));
+  if (heavy) {
+    // reflective bands as elliptical rings: belly low, chest high
+    for (const [y, rx, rz, cz] of [
+      [0.18, 0.298, 0.215, -0.13],
+      [0.46, 0.32, 0.215, -0.01],
+    ] as const) {
+      const band = new THREE.Mesh(
+        new THREE.CylinderGeometry(1, 1, 0.055, 36, 1, true), MAT.chrome);
+      band.position.set(0, y, cz);
+      band.scale.set(rx, 1, rz);
+      band.receiveShadow = true;
+      op.add(band);
+    }
+    // zipper follows the front profile down over the belly
+    const zipPts: THREE.Vector3[] = [];
+    for (const y of [0.6, 0.52, 0.44, 0.36, 0.28, 0.2, 0.12, 0.05]) {
+      const dy = (y - 0.2) / 0.265;
+      const z = dy >= 0.95
+        ? -torsoD / 2 - 0.035
+        : -0.13 - 0.214 * Math.sqrt(Math.max(0, 1 - dy * dy)) - 0.008;
+      zipPts.push(new THREE.Vector3(0, y, z));
+    }
+    for (let i = 0; i + 1 < zipPts.length; i++) {
+      const a = zipPts[i];
+      const b = zipPts[i + 1];
+      if (a && b) op.add(rodBetween(a, b, 0.013, MAT.darkSteel));
+    }
+  } else {
+    // reflective bands wrapping the vest, zipper line
+    for (const y of [0.18, 0.46]) {
+      op.add(box(torsoW + 0.045, 0.055, torsoD + 0.075, MAT.chrome, 0, y, 0.02));
+    }
+    op.add(box(0.025, 0.56, 0.02, MAT.darkSteel, 0, 0.34, -torsoD / 2 - 0.035));
+  }
   // hips on the cushion
   op.add(rbox(torsoW * 0.92, 0.24, torsoD * 0.95, pants, 0, 0.02, 0.03, 0.08));
 
@@ -1160,7 +1265,10 @@ export function buildForklift(
   mast.add(carriage);
   carriage.add(box(1.0, 0.11, 0.05, MAT.steel, 0, 0.58, 0)); // top carriage bar
   carriage.add(box(1.0, 0.11, 0.05, MAT.steel, 0, 0.1, 0)); // bottom carriage bar
-  carriage.add(box(1.0, 0.34, 0.03, MAT.darkSteel, 0, 0.34, 0.012)); // plate
+  // NO solid backplate between the bars (David: "theres this
+  // backplate we cant see around") — a real ITA carriage is open
+  // between its two bars, so the operator sees straight through
+  // to the forks/freight at any fork height, in every camera.
   for (const s of [-1, 1]) {
     for (const ry of [0.1, 0.58]) {
       const roller = cyl(0.05, 0.05, 0.045, MAT.blackPlastic, s * 0.44, ry, 0.055, 16);
@@ -1179,11 +1287,12 @@ export function buildForklift(
   // forks: extruded L profile. The extrusion runs +X from the position, so
   // offset by half the blade width to centre each blade exactly at ±0.27 —
   // parallel, level, evenly spaced, heels flush with the carriage face.
+  // FLAT forks (David): uniform-thickness blade, top surface dead
+  // flat from heel to tip — no tapered wedge.
   const forkShape = new THREE.Shape();
   forkShape.moveTo(0, 0);
   forkShape.lineTo(1.12, 0);
-  forkShape.lineTo(1.12, 0.016);
-  forkShape.lineTo(0.12, 0.045);
+  forkShape.lineTo(1.12, 0.045);
   forkShape.lineTo(0.1, 0.045);
   forkShape.lineTo(0.1, 0.64);
   forkShape.lineTo(0, 0.64);
@@ -1210,14 +1319,13 @@ export function buildForklift(
     // top hook over the carriage bar + position lock pin
     fg.add(box(0.125, 0.07, 0.09, forkMat, 0, 0.66, -0.005));
     fg.add(cyl(0.016, 0.016, 0.16, MAT.chrome, 0, 0.7, -0.005, 10));
-    // heel wear plate
-    fg.add(box(0.125, 0.012, 0.2, MAT.chrome, 0, 0.052, -0.16));
-    // hi-vis fork tip cap: the tip must read against floor/skid
-    const tipCap = box(0.13, 0.04, 0.24,
+    // hi-vis fork tip cap: the tip must read against floor/skid;
+    // flush with the flat blade top so nothing bumps above it
+    const tipCap = box(0.13, 0.045, 0.24,
       new THREE.MeshStandardMaterial({
         color: 0xffd21f, roughness: 0.4,
         emissive: 0x8a6a00, emissiveIntensity: 0.55,
-      }), 0, 0.022, -1.04);
+      }), 0, 0.0225, -1.04);
     fg.add(tipCap);
     carriage.add(fg);
     forkGroups.push(fg);
@@ -1355,6 +1463,7 @@ export function buildPallet(): THREE.Group {
   hl.name = "forkHighlights";
   const hlMat = new THREE.MeshBasicMaterial({
     color: 0xffb020, transparent: true, opacity: 0.95,
+    depthTest: false, // openings read through the skid face
   });
   for (const fz of [-0.525, 0.525]) {
     for (const ox of [-0.27, 0.27]) {
