@@ -1181,6 +1181,17 @@ export class Game {
   private radioStallT = 0;
   private radioRetryAt = 0;
   private radioToastAt = 0;
+  // silence detector: an element can report "playing" with its
+  // clock advancing while the WebAudio graph outputs pure silence
+  // (CORS-tainted MediaElementSource, a context the browser
+  // parked) — the watchdog above can't see that, so an analyser
+  // tap on the radio gain listens for actual samples. Sustained
+  // digital silence while "playing" reroutes to a plain element
+  // (distance-faded volume, no graph) for the rest of the session:
+  // positional is nice, audible is non-negotiable (David, twice).
+  private radioAnalyser: AnalyserNode | null = null;
+  private radioSilentT = 0;
+  private radioPlayingSince = 0;
   // Supervisor voice graph (David): Brendon's barks come FROM his
   // character — the App's one voice element routes through a loud
   // boost + compressor into an HRTF panner pinned to Brendon's head,
@@ -1929,6 +1940,9 @@ export class Game {
     canvas.addEventListener("contextmenu", this.onContextMenu);
     window.addEventListener("gamepadconnected", this.onPadConnected);
     window.addEventListener("gamepaddisconnected", this.onPadGone);
+    // tab/phone-lock returns park the AudioContext and pause the
+    // stream; coming back visible revives the boombox at once
+    document.addEventListener("visibilitychange", this.onVisibility);
     this.buildJon();
     this.loop();
   }
@@ -1969,6 +1983,7 @@ export class Game {
     canvas.removeEventListener("contextmenu", this.onContextMenu);
     window.removeEventListener("gamepadconnected", this.onPadConnected);
     window.removeEventListener("gamepaddisconnected", this.onPadGone);
+    document.removeEventListener("visibilitychange", this.onVisibility);
     this.renderer.dispose();
   }
 
@@ -1984,6 +1999,16 @@ export class Game {
     const name = e.gamepad.id.replace(/\s*\(.*\)\s*/g, "").slice(0, 40);
     this.showToast(`🎮 Disconnected: ${name}`, true);
     this.emitHud();
+  };
+  private onVisibility = () => {
+    if (document.visibilityState !== "visible") return;
+    const ctx = this.audio.context;
+    if (ctx && ctx.state !== "running") void ctx.resume();
+    if (this.running && !this.paused && this.radioDef() &&
+        (!this.radioEl || this.radioEl.paused || this.radioEl.error)) {
+      this.radioRetryAt = 0;
+      this.startRadio(true);
+    }
   };
 
   private onKeyDown = (e: KeyboardEvent) => {
@@ -2189,12 +2214,18 @@ export class Game {
    *  saved-station load so a crew station can override it. */
   setRadioStation(id: string, changedAt?: number, remote = false) {
     const at = changedAt ?? Date.now();
+    // an unknown id (a station retired from the dial, a stale
+    // saved profile) must never silently turn the radio OFF —
+    // fall back to Paradise Rock; only an explicit "off" is off
     const next =
-      id === "off" || RADIO_STATIONS.some((s) => s.id === id) ? id : "off";
+      id === "off" || RADIO_STATIONS.some((s) => s.id === id)
+        ? id : "paradise-rock";
     if (at < this.radioStationAt) return; // stale change, ignore
     if (next === this.radioStation && at === this.radioStationAt) return;
     this.radioStation = next;
     this.radioStationAt = at;
+    this.radioSilentT = 0;
+    this.radioStallT = 0;
     const def = this.radioDef();
     this.warehouse.setRadioDisplay(def?.genre ?? "", def?.label ?? "");
     this.hostlerRig?.setRadioDisplay(def?.genre ?? "", def?.label ?? "");
@@ -2325,6 +2356,11 @@ export class Game {
       this.radioFilter.connect(this.radioGain);
       this.radioGain.connect(panner);
       panner.connect(ctx.destination);
+      // analyser tap for the silence detector (pre-panner, so
+      // distance never reads as a dead stream)
+      this.radioAnalyser = ctx.createAnalyser();
+      this.radioAnalyser.fftSize = 2048;
+      this.radioGain.connect(this.radioAnalyser);
       // warehouse echo: generated impulse, wet level by distance
       const len = Math.floor(ctx.sampleRate * 1.7);
       const impulse = ctx.createBuffer(2, len, ctx.sampleRate);
@@ -2361,7 +2397,8 @@ export class Game {
     if (this.radioWatchT > 0) return;
     this.radioWatchT = 1.5;
     const ctx = this.audio.context;
-    if (ctx && ctx.state === "suspended") void ctx.resume();
+    // "suspended" and iOS "interrupted" both park the graph
+    if (ctx && ctx.state !== "running") void ctx.resume();
     const el = this.radioEl;
     const now = performance.now();
     if (!el) {
@@ -2389,6 +2426,48 @@ export class Game {
       this.radioStallT = 0;
     }
     this.radioLastTime = el.currentTime;
+    // silent-graph detector: element playing, clock advancing,
+    // context running, volume up — but no samples coming out of
+    // the graph. Give a fresh stream ~6s to settle and a song
+    // gap its moment; ~9s of digital silence reroutes plain.
+    if (this.radioSpatial && this.radioAnalyser && ctx &&
+        ctx.state === "running" && !this.audio.muted &&
+        (this.radioVol > 0.02 || this.inSemiCab()) &&
+        now - this.radioPlayingSince > 6000) {
+      const buf = new Float32Array(this.radioAnalyser.fftSize);
+      this.radioAnalyser.getFloatTimeDomainData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i++) sum += (buf[i] ?? 0) ** 2;
+      const rms = Math.sqrt(sum / buf.length);
+      if (rms > 0.0015) {
+        this.radioSilentT = 0;
+      } else {
+        this.radioSilentT += 1.5;
+        if (this.radioSilentT >= 9) {
+          this.radioSilentT = 0;
+          this.fallbackPlainRadio(
+            "📻 Boombox rerouted — radio's back on at the stand.");
+        }
+      }
+    } else {
+      this.radioSilentT = 0;
+    }
+  }
+  /** Drop the positional graph for a plain element (distance-
+   *  faded volume). One-way for the session: a graph that went
+   *  silent once doesn't get trusted again mid-shift. */
+  private fallbackPlainRadio(toast?: string) {
+    if (this.radioPlain) return;
+    this.radioPlain = true;
+    this.radioSpatial = false;
+    this.radioAnalyser = null;
+    try { this.radioGain?.disconnect(); } catch { /* noop */ }
+    try { this.radioEl?.pause(); } catch { /* noop */ }
+    this.radioEl = null;
+    this.radioPlaying = false;
+    this.radioRetryAt = 0;
+    if (toast) this.showToast(toast, false);
+    this.startRadio(true);
   }
   private startRadio(restart = false) {
     const def = this.radioDef();
@@ -2396,7 +2475,7 @@ export class Game {
     // muted until a shift actually starts
     if (!def || !this.radioUnlocked || this.paused || !this.running) return;
     const ctx = this.audio.context;
-    if (ctx && ctx.state === "suspended") void ctx.resume();
+    if (ctx && ctx.state !== "running") void ctx.resume();
     if (!this.radioEl) {
       this.radioEl = new Audio();
       this.radioEl.preload = "none";
@@ -2404,20 +2483,30 @@ export class Game {
       // fallback element (below) drops it if a station refuses
       if (!this.radioPlain) this.radioEl.crossOrigin = "anonymous";
       this.radioEl.muted = this.audio.muted;
-      this.radioEl.addEventListener("playing", () => {
+      const el = this.radioEl;
+      el.addEventListener("playing", () => {
+        if (this.radioEl !== el) return; // discarded fallback el
         this.radioPlaying = true;
+        this.radioPlayingSince = performance.now();
+        this.radioSilentT = 0;
         this.emitHud();
       });
-      this.radioEl.addEventListener("error", () => {
+      // truthful HUD: buffering/paused is CONNECTING, not LIVE
+      const notPlaying = () => {
+        if (this.radioEl !== el || !this.radioPlaying) return;
+        this.radioPlaying = false;
+        this.emitHud();
+      };
+      el.addEventListener("pause", notPlaying);
+      el.addEventListener("waiting", notPlaying);
+      el.addEventListener("stalled", notPlaying);
+      el.addEventListener("error", () => {
+        if (this.radioEl !== el) return;
         this.radioPlaying = false;
         if (!this.radioPlain && this.radioStation !== "off") {
           // stream refused CORS routing — retry once as a plain
           // element (distance-faded volume, no panner)
-          this.radioPlain = true;
-          this.radioSpatial = false;
-          try { this.radioGain?.disconnect(); } catch { /* noop */ }
-          this.radioEl = null;
-          this.startRadio(true);
+          this.fallbackPlainRadio();
           return;
         }
         // watchdog keeps retrying in the background — don't spam
@@ -2430,14 +2519,25 @@ export class Game {
         }
         this.emitHud();
       });
+    }
+    // graph may have been skipped when the element was created
+    // before an AudioContext existed — route it now that one does
+    if (!this.radioSpatial && !this.radioPlain) {
       this.setupRadioGraph(this.radioEl);
     }
-    if (restart || this.radioEl.src !== def.url) {
+    // a dead/errored element never revives on play() alone —
+    // reload the stream (menu/ended-screen deaths included)
+    if (restart || this.radioEl.src !== def.url ||
+        this.radioEl.error || this.radioEl.ended) {
       this.radioEl.src = def.url;
+      this.radioSilentT = 0;
+      this.radioStallT = 0;
+      this.radioLastTime = -1;
     }
     this.updateRadioVolume();
     void this.radioEl.play().then(() => {
       this.radioPlaying = true;
+      this.radioPlayingSince = performance.now();
       this.emitHud();
     }).catch(() => {
       // autoplay policy or a dead stream: stay quiet, next gesture

@@ -668,7 +668,9 @@ export function App() {
     goalSel, minsSel, coopMode, weather,
     osha, autoFp, ghostLift, forkHl, reverseLook,
     voiceOn, voiceVol, radioStation, radioVol,
-    musicMuted, muted,
+    musicMuted,
+    // muted is deliberately NOT saved: a one-off mute must never
+    // come back as a permanently silent game (radio included)
   });
   const collectRef = useRef(collectSettings);
   collectRef.current = collectSettings;
@@ -761,16 +763,19 @@ export function App() {
     setVoiceVol(vVol);
     voiceVolRef.current = vVol;
     game?.setVoiceVolume(vVol);
-    const station = str(p.radioStation, "paradise-rock");
+    // validate against the current dial: a retired station id in
+    // an old profile falls back to Paradise Rock, never to OFF
+    const rawStation = str(p.radioStation, "paradise-rock");
+    const station = rawStation === "off" ||
+      RADIO_STATIONS.some((s) => s.id === rawStation)
+      ? rawStation : "paradise-rock";
     setRadioStation(station);
     game?.setRadioStation(station, 0, true);
     const rVol = Math.min(1, Math.max(0, num(p.radioVol, 0.15)));
     setRadioVol(rVol);
     game?.setRadioVolume(rVol);
     setMusicMuted(bool(p.musicMuted, false));
-    const m = bool(p.muted, false);
-    setMuted(m);
-    game?.setMuted(m);
+    // p.muted from older profiles is ignored on purpose (above)
     window.setTimeout(() => { applyingSettingsRef.current = false; }, 50);
   };
   // on load: newest of local vs server profile wins; first visit
@@ -831,7 +836,7 @@ export function App() {
     hotas, binds, name, character, vest, lift, role, goalSel,
     minsSel, coopMode, weather, osha, autoFp, ghostLift, forkHl,
     reverseLook, voiceOn, voiceVol, radioStation, radioVol,
-    musicMuted, muted,
+    musicMuted,
   ]);
   const activityRef = useRef<LogActivity>("menu");
   const nameRef = useRef("");
@@ -2536,7 +2541,8 @@ export function App() {
                 <div className="font-cond text-center text-[11px] font-bold tracking-[0.18em] text-orange-400">
                   📻 DOCK RADIO — {hud.radio.station === "off"
                     ? "OFF"
-                    : `${hud.radio.label.toUpperCase()} · LIVE`}
+                    : `${hud.radio.label.toUpperCase()} · ${
+                      hud.radio.playing ? "LIVE" : "CONNECTING…"}`}
                 </div>
                 <div className="mt-1.5 flex max-w-[92vw] flex-wrap justify-center gap-1.5">
                   {RADIO_STATIONS.map((s) => (
@@ -2567,6 +2573,16 @@ export function App() {
                     }`}
                   >
                     OFF
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Restart dock radio"
+                    onClick={() => changeRadioStation(
+                      hud.radio.station === "off"
+                        ? "paradise-rock" : hud.radio.station)}
+                    className="plate-sm bg-white/10 px-3 py-2 text-[13px] font-extrabold text-white"
+                  >
+                    ↻ RESTART
                   </button>
                 </div>
                 <label className="mt-2 flex items-center justify-center gap-2 text-[12px] font-semibold text-white/85">
