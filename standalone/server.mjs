@@ -99,7 +99,8 @@ const actions = {
       x: 0, z: 0, heading: 0, forkH: 0, tilt: 0, mode: "drive",
       carrying: "", emote: "", emoteAt: 0, loads: 0, flips: 0,
       decks: 0, straps: 0, scans: 0, hostlerMoves: 0, brendonHits: 0,
-      safety: 100, updatedAt: now(), secret: randomUUID(),
+      safety: 100, worldState: "", sideShift: 0, carryingH: 0,
+      updatedAt: now(), secret: randomUUID(),
     });
     rooms.set(code, room);
     return {
@@ -128,7 +129,7 @@ const actions = {
         x: 0, z: 0, heading: 0, forkH: 0, tilt: 0, mode: "drive",
         carrying: "", emote: "", emoteAt: 0, loads: 0, flips: 0,
         decks: 0, straps: 0, scans: 0, hostlerMoves: 0, brendonHits: 0,
-        safety: 100,
+        safety: 100, worldState: "", sideShift: 0, carryingH: 0,
       }),
       playerId: a.clientId, name: a.name, character: a.character,
       role: a.role, vest: a.vest, ready: existing?.ready ?? false,
@@ -236,7 +237,20 @@ const actions = {
       palletKey: a.palletKey,
       ownerId: a.state === "staging" ? "" : a.clientId,
       state: a.state, x: a.x, z: a.z, heading: a.heading,
-      dest: a.dest, scanned: a.scanned, updatedAt: now(),
+      dest: a.dest, scanned: a.scanned,
+      // full freight identity (mirrors server/src/actions.ts)
+      kind: a.kind ?? existing?.kind ?? "",
+      height: a.height ?? existing?.height ?? 0,
+      weight: a.weight ?? existing?.weight ?? 0,
+      deck: a.deck ?? existing?.deck ?? false,
+      overweight: a.overweight ?? existing?.overweight ?? false,
+      hazmat: a.hazmat ?? existing?.hazmat ?? "",
+      fromTrap: a.fromTrap ?? existing?.fromTrap ?? false,
+      fromInbound: a.fromInbound ?? existing?.fromInbound ?? -1,
+      y: a.y ?? existing?.y ?? 0,
+      strapped: a.strapped ?? existing?.strapped ?? false,
+      needsStrap: a.needsStrap ?? existing?.needsStrap ?? false,
+      updatedAt: now(),
     });
     if (counts) room.teamLoads += 1;
     return { teamLoads: room.teamLoads };
@@ -247,6 +261,7 @@ const actions = {
       room.doors.set(a.doorNum, {
         doorNum: a.doorNum, lock: a.lock, bars: a.bars,
         board: a.board, strapped: a.strapped, status: a.status,
+        barsJson: a.barsJson ?? "",
       });
     }
     return { ok: true };

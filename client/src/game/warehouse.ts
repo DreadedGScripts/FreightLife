@@ -22,8 +22,11 @@ export interface DoorDef {
   side: "north" | "south";
 }
 // Cross-dock layout (David): INBOUND on the north 20s side, OUTBOUND
-// loading into the OTHER side's doors — south 40s (43/45/47, Door 45
-// centre). Freight breaks north, crosses the dock, loads south.
+// loading into the OTHER side's doors — south 40s. Five playable
+// outbound doors (41/43/45/47/49, Door 45 centre) so every dock
+// player — human or AI — gets their OWN door + drop-off area in
+// front of it; nobody shares or piles onto a teammate's door.
+// Freight breaks north, crosses the dock, loads south.
 export const DOORS: DoorDef[] = [
   { x: -30, num: 21, open: true, side: "north" },
   { x: -18, num: 22, open: true, side: "north" },
@@ -31,9 +34,11 @@ export const DOORS: DoorDef[] = [
   { x: 6, num: 24, open: true, side: "north" },
   { x: 18, num: 25, open: true, side: "north" },
   { x: 30, num: 26, open: true, side: "north" },
+  { x: -24, num: 41, open: true, side: "south" },
   { x: -12, num: 43, open: true, side: "south" },
   { x: 0, num: 45, open: true, side: "south" },
   { x: 12, num: 47, open: true, side: "south" },
+  { x: 24, num: 49, open: true, side: "south" },
 ];
 /** Wall z for a door; outward direction (+1 south, -1 north). */
 export const doorWallZ = (d: DoorDef) =>
@@ -45,6 +50,13 @@ export const doorTrailerZ = (d: DoorDef, out: number) =>
   doorWallZ(d) + doorDir(d) * out;
 export const doorHallZ = (d: DoorDef, into: number) =>
   doorWallZ(d) - doorDir(d) * into;
+/** A player's own drop-off area: the painted staging box on the dock
+ *  floor right in front of their outbound door, clear of the
+ *  pedestrian walkway. Freight for that door gets set down here
+ *  (e.g. while its owner builds the deck) instead of in the aisle. */
+export const dropZoneFor = (d: DoorDef) => ({
+  x: d.x, z: doorHallZ(d, 4.6), halfW: 2.3, halfD: 2.05,
+});
 export const TRAP_DOOR = 23;
 export const INBOUND_DOORS = [21, 25]; // spotted loaded; unload + sort
 export const SCANNER = { x: 0, z: 6 };
@@ -76,6 +88,9 @@ export const SITE = {
 // smoke spot on a regular cycle.
 export const DOCK_STAND = { x: 0, z: -9, platformY: 0.18 };
 export const CHANTELLE_HOME = { x: 0, z: -9.55 };
+/** Boombox on a crate at the stand's east end — the positional
+ *  source the live dock radio plays from. */
+export const BOOMBOX_POS = { x: 1.38, y: 0.85, z: -9.92 };
 export const SMOKE_SPOT = { x: -46.5, z: 4.6 };
 export const CHANTELLE_PATH: Array<[number, number]> = [
   [0, -9.55], [1.9, -7.2], [-2.5, -4.5], [-9, -1], [-18, 1.5],
@@ -128,6 +143,15 @@ export interface DoorRig {
   boardStack: { x: number; z: number }; // where loose deck boards are stacked
   barRack: { x: number; z: number }; // rack of spare decking bars by the door
   interiorLight: THREE.PointLight;
+  // party mode: the hostler fills human doors — trailerGroup hides
+  // and chainGroup shows while a door waits for its trailer
+  trailerGroup: THREE.Group;
+  chainGroup: THREE.Group;
+  // building roll-up shutter (David): rolls up when a trailer is
+  // spotted and open, down when empty/full/no trailer
+  shutter: THREE.Group;
+  shutterPanel: THREE.Mesh;
+  shutterRoll: THREE.Mesh;
 }
 export interface WarehouseRig {
   group: THREE.Group;
@@ -137,6 +161,19 @@ export interface WarehouseRig {
   scannerLasers: THREE.Group;
   scannerScreen: THREE.Mesh;
   officeDoors: THREE.Group[]; // swinging office doors (dock + parking)
+  // high-bay dock lights: bulb + light cone per fixture, real point
+  // lights on a subset. Engine warms them normally and runs them
+  // as party lights when funky tunes play on the dock radio.
+  dockLights: Array<{
+    bulb: THREE.MeshStandardMaterial;
+    cone: THREE.MeshBasicMaterial;
+    light: THREE.PointLight | null;
+    phase: number;
+    meshes: THREE.Object3D[];
+  }>;
+  // boombox display on Chantelle's center dock stand: redraws the
+  // little LCD when the live radio station changes
+  setRadioDisplay: (genre: string, station: string) => void;
 }
 
 function concreteFloor(): THREE.CanvasTexture {
@@ -208,7 +245,43 @@ function corrugated(base: string, stripe: string): THREE.CanvasTexture {
       g.fillStyle = `rgba(40,38,36,${rnd() * 0.16})`;
       g.fillRect(rnd() * w, h - rnd() * 130, rr(2, 9), rr(2, 5));
     }
-  }, [16, 1]);
+  });
+}
+
+// World-scale corrugated wall material: one texture tile covers
+// 3m of width x texH of height, offset so the painted stripe sits
+// at the same height on every segment. (One shared repeat for all
+// wall boxes made rib density/stripe height jump per segment.)
+const corrugatedCache = new Map<string, THREE.CanvasTexture>();
+const wallMatCache = new Map<string, THREE.MeshStandardMaterial>();
+function wallMaterial(
+  base: string, stripe: string, faceW: number, h: number,
+  yBottom: number, texH = 9,
+): THREE.MeshStandardMaterial {
+  const key = `${base}|${stripe}|${faceW.toFixed(2)}|${h.toFixed(2)}|${yBottom.toFixed(2)}|${texH}`;
+  const cached = wallMatCache.get(key);
+  if (cached) return cached;
+  const srcKey = `${base}|${stripe}`;
+  let src = corrugatedCache.get(srcKey);
+  if (!src) { src = corrugated(base, stripe); corrugatedCache.set(srcKey, src); }
+  const tex = src.clone();
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(faceW / 3, h / texH);
+  tex.offset.set(0, yBottom / texH);
+  tex.needsUpdate = true;
+  const m = new THREE.MeshStandardMaterial({
+    map: tex, roughness: 0.7, metalness: 0.35,
+  });
+  wallMatCache.set(key, m);
+  return m;
+}
+function wallBox(
+  w: number, h: number, d: number, base: string, stripe: string,
+  x: number, y: number, z: number,
+): THREE.Mesh {
+  return box(w, h, d,
+    wallMaterial(base, stripe, Math.max(w, d), h, y - h / 2), x, y, z);
 }
 
 const rollupCache = new Map<number, THREE.CanvasTexture>();
@@ -326,7 +399,9 @@ function bollard(group: THREE.Group, x: number, z: number) {
  * keyboard / paperwork / radio, chair, railings and a marked
  * pedestrian-safe zone. Solid to trucks via the collider list.
  */
-function buildDockStand(group: THREE.Group, colliders: Collider[]) {
+function buildDockStand(
+  group: THREE.Group, colliders: Collider[],
+): (genre: string, station: string) => void {
   const { x: cx, z: cz, platformY } = DOCK_STAND;
   const stand = new THREE.Group();
   stand.position.set(cx, 0, cz);
@@ -404,8 +479,8 @@ function buildDockStand(group: THREE.Group, colliders: Collider[]) {
     g.fillText("FREIGHTLIFE — DOOR BOARD", 18, 37);
     const rows: Array<[string, string, string]> = [
       ["DOOR 21", "INBOUND", "#ff6200"], ["DOOR 23", "TRAP", "#ffb020"],
-      ["DOOR 25", "INBOUND", "#ff6200"], ["DOOR 43", "LOADING", "#37e08b"],
-      ["DOOR 45", "LOADING", "#37e08b"], ["DOOR 47", "LOADING", "#37e08b"],
+      ["DOOR 25", "INBOUND", "#ff6200"], ["DOOR 41", "LOADING", "#37e08b"],
+      ["DOOR 45", "LOADING", "#37e08b"], ["DOOR 49", "LOADING", "#37e08b"],
     ];
     rows.forEach(([door, state, color], i) => {
       const y = 92 + i * 37;
@@ -503,10 +578,122 @@ function buildDockStand(group: THREE.Group, colliders: Collider[]) {
   board.position.set(-1.72, platformY + 0.85, -0.2);
   board.rotation.y = Math.PI / 2;
   stand.add(board);
+  // ---- dock radio: boombox on a crate at the stand's east end,
+  // speakers out over the dock. This is the live-radio source for
+  // the whole floor — walk up on foot to switch Rap/Rock/Country.
+  const crate = new THREE.Group();
+  crate.position.set(1.38, platformY, -0.92);
+  crate.rotation.y = -0.35;
+  const crateMat = woodMaterial(0x9a7a4e);
+  crate.add(rbox(0.74, 0.42, 0.42, crateMat, 0, 0.21, 0, 0.02));
+  for (const sy of [0.08, 0.21, 0.34]) {
+    crate.add(box(0.76, 0.045, 0.44, MAT.woodDark, 0, sy, 0));
+  }
+  for (const sx of [-0.34, 0.34]) {
+    crate.add(box(0.05, 0.42, 0.44, MAT.woodDark, sx, 0.21, 0));
+  }
+  stand.add(crate);
+  const boom = new THREE.Group();
+  boom.position.set(1.38, platformY + 0.42, -0.92);
+  boom.rotation.y = -0.35;
+  const boomMat = mat(0x23262b, 0.55, 0.25);
+  boom.add(rbox(0.68, 0.36, 0.24, boomMat, 0, 0.18, 0, 0.035));
+  boom.add(rbox(0.7, 0.05, 0.26, mat(0xff6200, 0.5), 0, 0.025, 0, 0.015));
+  // speakers: woofer cones + rings + tweeters, facing +Z out to the dock
+  for (const s of [-1, 1]) {
+    const ring = new THREE.Mesh(
+      new THREE.TorusGeometry(0.105, 0.016, 8, 28), MAT.chrome);
+    ring.position.set(s * 0.21, 0.16, 0.125);
+    boom.add(ring);
+    const cone = cyl(0.045, 0.1, 0.05, mat(0x343945, 0.85), s * 0.21, 0.16, 0.11, 24);
+    cone.rotation.x = Math.PI / 2;
+    boom.add(cone);
+    boom.add(ball(0.04, mat(0x17181a, 0.7), s * 0.21, 0.16, 0.135, 1, 1, 0.55));
+    const tweet = cyl(0.032, 0.032, 0.03, mat(0x343945, 0.7), s * 0.21, 0.315, 0.12, 16);
+    tweet.rotation.x = Math.PI / 2;
+    boom.add(tweet);
+    boom.add(ball(0.016, MAT.chrome, s * 0.21, 0.315, 0.138, 1, 1, 0.6));
+    // tuning / volume knobs on the top face
+    boom.add(cyl(0.032, 0.036, 0.035, MAT.chrome, s * 0.24, 0.375, 0.02, 14));
+  }
+  // LCD station display (redrawn live when the station changes)
+  const lcdCanvas = document.createElement("canvas");
+  lcdCanvas.width = 512;
+  lcdCanvas.height = 144;
+  const lcdTex = new THREE.CanvasTexture(lcdCanvas);
+  lcdTex.colorSpace = THREE.SRGBColorSpace;
+  const drawLcd = (genre: string, station: string) => {
+    const g = lcdCanvas.getContext("2d");
+    if (!g) return;
+    g.fillStyle = "#0a1a12";
+    g.fillRect(0, 0, 512, 144);
+    g.strokeStyle = "#1e5c3a";
+    g.lineWidth = 6;
+    g.strokeRect(4, 4, 504, 136);
+    g.textAlign = "center";
+    if (!station) {
+      g.fillStyle = "#3f7a58";
+      g.font = "900 54px Arial";
+      g.fillText("RADIO OFF", 256, 92);
+    } else {
+      g.fillStyle = "#ff3b30";
+      g.beginPath();
+      g.arc(52, 40, 13, 0, Math.PI * 2);
+      g.fill();
+      g.fillStyle = "#7dffb0";
+      g.font = "900 40px Arial";
+      g.fillText(`${genre.toUpperCase()} · LIVE`, 276, 56);
+      g.fillStyle = "#d8ffe4";
+      let size = 44;
+      g.font = `800 ${size}px Arial`;
+      while (g.measureText(station).width > 470 && size > 22) {
+        size -= 2;
+        g.font = `800 ${size}px Arial`;
+      }
+      g.fillText(station, 256, 116);
+    }
+    lcdTex.needsUpdate = true;
+  };
+  drawLcd("", "");
+  const lcd = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.3, 0.084),
+    new THREE.MeshStandardMaterial({
+      map: lcdTex, emissive: 0xffffff, emissiveMap: lcdTex,
+      emissiveIntensity: 0.85, roughness: 0.35,
+    }),
+  );
+  lcd.position.set(0, 0.285, 0.123);
+  boom.add(lcd);
+  boom.add(rbox(0.33, 0.11, 0.015, MAT.blackPlastic, 0, 0.285, 0.109, 0.008));
+  // preset buttons under the display + carry handle + whip antenna
+  const btnColors = [0xff6200, 0x4d148c, 0xf5c518, 0x2ecc71];
+  btnColors.forEach((c, i) => {
+    boom.add(rbox(0.055, 0.028, 0.02, mat(c, 0.5),
+      -0.105 + i * 0.07, 0.205, 0.125, 0.006));
+  });
+  boom.add(rodBetween(
+    new THREE.Vector3(-0.26, 0.36, -0.02),
+    new THREE.Vector3(-0.26, 0.47, -0.02), 0.014, MAT.darkSteel,
+  ));
+  boom.add(rodBetween(
+    new THREE.Vector3(0.26, 0.36, -0.02),
+    new THREE.Vector3(0.26, 0.47, -0.02), 0.014, MAT.darkSteel,
+  ));
+  boom.add(rodBetween(
+    new THREE.Vector3(-0.26, 0.47, -0.02),
+    new THREE.Vector3(0.26, 0.47, -0.02), 0.016, MAT.darkSteel,
+  ));
+  boom.add(rodBetween(
+    new THREE.Vector3(0.3, 0.34, -0.08),
+    new THREE.Vector3(0.52, 1.05, -0.2), 0.006, MAT.chrome, 0.003,
+  ));
+  boom.add(ball(0.014, MAT.redLamp, 0.52, 1.05, -0.2));
+  stand.add(boom);
   group.add(stand);
   colliders.push({
-    minX: cx - 1.9, maxX: cx + 1.9, minZ: cz - 1.5, maxZ: cz + 1.5,
+    minX: cx - 1.75, maxX: cx + 1.75, minZ: cz - 1.15, maxZ: cz + 1.15,
   });
+  return drawLcd;
 }
 
 export function buildWarehouse(): WarehouseRig {
@@ -526,12 +713,6 @@ export function buildWarehouse(): WarehouseRig {
   group.add(floor);
 
   // ---- walls
-  const northWallMat = new THREE.MeshStandardMaterial({
-    map: corrugated("#b9bcc0", "#4d148c"), roughness: 0.7, metalness: 0.35,
-  });
-  const southWallMat = new THREE.MeshStandardMaterial({
-    map: corrugated("#b4b7bb", "#ff6200"), roughness: 0.7, metalness: 0.35,
-  });
   // north wall segments between door openings (3.0m wide each)
   const openings = DOORS.filter((d) => d.side === "north").map((d) => [d.x - 1.75, d.x + 1.75] as const).sort((a, b) => a[0] - b[0]);
   let cursor = -HALL.halfW;
@@ -543,13 +724,16 @@ export function buildWarehouse(): WarehouseRig {
   if (cursor < HALL.halfW) segments.push([cursor, HALL.halfW]);
   for (const [a, b] of segments) {
     const w = b - a;
-    const seg = box(w, HALL.height, 0.3, northWallMat, (a + b) / 2, HALL.height / 2, HALL.north);
+    const seg = wallBox(w, HALL.height, 0.3, "#b9bcc0", "#4d148c", (a + b) / 2, HALL.height / 2, HALL.north);
     group.add(seg);
     colliders.push({ minX: a, maxX: b, minZ: HALL.north - 0.4, maxZ: HALL.north + 0.4 });
   }
-  // header above doors
-  group.add(box(HALL.halfW * 2, HALL.height - 4.1, 0.3, northWallMat,
-    0, 4.1 + (HALL.height - 4.1) / 2, HALL.north));
+  // headers above door openings only — a full-width header band
+  // overlapped the wall segments coplanar and z-fought/shimmered
+  for (const [a, b] of openings) {
+    group.add(wallBox(b - a, HALL.height - 4.1, 0.3, "#b9bcc0", "#4d148c",
+      (a + b) / 2, 4.1 + (HALL.height - 4.1) / 2, HALL.north));
+  }
   // south + side walls (west wall has the ramp doorway cut into it).
   // The walk-in office sits against the southwest stretch of the south
   // wall (its own north wall has the door + dock windows); the hall
@@ -567,24 +751,26 @@ export function buildWarehouse(): WarehouseRig {
   if (sCursor < HALL.halfW) sSegments.push([sCursor, HALL.halfW]);
   for (const [a, b] of sSegments) {
     const w = b - a;
-    group.add(box(w, HALL.height, 0.3, southWallMat,
+    group.add(wallBox(w, HALL.height, 0.3, "#b4b7bb", "#ff6200",
       (a + b) / 2, HALL.height / 2, HALL.south));
     colliders.push({ minX: a, maxX: b, minZ: HALL.south - 0.4, maxZ: HALL.south + 0.4 });
   }
-  group.add(box(70, HALL.height - 4.1, 0.3, southWallMat,
-    7, 4.1 + (HALL.height - 4.1) / 2, HALL.south));
-  group.add(box(14, HALL.height - 3.6, 0.3, southWallMat,
+  for (const [a, b] of southOpenings) {
+    group.add(wallBox(b - a, HALL.height - 4.1, 0.3, "#b4b7bb", "#ff6200",
+      (a + b) / 2, 4.1 + (HALL.height - 4.1) / 2, HALL.south));
+  }
+  group.add(wallBox(14, HALL.height - 3.6, 0.3, "#b4b7bb", "#ff6200",
     -35, 3.6 + (HALL.height - 3.6) / 2, HALL.south));
-  group.add(box(0.3, HALL.height, 52, southWallMat, HALL.halfW, HALL.height / 2, 0));
+  group.add(wallBox(0.3, HALL.height, 52, "#b4b7bb", "#ff6200", HALL.halfW, HALL.height / 2, 0));
   const rampOpeningH = 4.4;
   const westSegs: Array<[number, number]> = [
     [-26, RAMP.zMin], [RAMP.zMax, 26],
   ];
   for (const [a, b] of westSegs) {
-    group.add(box(0.3, HALL.height, b - a, southWallMat,
+    group.add(wallBox(0.3, HALL.height, b - a, "#b4b7bb", "#ff6200",
       -HALL.halfW, HALL.height / 2, (a + b) / 2));
   }
-  group.add(box(0.3, HALL.height - rampOpeningH, RAMP.zMax - RAMP.zMin, southWallMat,
+  group.add(wallBox(0.3, HALL.height - rampOpeningH, RAMP.zMax - RAMP.zMin, "#b4b7bb", "#ff6200",
     -HALL.halfW, rampOpeningH + (HALL.height - rampOpeningH) / 2,
     (RAMP.zMin + RAMP.zMax) / 2));
   // rolled-up overhead door above the ramp opening + frame
@@ -595,7 +781,7 @@ export function buildWarehouse(): WarehouseRig {
     group.add(box(0.4, rampOpeningH, 0.4, MAT.darkSteel, -HALL.halfW, rampOpeningH / 2, zz));
     bollard(group, -HALL.halfW + 0.9, zz + (zz === RAMP.zMin ? 0.7 : -0.7));
   }
-  const rampSign = sign(["CUSTOMER PICKUP", "RAMP — SLOW"], "#4d148c", "#ffffff", 4.6, 1.0, "#ff6200");
+  const rampSign = sign(["CUSTOMER PICKUP", "REVERSE DOWN — LOAD UPHILL"], "#4d148c", "#ffffff", 5.2, 1.0, "#ff6200");
   rampSign.position.set(-HALL.halfW + 0.3, rampOpeningH + 0.85, (RAMP.zMin + RAMP.zMax) / 2);
   rampSign.rotation.y = Math.PI / 2;
   group.add(rampSign);
@@ -758,16 +944,43 @@ export function buildWarehouse(): WarehouseRig {
       group.add(diag);
     }
   }
-  const lampMat = new THREE.MeshStandardMaterial({
-    color: 0xfff6dd, emissive: 0xffedb8, emissiveIntensity: 2.6, roughness: 0.3,
-  });
+  const dockLights: WarehouseRig["dockLights"] = [];
+  let lampIdx = 0;
   for (let x = -36; x <= 36; x += 12) {
     for (const z of [-16, 0, 16]) {
       group.add(cyl(0.03, 0.03, 1.1, MAT.darkSteel, x, 8.0, z, 8));
       group.add(cyl(0.34, 0.46, 0.3, MAT.steel, x, 7.4, z, 20));
-      const bulb = cyl(0.3, 0.3, 0.05, lampMat, x, 7.24, z, 20);
+      const bulbMat = new THREE.MeshStandardMaterial({
+        color: 0xfff6dd, emissive: 0xffedb8,
+        emissiveIntensity: 2.6, roughness: 0.3,
+      });
+      const bulb = cyl(0.3, 0.3, 0.05, bulbMat, x, 7.24, z, 20);
       bulb.castShadow = false;
       group.add(bulb);
+      // fake volumetric cone: pools of dock light you can see
+      const coneMat = new THREE.MeshBasicMaterial({
+        color: 0xffe6bb, transparent: true, opacity: 0.045,
+        blending: THREE.AdditiveBlending, depthWrite: false,
+        side: THREE.DoubleSide,
+      });
+      const cone = new THREE.Mesh(
+        new THREE.ConeGeometry(3.4, 7.1, 24, 1, true), coneMat);
+      cone.position.set(x, 3.65, z);
+      cone.castShadow = false;
+      cone.receiveShadow = false;
+      group.add(cone);
+      // real light on a subset (perf): warm pools over the dock
+      let light: THREE.PointLight | null = null;
+      if ((x === -24 || x === 0 || x === 24) && z !== 0) {
+        light = new THREE.PointLight(0xffe6bb, 55, 36, 1.8);
+        light.position.set(x, 6.9, z);
+        group.add(light);
+      }
+      dockLights.push({
+        bulb: bulbMat, cone: coneMat, light, phase: lampIdx * 0.37,
+        meshes: [bulb, cone],
+      });
+      lampIdx += 1;
     }
   }
   for (const fx of [-24, 0, 24]) {
@@ -855,23 +1068,24 @@ export function buildWarehouse(): WarehouseRig {
       group.add(box(0.34, 0.55, 0.24, MAT.rubber, def.x + s * 1.35, 0.35, (wz + dir * 0.28)));
       bollard(group, def.x + s * 2.15, (wz - dir * 1.15));
     }
-    const numSign = sign([`DOOR ${def.num}`], "#4d148c", "#ffffff", 3.6, 1.0, "#ff6200");
-    numSign.position.set(def.x, 4.78, (wz - dir * 0.34));
-    numSign.rotation.y = faceRot;
-    group.add(numSign);
-    // role signs for every door — assignments are randomized each
-    // shift, engine toggles which sign shows
-    const inSign = sign(["INBOUND", "UNLOAD + SORT"], "#ff6200", "#ffffff", 4.4, 1.05);
-    inSign.position.set(def.x, 5.55, (wz - dir * 0.34));
+    // ONE sign per door: number + role together (David: signs
+    // are cluttered — no stacked number sign under a role sign).
+    // Assignments are randomized each shift; engine toggles which
+    // sign shows. Closed doors show no sign (number is painted
+    // on the shutter).
+    const inSign = sign([`DOOR ${def.num}`, "INBOUND — UNLOAD + SORT"],
+      "#ff6200", "#ffffff", 4.2, 1.15);
+    inSign.position.set(def.x, 5.3, (wz - dir * 0.34));
     inSign.rotation.y = faceRot;
     group.add(inSign);
-    const outSign = sign(["OUTBOUND", "LOAD HERE"], "#23262b", "#ffb020", 4.4, 1.05);
-    outSign.position.set(def.x, 5.5, (wz - dir * 0.34));
+    const outSign = sign([`DOOR ${def.num}`, "OUTBOUND — LOAD HERE"],
+      "#23262b", "#ffb020", 4.2, 1.15);
+    outSign.position.set(def.x, 5.3, (wz - dir * 0.34));
     outSign.rotation.y = faceRot;
     group.add(outSign);
-    const trapSign = sign(["TRAP TRAILER", "LOCAL P&D — UNLOAD + SORT"],
-      "#7a1fa2", "#ffffff", 4.4, 1.05);
-    trapSign.position.set(def.x, 5.55, (wz - dir * 0.34));
+    const trapSign = sign([`DOOR ${def.num}`, "TRAP — LOCAL P&D"],
+      "#7a1fa2", "#ffffff", 4.2, 1.15);
+    trapSign.position.set(def.x, 5.3, (wz - dir * 0.34));
     trapSign.rotation.y = faceRot;
     group.add(trapSign);
     const roleSigns = { inbound: inSign, outbound: outSign, trap: trapSign };
@@ -1055,30 +1269,83 @@ export function buildWarehouse(): WarehouseRig {
     interiorLight.position.set(def.x, 2.55, (wz + dir * 5));
     group.add(interiorLight);
 
+    // building roll-up door: slatted shutter in side tracks with a
+    // coil roll over the opening. Engine animates it up/down.
+    const shutter = new THREE.Group();
+    shutter.position.set(def.x, 0, wz + dir * 0.04);
+    const shutterPanel = new THREE.Mesh(
+      new THREE.BoxGeometry(3.5, 3.35, 0.09),
+      new THREE.MeshStandardMaterial({
+        map: rollupDoorTex(def.num), roughness: 0.55, metalness: 0.45,
+      }),
+    );
+    shutterPanel.position.y = 1.675;
+    shutterPanel.castShadow = false;
+    shutterPanel.receiveShadow = true;
+    shutter.add(shutterPanel);
+    const shutterBottom = box(3.54, 0.14, 0.13, MAT.darkSteel, 0, -1.62, 0);
+    shutterPanel.add(shutterBottom);
+    const shutterRoll = cyl(0.17, 0.17, 3.5, MAT.steel, 0, 3.52, 0, 16);
+    shutterRoll.rotation.z = Math.PI / 2;
+    shutter.add(shutterRoll);
+    for (const sx of [-1, 1]) {
+      shutter.add(box(0.12, 3.5, 0.14, MAT.darkSteel, sx * 1.72, 1.75, 0));
+      shutter.add(box(0.05, 3.5, 0.05, MAT.steel, sx * 1.64, 1.75, -dir * 0.05));
+    }
+    group.add(shutter);
+
     if (!def.open) {
-      const door = new THREE.Mesh(
-        new THREE.BoxGeometry(3.5, 4.0, 0.1),
-        new THREE.MeshStandardMaterial({ map: rollupDoorTex(def.num), roughness: 0.6, metalness: 0.4 }),
-      );
-      door.position.set(def.x, 2.0, wz);
-      door.receiveShadow = true;
-      group.add(door);
+      // no trailer: building shutter stays DOWN (animated by engine)
+      for (const s of [-1, 1]) {
+        group.add(box(0.12, 3.4, 0.12, MAT.darkSteel,
+          def.x + s * 1.68, 1.7, wz));
+      }
+      // sagging safety chain + sign explains why you can't drive out
+      for (let i = 0; i <= 10; i++) {
+        const fx = -1.6 + i * 0.32;
+        const sag = 1.02 - Math.sin((i / 10) * Math.PI) * 0.16;
+        group.add(ball(0.035, MAT.yellowPaint, def.x + fx, sag, wz));
+      }
+      const chainSign = sign(["NO TRAILER"], "#17181a", "#f5c518", 1.1, 0.34);
+      chainSign.position.set(def.x, 1.35, wz - dir * 0.06);
+      chainSign.rotation.y = faceRot;
+      group.add(chainSign);
       colliders.push({
         minX: def.x - 1.55, maxX: def.x + 1.55,
         minZ: wz - 0.4, maxZ: wz + 0.4,
       });
-      doors.push({ def, roleSigns, lockLight, chocks, deckBars, deckBoard, boardStack, barRack, interiorLight });
+      doors.push({
+        def, roleSigns, lockLight, chocks, deckBars, deckBoard,
+        boardStack, barRack, interiorLight,
+        trailerGroup: new THREE.Group(), chainGroup: new THREE.Group(),
+        shutter, shutterPanel, shutterRoll,
+      });
       continue;
     }
 
-    // ---- open trailer: interior box extending north
+    // ---- open trailer: interior box extending north (grouped so
+    // party mode can hide it until the hostler spots a trailer)
+    const trailerGroup = new THREE.Group();
+    group.add(trailerGroup);
+    const chainGroup = new THREE.Group();
+    chainGroup.visible = false;
+    for (let i = 0; i <= 10; i++) {
+      const fx = -1.6 + i * 0.32;
+      const sag = 1.02 - Math.sin((i / 10) * Math.PI) * 0.16;
+      chainGroup.add(ball(0.035, MAT.yellowPaint, def.x + fx, sag, wz));
+    }
+    const waitSign = sign(["NO TRAILER", "HOSTLER SPOTS IT"], "#17181a", "#f5c518", 1.5, 0.5);
+    waitSign.position.set(def.x, 1.5, wz - dir * 0.06);
+    waitSign.rotation.y = faceRot;
+    chainGroup.add(waitSign);
+    group.add(chainGroup);
     const tz = wz + dir * (TRAILER.depth / 2);
     const tFloor = box(TRAILER.width, 0.09, TRAILER.depth, trailerFloorMat, def.x, 0.045, tz);
-    group.add(tFloor);
+    trailerGroup.add(tFloor);
     for (const s of [-1, 1]) {
       const wall = box(0.06, TRAILER.height, TRAILER.depth, trailerInner,
         def.x + s * (TRAILER.width / 2), TRAILER.height / 2 + 0.09, tz);
-      group.add(wall);
+      trailerGroup.add(wall);
       // exterior skin with livery (seen at glancing angles)
       const skin = new THREE.Mesh(
         new THREE.PlaneGeometry(TRAILER.depth, TRAILER.height),
@@ -1086,69 +1353,78 @@ export function buildWarehouse(): WarehouseRig {
       );
       skin.position.set(def.x + s * (TRAILER.width / 2 + 0.05), TRAILER.height / 2 + 0.09, tz);
       skin.rotation.y = s * Math.PI / 2;
-      group.add(skin);
+      trailerGroup.add(skin);
       // slotted E-track rails: decking bars clip into these posts
       for (const off of RAIL_ZOFF) {
         const post = box(0.09, TRAILER.height - 0.1, 0.16, etrackMat,
           def.x + s * (TRAILER.width / 2 - 0.07), TRAILER.height / 2 + 0.04,
           (wz + dir * off));
-        group.add(post);
+        trailerGroup.add(post);
         for (const h of DECK_SLOTS) {
-          group.add(box(0.06, 0.07, 0.2, MAT.darkSteel,
+          trailerGroup.add(box(0.06, 0.07, 0.2, MAT.darkSteel,
             def.x + s * (TRAILER.width / 2 - 0.13), h, (wz + dir * off)));
         }
       }
-      group.add(box(0.05, 0.14, TRAILER.depth - 1.2, MAT.steel,
+      trailerGroup.add(box(0.05, 0.14, TRAILER.depth - 1.2, MAT.steel,
         def.x + s * (TRAILER.width / 2 - 0.05), 2.35, tz));
       // scuff liner
-      group.add(box(0.04, 0.5, TRAILER.depth, MAT.woodDark,
+      trailerGroup.add(box(0.04, 0.5, TRAILER.depth, MAT.woodDark,
         def.x + s * (TRAILER.width / 2 - 0.04), 0.34, tz));
     }
     const tRoof = box(TRAILER.width + 0.12, 0.07, TRAILER.depth, trailerInner,
       def.x, TRAILER.height + 0.12, tz);
-    group.add(tRoof);
+    trailerGroup.add(tRoof);
     // roof bows, wall ribs between E-track posts, floor wear strips
     for (let i = 0; i < 9; i++) {
       const bz = wz + dir * (1.2 + i * 1.75);
-      group.add(box(TRAILER.width - 0.1, 0.09, 0.09, MAT.steel,
+      trailerGroup.add(box(TRAILER.width - 0.1, 0.09, 0.09, MAT.steel,
         def.x, TRAILER.height - 0.02, bz));
       for (const s of [-1, 1]) {
-        group.add(box(0.045, TRAILER.height - 0.15, 0.07, MAT.steel,
+        trailerGroup.add(box(0.045, TRAILER.height - 0.15, 0.07, MAT.steel,
           def.x + s * (TRAILER.width / 2 - 0.035), TRAILER.height / 2 + 0.06, bz));
       }
     }
     for (const fx of [-0.85, 0, 0.85]) {
-      group.add(box(0.34, 0.015, TRAILER.depth - 0.6, MAT.darkSteel,
+      trailerGroup.add(box(0.34, 0.015, TRAILER.depth - 0.6, MAT.darkSteel,
         def.x + fx, 0.1, tz));
     }
-    // swing doors folded flat against the outside walls: hinges + lock rods
+    // no swing-door panels on the trailer sides (David: removed)
     for (const s of [-1, 1]) {
-      const doorPanel = box(0.05, TRAILER.height - 0.15, 1.5, trailerInner,
-        def.x + s * (TRAILER.width / 2 + 0.14), TRAILER.height / 2 + 0.05, (wz + dir * 0.85));
-      group.add(doorPanel);
-      for (const hy of [0.5, 1.6, 2.7, 3.4]) {
-        group.add(box(0.09, 0.16, 0.07, MAT.darkSteel,
-          def.x + s * (TRAILER.width / 2 + 0.1), hy, (wz + dir * 0.14)));
-      }
-      group.add(cyl(0.022, 0.022, TRAILER.height - 0.4, MAT.chrome,
-        def.x + s * (TRAILER.width / 2 + 0.19), TRAILER.height / 2, (wz + dir * 1.45), 10));
-      group.add(box(0.06, 0.3, 0.05, MAT.darkSteel,
-        def.x + s * (TRAILER.width / 2 + 0.2), 1.25, (wz + dir * 1.45)));
-      // mudflap + reflector + landing gear leg hinted under the nose end
-      group.add(box(0.5, 0.62, 0.04, MAT.rubber,
+      // mudflap + reflector
+      trailerGroup.add(box(0.5, 0.62, 0.04, MAT.rubber,
         def.x + s * 1.05, 0.32, (wz + dir * 3.4)));
-      group.add(box(0.16, 0.08, 0.03, MAT.amberBeacon,
+      // landing gear: housing + leg + foot, down on the apron
+      const gearZ = wz + dir * (TRAILER.depth - 2.4);
+      trailerGroup.add(box(0.2, 0.85, 0.2, MAT.darkSteel,
+        def.x + s * 1.02, -0.18, gearZ));
+      trailerGroup.add(box(0.13, 0.95, 0.13, MAT.steel,
+        def.x + s * 1.02, -0.78, gearZ));
+      trailerGroup.add(box(0.4, 0.07, 0.4, MAT.darkSteel,
+        def.x + s * 1.02, RAMP.yardY + 0.04, gearZ));
+      trailerGroup.add(box(0.07, 0.07, 0.9, MAT.steel,
+        def.x + s * 0.72, -0.35, gearZ - dir * 0.42));
+      trailerGroup.add(box(0.16, 0.08, 0.03, MAT.amberBeacon,
         def.x + s * (TRAILER.width / 2 + 0.06), 0.55, (wz + dir * 0.4)));
     }
+    // gear cross shaft + crank handle on the east leg
+    const gearZ2 = wz + dir * (TRAILER.depth - 2.4);
+    const shaft = cyl(0.03, 0.03, 2.04, MAT.steel, def.x, -0.28, gearZ2, 10);
+    shaft.rotation.z = Math.PI / 2;
+    trailerGroup.add(shaft);
+    const crank = new THREE.Mesh(
+      new THREE.TorusGeometry(0.16, 0.02, 8, 20), MAT.darkSteel);
+    crank.position.set(def.x + 1.3, -0.28, gearZ2);
+    crank.rotation.y = Math.PI / 2;
+    trailerGroup.add(crank);
     const nose = box(TRAILER.width, TRAILER.height, 0.08, trailerInner,
       def.x, TRAILER.height / 2 + 0.09, (wz + dir * TRAILER.depth));
-    group.add(nose);
+    trailerGroup.add(nose);
     // rear frame + lights + mudflaps hint
-    group.add(box(TRAILER.width + 0.16, 0.22, 0.1, MAT.steel, def.x, TRAILER.height + 0.05, (wz + dir * 0.05)));
+    trailerGroup.add(box(TRAILER.width + 0.16, 0.22, 0.1, MAT.steel, def.x, TRAILER.height + 0.05, (wz + dir * 0.05)));
     for (const s of [-1, 1]) {
-      group.add(box(0.14, TRAILER.height, 0.1, MAT.steel,
+      trailerGroup.add(box(0.14, TRAILER.height, 0.1, MAT.steel,
         def.x + s * (TRAILER.width / 2 + 0.04), TRAILER.height / 2, (wz + dir * 0.05)));
-      group.add(box(0.16, 0.16, 0.05, MAT.redLamp, def.x + s * 1.42, 0.42, (wz - dir * 0.02)));
+      trailerGroup.add(box(0.16, 0.16, 0.05, MAT.redLamp, def.x + s * 1.42, 0.42, (wz - dir * 0.02)));
     }
     // decking support bars (hidden until a dockhand installs them):
     // crossbars on the logistic posts, three under the deck-board zone
@@ -1171,8 +1447,12 @@ export function buildWarehouse(): WarehouseRig {
     const strip = box(0.18, 0.04, TRAILER.depth - 1.5, new THREE.MeshStandardMaterial({
       color: 0xfff6dd, emissive: 0xffeec4, emissiveIntensity: 2.4, roughness: 0.4,
     }), def.x, TRAILER.height - 0.06, tz);
-    group.add(strip);
-    doors.push({ def, roleSigns, lockLight, chocks, deckBars, deckBoard, boardStack, barRack, interiorLight });
+    trailerGroup.add(strip);
+    doors.push({
+      def, roleSigns, lockLight, chocks, deckBars, deckBoard,
+      boardStack, barRack, interiorLight, trailerGroup, chainGroup,
+      shutter, shutterPanel, shutterRoll,
+    });
   }
 
   // ---- staging lanes (south-center, open floor) + lane numbers on posts.
@@ -1181,13 +1461,7 @@ export function buildWarehouse(): WarehouseRig {
   for (let i = 0; i < 7; i++) {
     const lx = -28.8 + i * 9.6;
     laneBox(group, lx, 17.6, 8.2, 6.4, 0xf5c518);
-    const laneSign = sign([`LANE ${i + 1}`], "#23262b", "#f5c518", 2.4, 0.7);
-    laneSign.position.set(lx, 3.1, 21.1);
-    laneSign.rotation.y = Math.PI;
-    group.add(laneSign);
-    for (const px of [lx - 0.75, lx + 0.75]) {
-      group.add(cyl(0.035, 0.035, 3.1, MAT.steel, px, 1.55, 21.13, 8));
-    }
+    // no LANE pole signs (David: clutter) — painted boxes only
   }
   // main travel aisle lines
   floorLine(group, 0, 13.6, 80, 0.14, 0xffffff);
@@ -1196,6 +1470,43 @@ export function buildWarehouse(): WarehouseRig {
     const lz = doorHallZ(def, 3.5);
     floorLine(group, def.x - 2.3, lz, 0.12, 6.5, 0xf5c518);
     floorLine(group, def.x + 2.3, lz, 0.12, 6.5, 0xf5c518);
+  }
+  // ---- each outbound door's own drop-off area: a hatched painted
+  // box in front of the trailer with its door number on the floor.
+  // The engine hangs the owner's name over it (YOU / MARCUS / SAM /
+  // a co-op teammate) so everyone can see whose area is whose.
+  for (const def of DOORS) {
+    if (def.side !== "south") continue;
+    const dz = dropZoneFor(def);
+    laneBox(group, dz.x, dz.z, dz.halfW * 2, dz.halfD * 2, 0xff6200);
+    // corner ticks so the box reads at a glance from the aisle
+    for (const sx of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        floorLine(group, dz.x + sx * (dz.halfW - 0.35), dz.z + sz * dz.halfD,
+          0.7, 0.3, 0xff6200);
+        floorLine(group, dz.x + sx * dz.halfW, dz.z + sz * (dz.halfD - 0.35),
+          0.3, 0.7, 0xff6200);
+      }
+    }
+    const label = new THREE.Mesh(
+      new THREE.PlaneGeometry(3.9, 1.05),
+      new THREE.MeshBasicMaterial({
+        map: canvasTex(512, 140, (g, w, h) => {
+          g.clearRect(0, 0, w, h);
+          g.fillStyle = "rgba(255,98,0,0.92)";
+          g.font = "900 64px Arial";
+          g.textAlign = "center";
+          g.textBaseline = "middle";
+          g.fillText(`DROP-OFF ${def.num}`, w / 2, h / 2);
+        }),
+        transparent: true, depthWrite: false,
+      }),
+    );
+    label.rotation.x = -Math.PI / 2;
+    label.rotation.z = Math.PI; // readable driving south toward the door
+    label.position.set(dz.x, 0.02, dz.z + dz.halfD - 0.62);
+    label.renderOrder = 2;
+    group.add(label);
   }
   // pedestrian walkway (green) along south + crosswalk at scanner
   floorLine(group, 0, 24.6, 82, 1.7, 0x1e6b46);
@@ -1219,10 +1530,8 @@ export function buildWarehouse(): WarehouseRig {
   hzSign.position.set(HAZMAT_PAD.x, 2.4, HAZMAT_PAD.z + 3.3);
   group.add(hzSign);
   group.add(cyl(0.04, 0.04, 2.2, MAT.steel, HAZMAT_PAD.x, 1.1, HAZMAT_PAD.z + 3.32, 8));
-  colliders.push({
-    minX: HAZMAT_PAD.x - 2.9, maxX: HAZMAT_PAD.x + 2.9,
-    minZ: HAZMAT_PAD.z - 2.9, maxZ: HAZMAT_PAD.z + 2.9,
-  });
+  // no collider on the pad itself: the berm is ankle-high and you
+  // have to drive onto it to set leaking hazmat down
   const rwSign = sign(["REWORK", "OVERWEIGHT"], "#c0272d", "#ffffff", 2.6, 1.1);
   rwSign.position.set(REWORK.x, 2.6, REWORK.z + 3.4);
   rwSign.rotation.y = Math.PI;
@@ -1350,23 +1659,9 @@ export function buildWarehouse(): WarehouseRig {
   const safety1 = sign(["SAFETY FIRST", "SEATBELT ON"], "#f5c518", "#17181a", 3.4, 1.5);
   safety1.position.set(-12, 5.1, HALL.north + 0.34);
   group.add(safety1);
-  const safety2 = sign(["SPEED LIMIT", "8 MPH"], "#ffffff", "#c0272d", 2.2, 1.4);
-  safety2.position.set(12, 5.1, HALL.north + 0.34);
-  group.add(safety2);
-  const safety3 = sign(["HONK AT", "CROSSWALKS"], "#23262b", "#ffffff", 2.6, 1.3, "#f5c518");
-  safety3.position.set(-8, 2.9, 14.3);
-  safety3.rotation.y = Math.PI;
-  group.add(safety3);
-  group.add(cyl(0.04, 0.04, 2.9, MAT.steel, -8, 1.45, 14.34, 8));
-  colliders.push({ minX: -8.25, maxX: -7.75, minZ: 14.1, maxZ: 14.6 });
-  const safety4 = sign(["NO RIDERS", "FORKS DOWN WHEN PARKED"], "#c0272d", "#ffffff", 3.6, 1.4);
-  safety4.position.set(21, 5.0, HALL.south - 0.34);
-  safety4.rotation.y = Math.PI;
-  group.add(safety4);
-  const banner = sign(["FREIGHTLIFE  •  DG-SCRIPTS"], "#4d148c", "#ffffff", 12, 1.5, "#ff6200");
-  banner.position.set(0, 5.45, HALL.south - 0.34);
-  banner.rotation.y = Math.PI;
-  group.add(banner);
+  // No SPEED LIMIT sign: the lift is governed at 8 mph (David).
+  // south wall stays clean: door signs only (David: cluttered).
+  // The FREIGHTLIFE banner + NO RIDERS sign overlapped them.
 
   // pallet stacks, stretch wrapper, cones, barrels
   for (const [px, pz] of [[-24, -21], [24, -21], [12, -21], [-36, -21], [39.5, -8], [39.5, 6]] as const) {
@@ -1432,8 +1727,8 @@ export function buildWarehouse(): WarehouseRig {
   extSign.rotation.y = Math.PI;
   group.add(extSign);
 
-  // Chantelle's center dock stand
-  buildDockStand(group, colliders);
+  // Chantelle's center dock stand (+ its boombox radio display)
+  const setRadioDisplay = buildDockStand(group, colliders);
 
   // The rest of the terminal from David's satellite reference: long
   // building east, door rows + trailers both sides, yard, trailer
@@ -1446,6 +1741,7 @@ export function buildWarehouse(): WarehouseRig {
   // chocks, lock lights — keep their own meshes.
   const animated = new Set<THREE.Object3D>([
     ...fans, scannerLasers, scannerScreen, ...officeDoors,
+    ...dockLights.flatMap((d) => d.meshes),
   ]);
   for (const d of doors) {
     animated.add(d.deckBars);
@@ -1455,7 +1751,10 @@ export function buildWarehouse(): WarehouseRig {
   }
   mergeStaticMeshes(group, animated, false, 24);
 
-  return { group, doors, colliders, fans, scannerLasers, scannerScreen, officeDoors };
+  return {
+    group, doors, colliders, fans, scannerLasers, scannerScreen,
+    officeDoors, dockLights, setRadioDisplay,
+  };
 }
 
 // ------------------------------------------------------------- people rigs
@@ -1467,6 +1766,7 @@ export interface PersonRig {
   armR: THREE.Group;
   head: THREE.Group;
   torso: THREE.Group;
+  beerCan?: THREE.Group; // Bryant's can — engine keeps it upright
 }
 
 export interface PersonOptions extends CharacterLook {
@@ -1510,13 +1810,17 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     torsoIn.add(ball(0.25, shirtMat, 0, 0.98, -0.14, 1.22, 1.08, 0.88));
   }
   if (opts.female) {
-    torsoIn.add(ball(0.19, shirtMat, 0, 1.24, -0.1, 1.05, 0.85, 0.72));
+    // two bumps, not one (David)
+    for (const sx of [-1, 1]) {
+      torsoIn.add(ball(0.115, shirtMat, sx * 0.098, 1.24, -0.13,
+        0.92, 0.95, 0.85));
+    }
     torsoIn.add(rbox(torsoW * 0.82, 0.2, torsoD * 0.9, shirtMat, 0, 0.92, 0, 0.07));
   }
-  if (opts.hoodie) {
-    // Bryant's worn hoodie under the vest: hood lump, kangaroo pocket,
-    // drawstrings, frayed hem
-    const hoodieMat = mat(0x4a4238, 0.98);
+  if (opts.hoodie || opts.supreme) {
+    // Bryant's worn hoodie / Brock's Supreme sweatshirt under the
+    // vest: hood lump, kangaroo pocket, drawstrings, frayed hem
+    const hoodieMat = opts.supreme ? shirtMat : mat(0x4a4238, 0.98);
     torsoIn.add(ball(0.17, hoodieMat, 0, 1.42, 0.16, 1.15, 0.8, 0.75));
     torsoIn.add(rbox(torsoW * 0.72, 0.2, 0.05, hoodieMat, 0, 0.94, -torsoD / 2 - 0.02, 0.02));
     for (const s of [-1, 1]) {
@@ -1528,41 +1832,91 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     }
     torsoIn.add(box(torsoW + 0.03, 0.07, torsoD + 0.04, hoodieMat, 0, 0.84, 0));
   }
-  // hi-vis vest sized to the body: heavy builds get a deeper front
-  // that wraps the belly (no clipping through, no floating shell),
-  // side wraps reach front-to-back, bands follow the same outline
-  const belly = heavy ? 0.145 : 0; // extra front depth over the belly
-  const vestFrontZ = -torsoD / 2 - 0.014 - belly;
+  // hi-vis vest formed to the body (David: not a bigger box — it
+  // forms around the belly like before). Chest panels hug the chest;
+  // on a heavy build the vest's lower half is a shell the same shape
+  // as the belly, a hair larger, so it wraps the curve instead of
+  // floating a flat panel out in front of the whole torso.
+  const vestFrontZ = -torsoD / 2 - 0.014;
   const vestBackZ = torsoD / 2 + 0.03;
-  const vestDepth = vestBackZ - vestFrontZ;
-  const vestMidZ = (vestFrontZ + vestBackZ) / 2;
+  if (heavy) {
+    torsoIn.add(ball(0.262, vestMat, 0, 0.98, -0.14, 1.22, 1.08, 0.88));
+  }
+  if (opts.female) {
+    // vest shell formed around the chest (David: Chantelle's chest
+    // was sticking through the flat vest panels — same fix as
+    // Noah's belly): a hair larger than the chest shape under it
+    for (const sx of [-1, 1]) {
+      torsoIn.add(ball(0.127, vestMat, sx * 0.098, 1.24, -0.13,
+        0.92, 0.95, 0.85));
+    }
+    torsoIn.add(rbox(torsoW * 0.86, 0.22, torsoD * 0.96, vestMat,
+      0, 0.92, 0, 0.07));
+  }
   for (const s of [-1, 1]) {
-    const panel = rbox(torsoW * 0.47, 0.62, 0.035, vestMat,
-      s * torsoW * 0.255, 1.14, vestFrontZ, 0.015);
-    if (heavy) panel.rotation.x = 0.1; // drapes over the belly curve
-    torsoIn.add(panel);
-    torsoIn.add(rbox(0.035, 0.6, vestDepth * 0.98, vestMat,
-      s * (torsoW / 2 + 0.012), 1.14, vestMidZ, 0.012));
-    torsoIn.add(box(torsoW * 0.3, 0.12, 0.02, vestMat,
-      s * torsoW * 0.26, 1.02, vestFrontZ - 0.024)); // pocket
+    torsoIn.add(rbox(torsoW * 0.47, 0.62, 0.035, vestMat,
+      s * torsoW * 0.255, 1.14, vestFrontZ, 0.015));
+    torsoIn.add(rbox(0.035, 0.6, torsoD * 0.98, vestMat,
+      s * (torsoW / 2 + 0.012), 1.14, 0.008, 0.012));
+    // pocket sits on the belly curve for heavy builds, flat otherwise
+    const pocket = box(torsoW * 0.3, 0.12, 0.02, vestMat,
+      s * torsoW * 0.26, 1.02, heavy ? -0.352 : vestFrontZ - 0.024);
+    if (heavy) pocket.rotation.x = -0.14;
+    torsoIn.add(pocket);
     if (opts.worn) {
       torsoIn.add(box(torsoW * 0.24, 0.14, 0.012, mat(0x6e5638, 0.98),
         s * torsoW * 0.3, 1.28, vestFrontZ - 0.026));
     }
   }
   torsoIn.add(rbox(torsoW * 0.97, 0.62, 0.035, vestMat, 0, 1.14, vestBackZ, 0.015));
-  for (const y of [0.98, 1.28]) {
-    // reflective band as four strips hugging the vest outline
-    const bandBelly = heavy && y < 1.1 ? belly : belly * 0.55;
-    torsoIn.add(box(torsoW + 0.04, 0.055, 0.02, MAT.chrome,
-      0, y, -torsoD / 2 - 0.03 - bandBelly));
-    torsoIn.add(box(torsoW + 0.04, 0.055, 0.02, MAT.chrome, 0, y, vestBackZ + 0.012));
-    for (const s of [-1, 1]) {
-      torsoIn.add(box(0.02, 0.055, vestDepth + 0.02, MAT.chrome,
-        s * (torsoW / 2 + 0.02), y, vestMidZ));
+  if (heavy || opts.female) {
+    // reflective bands as elliptical rings following the body at
+    // that height: around the belly low, around the chest high
+    const bandRows: Array<[number, number, number, number]> = heavy
+      ? [[0.98, 0.322, 0.233, -0.14], [1.28, 0.33, 0.225, 0.005]]
+      // formed around the chest shell + waist panel
+      : [[0.98, 0.252, 0.185, -0.01], [1.28, 0.262, 0.2, -0.055]];
+    for (const [y, rx, rz, cz] of bandRows) {
+      const band = new THREE.Mesh(
+        new THREE.CylinderGeometry(1, 1, 0.055, 36, 1, true), MAT.chrome);
+      band.position.set(0, y, cz);
+      band.scale.set(rx, 1, rz);
+      band.receiveShadow = true;
+      torsoIn.add(band);
     }
+    // zipper follows the front profile down over the belly
+    const zipPts: THREE.Vector3[] = [];
+    for (const y of [1.44, 1.32, 1.22, 1.12, 1.02, 0.92, 0.84]) {
+      // front profile: belly ellipsoid (heavy) or chest shell
+      // (female, centre 1.24) over the waist panel
+      const cy = heavy ? 0.98 : 1.24;
+      const ry = heavy ? 0.283 : 0.172;
+      const cz0 = heavy ? -0.14 : -0.1;
+      const rz0 = heavy ? 0.231 : 0.145;
+      const dy = (y - cy) / ry;
+      const z = Math.abs(dy) >= 0.95
+        ? vestFrontZ - 0.026
+        : cz0 - rz0 * Math.sqrt(Math.max(0, 1 - dy * dy)) - 0.008;
+      zipPts.push(new THREE.Vector3(0, y, z));
+    }
+    for (let i = 0; i + 1 < zipPts.length; i++) {
+      const a = zipPts[i];
+      const b = zipPts[i + 1];
+      if (a && b) torsoIn.add(rodBetween(a, b, 0.013, MAT.darkSteel));
+    }
+  } else {
+    for (const y of [0.98, 1.28]) {
+      // reflective band as four strips hugging the vest outline
+      torsoIn.add(box(torsoW + 0.04, 0.055, 0.02, MAT.chrome,
+        0, y, -torsoD / 2 - 0.03));
+      torsoIn.add(box(torsoW + 0.04, 0.055, 0.02, MAT.chrome, 0, y, vestBackZ + 0.012));
+      for (const s of [-1, 1]) {
+        torsoIn.add(box(0.02, 0.055, torsoD + 0.06, MAT.chrome,
+          s * (torsoW / 2 + 0.02), y, 0.008));
+      }
+    }
+    torsoIn.add(box(0.025, 0.6, 0.02, MAT.darkSteel, 0, 1.14, vestFrontZ - 0.026));
   }
-  torsoIn.add(box(0.025, 0.6, 0.02, MAT.darkSteel, 0, 1.14, vestFrontZ - 0.026));
   if (opts.badge) {
     torsoIn.add(rbox(0.09, 0.13, 0.015, MAT.whitePaint, torsoW * 0.28, 1.3, vestFrontZ - 0.03, 0.008));
     torsoIn.add(box(0.07, 0.035, 0.008, MAT.purplePaint, torsoW * 0.28, 1.345, vestFrontZ - 0.04));
@@ -1571,6 +1925,24 @@ export function buildPerson(opts: PersonOptions): PersonRig {
       new THREE.Vector3(torsoW * 0.28, 1.38, -torsoD / 2 - 0.04),
       0.008, mat(0x17181a, 0.9),
     ));
+  }
+  if (opts.supreme) {
+    // Supreme box logo across the chest, over the vest
+    const logoTex = canvasTex(256, 64, (g, w, h) => {
+      g.fillStyle = "#c8102e";
+      g.fillRect(0, 0, w, h);
+      g.fillStyle = "#ffffff";
+      g.font = "italic 800 40px Arial, sans-serif";
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.fillText("Supreme", w / 2, h / 2 + 2);
+    });
+    const logo = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.34, 0.085),
+      new THREE.MeshStandardMaterial({ map: logoTex, roughness: 0.85 }));
+    logo.position.set(0, 1.3, -torsoD / 2 - 0.085);
+    logo.rotation.y = Math.PI;
+    torsoIn.add(logo);
   }
   // hips + belt
   torsoIn.add(rbox(torsoW * 0.9, 0.24, torsoD * 0.96, pantsMat, 0, 0.76, 0, 0.07));
@@ -1642,12 +2014,60 @@ export function buildPerson(opts: PersonOptions): PersonRig {
   }
   const armL = arm(-1);
   const armR = arm(1);
+  if (opts.jeremy) {
+    // colourful tattoo sleeve down the right forearm (reference)
+    const tatTex = canvasTex(128, 256, (g, w, h) => {
+      g.fillStyle = "#c98e64";
+      g.fillRect(0, 0, w, h);
+      const cols = ["#1f6f6b", "#c7512c", "#274156", "#7a9e43", "#5b2a6e"];
+      for (let i = 0; i < 46; i++) {
+        g.fillStyle = cols[i % cols.length] ?? "#1f6f6b";
+        g.beginPath();
+        g.ellipse(Math.random() * w, Math.random() * h,
+          8 + Math.random() * 20, 12 + Math.random() * 30,
+          Math.random() * 3, 0, Math.PI * 2);
+        g.fill();
+      }
+    }, [1, 1]);
+    const sleeve = cyl(0.052, 0.045, 0.3,
+      new THREE.MeshStandardMaterial({ map: tatTex, roughness: 0.8 }),
+      0.04, -0.5, -0.02, 14);
+    armR.add(sleeve);
+    // CHILL SO HARD tee graphic over the vest
+    const teeTex = canvasTex(256, 256, (g, w, h) => {
+      g.fillStyle = "#2b2e33";
+      g.fillRect(0, 0, w, h);
+      g.fillStyle = "#e8e2d4";
+      g.font = "800 34px Arial, sans-serif";
+      g.textAlign = "center";
+      g.fillText("CHILL SO HARD", w / 2, 52);
+      // little striped-shirt guy
+      g.fillStyle = "#f2cdb2";
+      g.beginPath(); g.arc(w / 2, 96, 17, 0, Math.PI * 2); g.fill();
+      g.fillStyle = "#c8102e";
+      g.fillRect(w / 2 - 17, 74, 34, 9);
+      for (let i = 0; i < 5; i++) {
+        g.fillStyle = i % 2 ? "#f2f0ea" : "#c8102e";
+        g.fillRect(w / 2 - 24, 116 + i * 13, 48, 13);
+      }
+      g.fillStyle = "#33507a";
+      g.fillRect(w / 2 - 20, 181, 17, 52);
+      g.fillRect(w / 2 + 3, 181, 17, 52);
+    });
+    const tee = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.36, 0.36),
+      new THREE.MeshStandardMaterial({ map: teeTex, roughness: 0.92 }));
+    tee.position.set(0, 1.16, -torsoD / 2 - 0.085);
+    tee.rotation.y = Math.PI;
+    torsoIn.add(tee);
+  }
+  let beerCan: THREE.Group | undefined;
   if (opts.budLight) {
     // Bryant's Bud Light: blue can, silver top, white label band —
     // gripped in the right hand, slight tilt like he's mid-shift
     const can = new THREE.Group();
     can.position.set(0.045, -0.72, -0.04);
-    can.rotation.z = 0.12;
+    beerCan = can;
     const labelTex = canvasTex(256, 256, (g, w, h) => {
       g.fillStyle = "#0b3d91"; g.fillRect(0, 0, w, h);
       g.fillStyle = "#ffffff"; g.fillRect(0, 62, w, 118);
@@ -1714,6 +2134,12 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     }
     const boot = rbox(0.115, 0.1, 0.3, shoeMat, 0, -0.755, -0.055, 0.035);
     pivot.add(boot);
+    if (opts.jeremy) {
+      // brown work-boot shafts (David: Jeremy needs brown boots)
+      pivot.add(cyl(0.068, 0.075, 0.2, shoeMat, 0, -0.66, 0.005, 14));
+      pivot.add(cyl(0.078, 0.078, 0.035, mat(0x4a3220, 0.9),
+        0, -0.575, 0.005, 14));
+    }
     pivot.add(ball(0.058, shoeMat, 0, -0.765, -0.2, 0.95, 0.72, 1));
     pivot.add(box(0.125, 0.04, 0.32, MAT.rubber, 0, -0.795, -0.055));
     pivot.add(box(0.11, 0.07, 0.06, shoeMat, 0, -0.775, 0.1)); // heel
@@ -1734,7 +2160,7 @@ export function buildPerson(opts: PersonOptions): PersonRig {
   mergeStaticMeshes(legR);
   mergeStaticMeshes(group, new Set<THREE.Object3D>([head, armL, armR, legL, legR, torso]));
   mergeStaticMeshes(torso);
-  return { group, legL, legR, armL, armR, head, torso };
+  return { group, legL, legR, armL, armR, head, torso, beerCan };
 }
 
 export function animateWalk(p: PersonRig, phase: number, amount: number) {
@@ -1820,7 +2246,10 @@ function buildOffice(
     x: number, z: number, w: number, d: number, h = H, y = H / 2,
     material: THREE.Material = wallIn,
   ) => {
-    group.add(box(w, h, d, material, x, y, z));
+    const m = material === wallOut
+      ? wallMaterial("#c8c4ba", "#4d148c", Math.max(w, d), h, y - h / 2, H)
+      : material;
+    group.add(box(w, h, d, m, x, y, z));
   };
   // west + east walls
   wallSeg(-42, 32, 0.28, 12, H, H / 2, wallOut);
@@ -2189,17 +2618,32 @@ function pupTrailer(group: THREE.Group, x: number, z: number, rotY: number, _tin
       roughness: 0.55, metalness: 0.25,
     });
   }
-  // 28ft pup: body on landing gear + single axle, rear doors
+  // 28ft pup: body on landing gear + single axle, rear open,
+  // no swing-door panels on the sides (David: removed)
   t.add(rbox(2.6, 2.75, 8.6, pupBodyMat, 0, 2.55, 0, 0.04));
-  t.add(box(2.5, 2.6, 0.08, MAT.whitePaint, 0, 2.55, 4.33));
-  t.add(box(0.05, 2.6, 0.04, MAT.darkSteel, 0, 2.55, 4.38));
+  const pupInner = new THREE.MeshStandardMaterial({
+    color: 0x2a2c30, roughness: 0.95, side: THREE.DoubleSide,
+  });
+  t.add(box(2.44, 2.6, 0.06, pupInner, 0, 2.55, 4.28)); // dark interior
+  t.add(box(2.44, 0.08, 0.5, MAT.woodDark, 0, 1.22, 4.12)); // floor lip
   for (const s of [-1, 1]) {
     const wheel = cyl(0.48, 0.48, 0.34, MAT.rubber, s * 1.05, 0.48, 2.9, 18);
     wheel.rotation.z = Math.PI / 2;
     t.add(wheel);
-    t.add(box(0.09, 1.25, 0.09, MAT.darkSteel, s * 1.0, 0.62, -3.4));
+    // landing gear: housing + leg + foot
+    t.add(box(0.19, 0.8, 0.19, MAT.darkSteel, s * 1.0, 0.85, -3.4));
+    t.add(box(0.12, 0.85, 0.12, MAT.steel, s * 1.0, 0.42, -3.4));
+    t.add(box(0.38, 0.06, 0.38, MAT.darkSteel, s * 1.0, 0.03, -3.4));
     t.add(box(0.5, 0.55, 0.04, MAT.rubber, s * 1.05, 0.42, 3.55));
   }
+  const pupShaft = cyl(0.03, 0.03, 2.0, MAT.steel, 0, 1.05, -3.4, 10);
+  pupShaft.rotation.z = Math.PI / 2;
+  t.add(pupShaft);
+  const pupCrank = new THREE.Mesh(
+    new THREE.TorusGeometry(0.16, 0.02, 8, 20), MAT.darkSteel);
+  pupCrank.position.set(1.3, 1.05, -3.4);
+  pupCrank.rotation.y = Math.PI / 2;
+  t.add(pupCrank);
   if (num) {
     // big unit number on both sides + rear, readable from the cab
     const numTex = canvasTex(512, 160, (g, w, h) => {
@@ -2421,9 +2865,6 @@ function buildTerminalSite(group: THREE.Group) {
   }
 
   // ---- building extension east + door rows both long sides
-  const wallMat = new THREE.MeshStandardMaterial({
-    map: corrugated("#b9bcc0", "#4d148c"), roughness: 0.7, metalness: 0.35,
-  });
   const extFloor = box(112, 0.06, 52, mat(0x686a6e, 0.85), 14, -0.035, 0);
   extFloor.castShadow = false;
   group.add(extFloor);
@@ -2437,9 +2878,9 @@ function buildTerminalSite(group: THREE.Group) {
   group.add(box(0.4, skirtH, 32, foundMat, -HALL.halfW - 0.05, yardY / 2, -10));
   group.add(box(0.4, skirtH, 12, foundMat, -HALL.halfW - 0.05, yardY / 2, 20));
   // east end wall + north/south walls for the extension (x 42..70)
-  group.add(box(0.3, HALL.height, 56, wallMat, 70, HALL.height / 2, 0));
-  group.add(box(28.3, HALL.height, 0.3, wallMat, 56, HALL.height / 2, HALL.north));
-  group.add(box(28.3, HALL.height, 0.3, wallMat, 56, HALL.height / 2, HALL.south));
+  group.add(wallBox(0.3, HALL.height, 56, "#b9bcc0", "#4d148c", 70, HALL.height / 2, 0));
+  group.add(wallBox(28.3, HALL.height, 0.3, "#b9bcc0", "#4d148c", 56, HALL.height / 2, HALL.north));
+  group.add(wallBox(28.3, HALL.height, 0.3, "#b9bcc0", "#4d148c", 56, HALL.height / 2, HALL.south));
   const doorPanel = (x: number, z: number, num: number, rotY: number) => {
     const d = new THREE.Mesh(
       new THREE.BoxGeometry(3.1, 3.9, 0.12),
@@ -2469,7 +2910,7 @@ function buildTerminalSite(group: THREE.Group) {
   // clear so the south apron reads open. Office occupies the SW stretch.
   for (let i = 0; i < 16; i++) {
     const x = -24 + i * 6;
-    if ([43, 45, 47].includes(41 + i)) continue; // playable outbound
+    if ([41, 43, 45, 47, 49].includes(41 + i)) continue; // playable outbound
     doorPanel(x, HALL.south + 0.22, 41 + i, Math.PI);
     if (x <= 36) {
       const d = new THREE.Mesh(

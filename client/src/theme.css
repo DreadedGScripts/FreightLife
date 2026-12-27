@@ -102,6 +102,15 @@ canvas {
 }
 
 /* FreightLife splash / loading / menu effects */
+/* boot screen: roll-up dock door slats + purple/orange wash, pure CSS
+   gradients (no image, no blur) so it paints instantly at any size */
+.boot-door {
+  background:
+    radial-gradient(120% 90% at 50% 0%, rgba(77, 20, 140, 0.5), transparent 60%),
+    radial-gradient(90% 70% at 50% 115%, rgba(255, 98, 0, 0.22), transparent 60%),
+    repeating-linear-gradient(180deg, #171a21 0 46px, #101218 46px 48px, #1c2029 48px 50px),
+    #0b0c10;
+}
 .hazard {
   background: repeating-linear-gradient(45deg, #ff6200 0 14px, #14161c 14px 28px);
 }
@@ -117,11 +126,11 @@ canvas {
   to { transform: translateY(0) scale(1); opacity: 1; letter-spacing: 0.08em; }
 }
 .fl-logo-in { animation: fl-logo-in 0.7s cubic-bezier(0.2, 0.9, 0.25, 1) both; }
-@keyframes fl-door-glow {
-  0%, 100% { box-shadow: 0 0 0 1px rgba(255,98,0,0.25), 0 0 18px rgba(77,20,140,0.35); }
-  50% { box-shadow: 0 0 0 1px rgba(255,98,0,0.6), 0 0 30px rgba(255,98,0,0.35); }
+/* static glow: animating box-shadow repaints the whole menu panel
+   every frame over the 3D canvas — a menu-lag contributor */
+.fl-door-glow {
+  box-shadow: 0 0 0 1px rgba(255,98,0,0.4), 0 0 24px rgba(77,20,140,0.4);
 }
-.fl-door-glow { animation: fl-door-glow 3.2s ease-in-out infinite; }
 @keyframes fl-blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
 .fl-blink { animation: fl-blink 1.1s steps(2) infinite; }
 @media (prefers-reduced-motion: reduce) {
