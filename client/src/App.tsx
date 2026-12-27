@@ -1082,41 +1082,63 @@ export function App() {
       ? "playing"
       : "ended";
 
-  // menu song: autoplays hidden behind the menu (first tap
-  // unlocks it — browsers block autoplay with sound), pauses the
-  // moment a shift starts so the dock radio takes over, resumes
-  // back at the menu. Only a small mute button shows.
+  // menu song: autoplays hidden behind the menu. Browsers block
+  // sound until the first tap/keypress, so that first gesture —
+  // including the boot screen's tap-to-skip — starts it; it pauses
+  // the moment a shift starts so the dock radio takes over and
+  // resumes back at the menu. Only a small mute button shows.
+  const [musicPlaying, setMusicPlaying] = useState(false);
+  // Was the song already playing when this tap on the music button
+  // began? Snapshotted on pointerdown, before the window gesture
+  // listener starts playback — so the tap that starts the song
+  // can't also mute it on the click that follows.
+  const musicTapWasPlayingRef = useRef(false);
   useEffect(() => {
     if (!menuSongRef.current) {
       const el = new Audio(menuSongUrl);
       el.loop = true;
       el.preload = "auto";
       el.volume = 0.55;
+      el.addEventListener("playing", () => setMusicPlaying(true));
+      el.addEventListener("pause", () => setMusicPlaying(false));
       menuSongRef.current = el;
     }
     const el = menuSongRef.current;
     el.muted = muted || musicMuted;
-    if (phase !== "menu" || boot !== "done") {
+    if (phase !== "menu") {
       el.pause();
       return;
     }
-    const tryPlay = () => { void el.play().catch(() => {}); };
-    tryPlay();
-    window.addEventListener("pointerdown", tryPlay);
-    window.addEventListener("keydown", tryPlay);
-    return () => {
-      window.removeEventListener("pointerdown", tryPlay);
-      window.removeEventListener("keydown", tryPlay);
+    const tryPlay = () => {
+      if (el.paused) void el.play().catch(() => {});
     };
-  }, [phase, boot, muted, musicMuted]);
+    tryPlay();
+    // pointerdown alone doesn't count as activation in every
+    // Android webview — cover the whole tap so one tap anywhere
+    // (boot skip included) is enough to get the song going.
+    const gestures = ["pointerdown", "pointerup", "touchend", "click", "keydown"] as const;
+    for (const g of gestures) window.addEventListener(g, tryPlay);
+    return () => {
+      for (const g of gestures) window.removeEventListener(g, tryPlay);
+    };
+  }, [phase, muted, musicMuted]);
 
   const toggleMusicMute = () => {
+    const el = menuSongRef.current;
+    // Song wasn't playing when this tap began (autoplay still
+    // blocked): tapping the music button means "play it", not
+    // "mute it".
+    if (!musicMuted && el && !musicTapWasPlayingRef.current) {
+      el.muted = muted;
+      musicTapWasPlayingRef.current = true;
+      void el.play().catch(() => {});
+      return;
+    }
     const next = !musicMuted;
     setMusicMuted(next);
     try {
       localStorage.setItem("forklift-menu-music-muted", next ? "on" : "off");
     } catch { /* noop */ }
-    const el = menuSongRef.current;
     if (el) {
       el.muted = muted || next;
       if (!next) void el.play().catch(() => {});
@@ -1966,8 +1988,16 @@ export function App() {
                       type="button"
                       aria-label={musicMuted
                         ? "Unmute menu music"
-                        : "Mute menu music"}
+                        : musicPlaying
+                          ? "Mute menu music"
+                          : "Play menu music"}
                       aria-pressed={musicMuted}
+                      onPointerDown={() => {
+                        musicTapWasPlayingRef.current = musicPlaying;
+                      }}
+                      onKeyDown={() => {
+                        musicTapWasPlayingRef.current = musicPlaying;
+                      }}
                       onClick={toggleMusicMute}
                       className="plate-sm shrink-0 bg-white/10 px-2 py-1 text-[13px] leading-none text-white"
                     >
