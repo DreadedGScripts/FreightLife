@@ -1775,6 +1775,20 @@ export interface HeliRig {
   mainRotor: THREE.Group;
   tailRotor: THREE.Group;
   strobe: THREE.Mesh;
+  /** Cockpit (David: first person through the windshield, sitting
+   *  in it): animated controls + pilot. Engine poses these from
+   *  the live inputs; pilotBody (torso/head) hides in cockpit view
+   *  so it never blocks the lens, limbs stay. */
+  cyclic: THREE.Group;
+  collectiveLever: THREE.Group;
+  pedalL: THREE.Group;
+  pedalR: THREE.Group;
+  needleSpeed: THREE.Group;
+  needleAlt: THREE.Group;
+  needleColl: THREE.Group;
+  attitude: THREE.Mesh;
+  pilotBody: THREE.Group;
+  rotorDisc: THREE.MeshBasicMaterial;
 }
 
 /** RC helicopter (David's second HOTAS toy): glossy canopy pod,
@@ -1793,15 +1807,21 @@ export function buildHeli(): HeliRig {
   const white = new THREE.MeshStandardMaterial({
     color: 0xf2f0ea, roughness: 0.3, metalness: 0.2,
   });
-  // canopy pod: teardrop body, tinted bubble, white cheatline
-  const body = ball(0.34, shell, 0, 0, -0.08, 0.78, 0.82, 1.55);
+  // canopy pod sits aft of the cockpit now: the bubble IS the
+  // windshield (real glass you can see the panel/pilot through,
+  // and sit behind in first person), shell chin under the panel
+  const body = ball(0.34, shell, 0, 0, 0.14, 0.78, 0.82, 1.3);
   group.add(body);
   const bubble = ball(0.27, new THREE.MeshStandardMaterial({
-    color: 0x0d1b2a, roughness: 0.08, metalness: 0.7,
-    emissive: 0x0a2438, emissiveIntensity: 0.5,
-  }), 0, 0.06, -0.3, 0.72, 0.72, 1.05);
+    color: 0x9fd4e8, roughness: 0.05, metalness: 0.1,
+    transparent: true, opacity: 0.22, depthWrite: false,
+    side: THREE.DoubleSide,
+    emissive: 0x1a3a4a, emissiveIntensity: 0.35,
+  }), 0, 0.08, -0.28, 0.8, 0.95, 1.05);
+  bubble.castShadow = false;
   group.add(bubble);
-  group.add(rbox(0.56, 0.07, 0.7, white, 0, -0.16, -0.05, 0.03));
+  group.add(rbox(0.44, 0.2, 0.42, shell, 0, -0.24, -0.34, 0.06)); // chin
+  group.add(rbox(0.56, 0.07, 0.7, white, 0, -0.16, 0.08, 0.03));
   group.add(box(0.1, 0.05, 0.3, carbon, 0, 0.3, 0.05)); // doghouse
   // tail boom + fins + tail rotor
   const boom = rodBetween(
@@ -1835,12 +1855,12 @@ export function buildHeli(): HeliRig {
   const mainRotor = new THREE.Group();
   mainRotor.position.set(0, 0.58, 0);
   mainRotor.add(cyl(0.07, 0.07, 0.07, carbon, 0, 0, 0, 14));
+  const rotorDisc = new THREE.MeshBasicMaterial({
+    color: 0xdfe6ee, transparent: true, opacity: 0.13,
+    side: THREE.DoubleSide, depthWrite: false,
+  });
   const disc = new THREE.Mesh(
-    new THREE.CircleGeometry(1.45, 40),
-    new THREE.MeshBasicMaterial({
-      color: 0xdfe6ee, transparent: true, opacity: 0.13,
-      side: THREE.DoubleSide, depthWrite: false,
-    }));
+    new THREE.CircleGeometry(1.45, 40), rotorDisc);
   disc.rotation.x = -Math.PI / 2;
   mainRotor.add(disc);
   for (let b = 0; b < 2; b++) {
@@ -1870,6 +1890,189 @@ export function buildHeli(): HeliRig {
         new THREE.Vector3(sx * 0.3, -0.5, zz), 0.02, carbon));
     }
   }
+  // ---- cockpit: panel, controls, pilot (first-person seat) ----
+  const cockpit = new THREE.Group();
+  group.add(cockpit);
+  const darkTrim = mat(0x22262c, 0.85, 0.1);
+  const suit = mat(0x4a5238, 0.95);
+  const glove = mat(0x8a6f4d, 0.9);
+  const skin = mat(0xd9a678, 0.8);
+  // windshield frame over the glass: centre post, pillars, roof
+  // bar, sills — the frame you look through from the seat
+  const frameRod = (a: number[], b: number[], r = 0.02) =>
+    cockpit.add(rodBetween(
+      new THREE.Vector3(a[0] ?? 0, a[1] ?? 0, a[2] ?? 0),
+      new THREE.Vector3(b[0] ?? 0, b[1] ?? 0, b[2] ?? 0), r, carbon));
+  frameRod([0, -0.02, -0.54], [0, 0.3, -0.36], 0.01);
+  for (const sx of [-1, 1]) {
+    frameRod([sx * 0.21, -0.1, -0.48], [sx * 0.2, 0.29, -0.34]);
+    frameRod([sx * 0.2, 0.29, -0.34], [sx * 0.22, 0.27, 0.24]);
+    frameRod([sx * 0.24, -0.24, -0.42], [sx * 0.24, -0.24, 0.26], 0.024);
+    frameRod([sx * 0.22, 0.27, 0.24], [sx * 0.24, -0.24, 0.26]);
+  }
+  frameRod([-0.2, 0.29, -0.34], [0.2, 0.29, -0.34]);
+  // instrument panel: canvas gauge faces + live needles on top
+  const gaugeTex = canvasTex(512, 256, (g, w, h) => {
+    g.fillStyle = "#191d23"; g.fillRect(0, 0, w, h);
+    g.strokeStyle = "#333a44"; g.lineWidth = 4;
+    g.strokeRect(4, 4, w - 8, h - 8);
+    const labels = ["SPEED", "ALT", "ATT", "COLL", "ROTOR", "VSI"];
+    labels.forEach((label, i) => {
+      const cx = (0.18 + (i % 3) * 0.32) * w;
+      const cy = (i < 3 ? 0.28 : 0.72) * h;
+      g.beginPath(); g.arc(cx, cy, 52, 0, Math.PI * 2);
+      g.fillStyle = "#0c0f13"; g.fill();
+      g.strokeStyle = "#9fb4c4"; g.lineWidth = 3; g.stroke();
+      for (let t = 0; t <= 10; t++) {
+        const a = Math.PI * 0.75 + t / 10 * Math.PI * 1.5;
+        g.beginPath();
+        g.moveTo(cx + Math.cos(a) * 42, cy + Math.sin(a) * 42);
+        g.lineTo(cx + Math.cos(a) * 50, cy + Math.sin(a) * 50);
+        g.strokeStyle = t > 8 ? "#ff5544" : "#dfe9f2";
+        g.lineWidth = 3; g.stroke();
+      }
+      g.fillStyle = "#ffb35c";
+      g.font = "bold 19px sans-serif";
+      g.textAlign = "center";
+      g.fillText(label, cx, cy + 38);
+    });
+  });
+  const panel = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.4, 0.2),
+    new THREE.MeshStandardMaterial({ map: gaugeTex, roughness: 0.7 }));
+  panel.position.set(0, 0.02, -0.48);
+  panel.rotation.x = -0.16;
+  cockpit.add(panel);
+  cockpit.add(rbox(0.44, 0.24, 0.05, darkTrim, 0, 0.01, -0.505, 0.02));
+  cockpit.add(rbox(0.46, 0.035, 0.15, darkTrim, 0, 0.145, -0.46, 0.015));
+  // gauge needle pivots in panel space (u,v -> panel local)
+  const needleAt = (col: number, row: number) => {
+    const pivot = new THREE.Group();
+    const px = (0.18 + col * 0.32 - 0.5) * 0.4;
+    const py = (0.5 - (row === 0 ? 0.28 : 0.72)) * 0.2;
+    // ride the panel's tilt: offset along its normal (+z local)
+    pivot.position.set(
+      px, 0.02 + py * Math.cos(0.16) + 0.012, -0.48 + py * Math.sin(0.16));
+    pivot.rotation.x = -0.16;
+    const n = box(0.006, 0.042, 0.003,
+      new THREE.MeshBasicMaterial({ color: 0xffcc33 }), 0, 0.016, 0);
+    n.castShadow = false;
+    pivot.add(n);
+    cockpit.add(pivot);
+    return pivot;
+  };
+  const needleSpeed = needleAt(0, 0);
+  const needleAlt = needleAt(1, 0);
+  const needleColl = needleAt(0, 1);
+  // attitude ball (top-right gauge): sky over ground, rolls with her
+  const attitude = new THREE.Mesh(
+    new THREE.CircleGeometry(0.042, 24),
+    new THREE.MeshBasicMaterial({
+      map: canvasTex(128, 128, (g, w, h) => {
+        g.fillStyle = "#3a7bd5"; g.fillRect(0, 0, w, h / 2);
+        g.fillStyle = "#7a5a34"; g.fillRect(0, h / 2, w, h / 2);
+        g.fillStyle = "#ffffff"; g.fillRect(0, h / 2 - 2, w, 4);
+        g.fillRect(w / 2 - 22, h / 2 - 2, 16, 4);
+        g.fillRect(w / 2 + 6, h / 2 - 2, 16, 4);
+      }),
+    }));
+  {
+    const px = (0.18 + 2 * 0.32 - 0.5) * 0.4;
+    const py = (0.5 - 0.28) * 0.2;
+    attitude.position.set(
+      px, 0.02 + py * Math.cos(0.16) + 0.01, -0.48 + py * Math.sin(0.16));
+    attitude.rotation.x = -0.16;
+  }
+  cockpit.add(attitude);
+  // centre console + seat + harness
+  cockpit.add(rbox(0.15, 0.2, 0.42, darkTrim, 0, -0.3, -0.26, 0.03));
+  for (let i = 0; i < 4; i++) {
+    cockpit.add(box(0.02, 0.012, 0.02,
+      mat([0xff5544, 0xffcc33, 0x44dd88, 0x44aaff][i] ?? 0xffffff, 0.5),
+      -0.045 + i * 0.03, -0.195, -0.34));
+  }
+  const seatMat = mat(0x3d4a3a, 0.95);
+  cockpit.add(rbox(0.36, 0.08, 0.36, seatMat, 0, -0.28, 0.14, 0.03));
+  const seatBack = rbox(0.36, 0.52, 0.08, seatMat, 0, -0.02, 0.32, 0.03);
+  seatBack.rotation.x = 0.12;
+  cockpit.add(seatBack);
+  cockpit.add(rbox(0.2, 0.14, 0.07, seatMat, 0, 0.27, 0.34, 0.03));
+  // pilot: torso/head/helmet hide in cockpit view; limbs stay
+  const pilotBody = new THREE.Group();
+  cockpit.add(pilotBody);
+  const torso = rbox(0.31, 0.38, 0.19, suit, 0, 0.0, 0.2, 0.06);
+  torso.rotation.x = 0.1;
+  pilotBody.add(torso);
+  for (const sx of [-1, 1]) {
+    const strap = box(0.055, 0.34, 0.012, mat(0x2c3324, 0.9),
+      sx * 0.08, 0.02, 0.095);
+    strap.rotation.x = 0.1;
+    pilotBody.add(strap);
+  }
+  pilotBody.add(box(0.07, 0.06, 0.02, MAT.chrome, 0, -0.1, 0.09));
+  pilotBody.add(ball(0.082, skin, 0, 0.24, 0.17));
+  const helmet = ball(0.095, white, 0, 0.265, 0.185, 1, 0.92, 1.05);
+  pilotBody.add(helmet);
+  pilotBody.add(rbox(0.13, 0.055, 0.03,
+    new THREE.MeshStandardMaterial({
+      color: 0x14202c, roughness: 0.1, metalness: 0.6,
+    }), 0, 0.245, 0.085, 0.01)); // visor
+  pilotBody.add(box(0.03, 0.1, 0.16, shell, 0, 0.345, 0.19)); // crest stripe
+  // legs: thighs to knees either side of the cyclic, shins to pedals
+  for (const sx of [-1, 1]) {
+    cockpit.add(rodBetween(
+      new THREE.Vector3(sx * 0.11, -0.2, 0.14),
+      new THREE.Vector3(sx * 0.15, -0.15, -0.22), 0.058, suit));
+    cockpit.add(rodBetween(
+      new THREE.Vector3(sx * 0.15, -0.15, -0.22),
+      new THREE.Vector3(sx * 0.11, -0.33, -0.42), 0.045, suit));
+    // upper arms shoulder -> elbow (forearms ride the controls)
+    cockpit.add(rodBetween(
+      new THREE.Vector3(sx * 0.17, 0.1, 0.18),
+      new THREE.Vector3(sx * 0.24, -0.09, 0.03), 0.048, suit));
+  }
+  // cyclic: pivot at the floor, stick + grip + right forearm/hand
+  const cyclic = new THREE.Group();
+  cyclic.position.set(0, -0.32, -0.14);
+  cockpit.add(cyclic);
+  cyclic.add(rodBetween(
+    new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0.23, -0.05),
+    0.016, carbon));
+  cyclic.add(rbox(0.045, 0.11, 0.055, darkTrim, 0, 0.27, -0.06, 0.015));
+  cyclic.add(ball(0.045, glove, 0.01, 0.26, -0.05));
+  cyclic.add(rodBetween(
+    new THREE.Vector3(0.24, 0.23, 0.17),
+    new THREE.Vector3(0.03, 0.26, -0.04), 0.04, suit));
+  // collective: left-side lever, pivot aft, grip + left forearm/hand
+  const collectiveLever = new THREE.Group();
+  collectiveLever.position.set(-0.24, -0.28, 0.04);
+  cockpit.add(collectiveLever);
+  collectiveLever.add(rodBetween(
+    new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0.15, -0.3),
+    0.017, carbon));
+  const collGrip = cyl(0.026, 0.026, 0.13, darkTrim, 0, 0.16, -0.33, 10);
+  collGrip.rotation.x = Math.PI / 2.4;
+  collectiveLever.add(collGrip);
+  collectiveLever.add(ball(0.045, glove, 0, 0.16, -0.32));
+  collectiveLever.add(rodBetween(
+    new THREE.Vector3(0, 0.19, 0.01),
+    new THREE.Vector3(0, 0.16, -0.3), 0.04, suit));
+  // pedals with boots on them
+  const pedalAt = (sx: number) => {
+    const pedal = new THREE.Group();
+    pedal.position.set(sx * 0.11, -0.38, -0.44);
+    const plate = rbox(0.09, 0.13, 0.02, carbon, 0, 0.05, 0, 0.01);
+    plate.rotation.x = -0.5;
+    pedal.add(plate);
+    const boot = rbox(0.075, 0.06, 0.17, mat(0x1c1a17, 0.9),
+      0, 0.03, 0.06, 0.02);
+    boot.rotation.x = -0.35;
+    pedal.add(boot);
+    cockpit.add(pedal);
+    return pedal;
+  };
+  const pedalL = pedalAt(-1);
+  const pedalR = pedalAt(1);
   // nav LEDs + strobe
   const led = (color: number, x: number, y: number, z: number) => {
     const m = new THREE.MeshStandardMaterial({
@@ -1885,7 +2088,90 @@ export function buildHeli(): HeliRig {
   led(0xff2222, -0.28, -0.05, -0.3);
   led(0x22ff66, 0.28, -0.05, -0.3);
   const strobe = led(0xffffff, 0, 0.46, 1.56);
-  return { group, mainRotor, tailRotor, strobe };
+  return {
+    group, mainRotor, tailRotor, strobe,
+    cyclic, collectiveLever, pedalL, pedalR,
+    needleSpeed, needleAlt, needleColl, attitude, pilotBody,
+    rotorDisc,
+  };
+}
+
+
+/** RC pilot gear (David): FPV/VR goggles + a twin-stick RC
+ *  transmitter on a neck strap, built in person-local space
+ *  (feet y=0, facing -Z) so it drops onto any character rig.
+ *  Stick pivots animate with the pilot's actual inputs. */
+export interface RcPilotGear {
+  group: THREE.Group;
+  stickL: THREE.Group;
+  stickR: THREE.Group;
+}
+export function buildRcPilotGear(): RcPilotGear {
+  const group = new THREE.Group();
+  const shellMat = mat(0x23272e, 0.55, 0.25);
+  const accent = new THREE.MeshStandardMaterial({
+    color: 0x0e2a33, emissive: 0x14c8dc, emissiveIntensity: 1.1,
+    roughness: 0.3,
+  });
+  // ---- FPV goggles over the eyes (head centre ~y1.62)
+  const goggles = new THREE.Group();
+  goggles.position.set(0, 1.66, -0.1);
+  goggles.add(rbox(0.26, 0.12, 0.11, shellMat, 0, 0, -0.03, 0.03));
+  goggles.add(rbox(0.22, 0.085, 0.02, accent, 0, 0, -0.095, 0.01));
+  goggles.add(rbox(0.1, 0.03, 0.05, shellMat, 0, 0.075, -0.02, 0.01));
+  for (const sx of [-1, 1]) {
+    // strap around the head + stubby antennas angled up/out
+    goggles.add(box(0.03, 0.055, 0.24, mat(0x15171c, 0.9),
+      sx * 0.135, 0.01, 0.08));
+    const ant = cyl(0.008, 0.011, 0.17, shellMat, sx * 0.1, 0.13, -0.02, 8);
+    ant.rotation.z = -sx * 0.35;
+    goggles.add(ant);
+    goggles.add(ball(0.016, accent, sx * 0.13, 0.21, -0.02));
+    const dial = cyl(0.028, 0.028, 0.02, shellMat, sx * 0.14, -0.01, -0.03, 12);
+    dial.rotation.z = Math.PI / 2;
+    goggles.add(dial);
+  }
+  goggles.add(box(0.24, 0.055, 0.03, mat(0x15171c, 0.9), 0, 0.01, 0.2));
+  group.add(goggles);
+  // ---- transmitter held in both hands, neck strap to the collar
+  const tx = new THREE.Group();
+  tx.position.set(0, 0.98, -0.4);
+  tx.rotation.x = -0.42;
+  tx.add(rbox(0.37, 0.06, 0.25, shellMat, 0, 0, 0, 0.025));
+  tx.add(rbox(0.15, 0.015, 0.1, accent, 0, 0.035, 0.045, 0.008));
+  for (const sx of [-1, 1]) {
+    tx.add(cyl(0.045, 0.05, 0.025, mat(0x111318, 0.7), sx * 0.115, 0.035, -0.045, 16));
+    // grip horns under the palms
+    const horn = rbox(0.07, 0.13, 0.09, shellMat, sx * 0.16, -0.07, 0.05, 0.02);
+    horn.rotation.x = 0.35;
+    tx.add(horn);
+    for (let i = 0; i < 3; i++) {
+      tx.add(box(0.018, 0.03, 0.012, mat(0xc8ccd4, 0.4, 0.6),
+        sx * (0.05 + i * 0.045), 0.04, -0.105));
+    }
+  }
+  const txAnt = cyl(0.006, 0.009, 0.24, shellMat, 0.13, 0.1, -0.14, 8);
+  txAnt.rotation.x = -0.9;
+  tx.add(txAnt);
+  const mkStick = (sx: number) => {
+    const pivot = new THREE.Group();
+    pivot.position.set(sx * 0.115, 0.045, -0.045);
+    pivot.add(cyl(0.006, 0.008, 0.075, mat(0x9aa2ae, 0.35, 0.7), 0, 0.037, 0, 8));
+    pivot.add(ball(0.02, mat(0x15171c, 0.8), 0, 0.082, 0, 1, 0.75, 1));
+    tx.add(pivot);
+    return pivot;
+  };
+  const stickL = mkStick(-1);
+  const stickR = mkStick(1);
+  group.add(tx);
+  for (const sx of [-1, 1]) {
+    group.add(rodBetween(
+      new THREE.Vector3(sx * 0.05, 1.44, -0.1),
+      new THREE.Vector3(sx * 0.14, 1.02, -0.34), 0.011,
+      mat(0x15171c, 0.9)));
+  }
+  group.visible = false;
+  return { group, stickL, stickR };
 }
 
 // ------------------------------------------------------------------ freight

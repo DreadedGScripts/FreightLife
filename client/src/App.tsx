@@ -125,10 +125,10 @@ function ControlsList({ binds, compact, fancy }: {
       <ControlItem keys={["H"]} label="Horn" />
       <ControlItem keys={["N"]} label="Deploy / recall drone or Little Bird (works in co-op too)" />
       <ControlItem keys={["M"]} label="Swap drone ↔ Little Bird" />
-      <ControlItem keys={["Y"]} label="Acro flips (full manual) ↔ stable" />
+      <ControlItem keys={["Y"]} label="Drone acro flips ↔ stable (Little Bird is always full manual)" />
       <ControlItem keys={["Q", "E"]} label="Aircraft yaw (pedals)" />
       <ControlItem keys={["R", "F"]} label="Aircraft climb / descend" />
-      <ControlItem keys={["C"]} label="Camera (incl. Terminal overhead)" />
+      <ControlItem keys={["C"]} label="Camera — in the Little Bird: cockpit seat ↔ chase (drag = look around)" />
       <ControlItem keys={["←", "→", "↑", "↓"]} label="Arrows: camera orbit / height" />
       <ControlItem keys={["V"]} label="Reset camera" />
       <ControlItem keys={["B"]} label="Seatbelt" />
@@ -545,6 +545,17 @@ export function App() {
       localStorage.setItem("forklift-hotas", JSON.stringify(next));
     } catch { /* noop */ }
   }, [hudAcro]);
+  const hudFpv = hud?.drone.active && hud.drone.aircraft === "heli"
+    ? hud.drone.fpv : undefined;
+  useEffect(() => {
+    if (hudFpv === undefined || hudFpv === hotasRef.current.cockpit) return;
+    const next = { ...hotasRef.current, cockpit: hudFpv };
+    hotasRef.current = next;
+    setHotas(next);
+    try {
+      localStorage.setItem("forklift-hotas", JSON.stringify(next));
+    } catch { /* noop */ }
+  }, [hudFpv]);
   const [hotasBind, setHotasBind] = useState<{
     label: string; kind: "axis" | "button";
     devKey: keyof HotasSettings; valKey: keyof HotasSettings;
@@ -642,6 +653,186 @@ export function App() {
     `op-${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`,
   );
   const logIdRef = useRef(loadLogId());
+
+  // ---- saved settings profile (David: consistent when they come
+  // back): every setting in one profile, kept in localStorage AND
+  // on the server under your player id. Newest copy wins, so a
+  // cleared browser or a different device still gets your setup.
+  const settingsReadyRef = useRef(false);
+  const applyingSettingsRef = useRef(false);
+  const settingsSaveTimer = useRef<number | null>(null);
+  const collectSettings = () => ({
+    v: 1,
+    hotas: hotasRef.current,
+    binds, name, character, vest, lift, role,
+    goalSel, minsSel, coopMode, weather,
+    osha, autoFp, ghostLift, forkHl, reverseLook,
+    voiceOn, voiceVol, radioStation, radioVol,
+    musicMuted, muted,
+  });
+  const collectRef = useRef(collectSettings);
+  collectRef.current = collectSettings;
+  const persistSettings = (updatedAt: number) => {
+    const profile = { ...collectRef.current(), updatedAt };
+    const raw = JSON.stringify(profile);
+    try { localStorage.setItem("forklift-settings-v1", raw); } catch { /* noop */ }
+    void api.saveSettings({
+      logId: logIdRef.current, settings: raw, updatedAtMs: updatedAt,
+    }).catch(() => { /* local copy still holds */ });
+  };
+  const applySettings = (p: Record<string, unknown>) => {
+    applyingSettingsRef.current = true;
+    const game = gameRef.current;
+    const bool = (v: unknown, dflt: boolean) =>
+      typeof v === "boolean" ? v : dflt;
+    const num = (v: unknown, dflt: number) =>
+      typeof v === "number" && Number.isFinite(v) ? v : dflt;
+    const str = (v: unknown, dflt: string) =>
+      typeof v === "string" ? v : dflt;
+    if (p.hotas && typeof p.hotas === "object") {
+      const next = {
+        ...DEFAULT_HOTAS, ...(p.hotas as Partial<HotasSettings>),
+      };
+      hotasRef.current = next;
+      setHotas(next);
+      try {
+        localStorage.setItem("forklift-hotas", JSON.stringify(next));
+      } catch { /* noop */ }
+      game?.setHotasSettings(next);
+    }
+    if (p.binds && typeof p.binds === "object") {
+      setBinds({ ...DEFAULT_BINDS, ...(p.binds as Partial<Keybinds>) });
+    }
+    setName(str(p.name, ""));
+    const ch = str(p.character, "david");
+    const vestN = Math.min(5, Math.max(0, Math.round(num(p.vest, 0))));
+    if (["david", "noah", "bryant", "marcus", "brendon", "brock", "jeremy"]
+      .includes(ch)) {
+      setCharacter(ch);
+      characterRef.current = ch;
+      setVest(vestN);
+      vestRef.current = vestN;
+      game?.setCharacter(ch, vestN);
+      try {
+        localStorage.setItem("forklift-character", ch);
+        localStorage.setItem("forklift-vest", String(vestN));
+      } catch { /* noop */ }
+    }
+    const liftN = Math.round(num(p.lift, 0));
+    if (liftN >= 0 && liftN < LIFT_COLORS.length) {
+      setLift(liftN);
+      liftRef.current = liftN;
+      try { localStorage.setItem("forklift-lift", String(liftN)); } catch { /* noop */ }
+      game?.setLiftStyle(liftN, isAdminRef.current);
+    }
+    setRole(str(p.role, "dock") === "hostler" ? "hostler" : "dock");
+    setGoalSel(Math.min(40, Math.max(4, Math.round(num(p.goalSel, 14)))));
+    setMinsSel(Math.min(30, Math.max(3, Math.round(num(p.minsSel, 12)))));
+    setCoopMode(p.coopMode === "rc" ? "rc" : "shift");
+    const w = p.weather === "rain" || p.weather === "snow"
+      ? p.weather : "clear";
+    setWeather(w);
+    game?.setWeather(w);
+    const toggles: Array<[
+      string, (v: boolean) => void, string,
+      ((v: boolean) => void) | undefined,
+    ]> = [
+      ["osha", setOsha, "forklift-osha", game?.setOsha.bind(game)],
+      ["autoFp", setAutoFp, "forklift-auto-fp",
+        game?.setAutoFirstPerson.bind(game)],
+      ["ghostLift", setGhostLift, "forklift-mast-ghost",
+        game?.setGhostLift.bind(game)],
+      ["forkHl", setForkHl, "forklift-fork-highlights",
+        game?.setForkHighlights.bind(game)],
+      ["reverseLook", setReverseLook, "forklift-reverse-look",
+        game?.setReverseLook.bind(game)],
+    ];
+    for (const [key, set, storageKey, apply] of toggles) {
+      const v = bool(p[key], true);
+      set(v);
+      try {
+        localStorage.setItem(storageKey, v ? "on" : "off");
+      } catch { /* noop */ }
+      apply?.(v);
+    }
+    const vOn = bool(p.voiceOn, true);
+    setVoiceOn(vOn);
+    const vVol = Math.min(1, Math.max(0, num(p.voiceVol, 1)));
+    setVoiceVol(vVol);
+    voiceVolRef.current = vVol;
+    game?.setVoiceVolume(vVol);
+    const station = str(p.radioStation, "paradise-rock");
+    setRadioStation(station);
+    game?.setRadioStation(station, 0, true);
+    const rVol = Math.min(1, Math.max(0, num(p.radioVol, 0.15)));
+    setRadioVol(rVol);
+    game?.setRadioVolume(rVol);
+    setMusicMuted(bool(p.musicMuted, false));
+    const m = bool(p.muted, false);
+    setMuted(m);
+    game?.setMuted(m);
+    window.setTimeout(() => { applyingSettingsRef.current = false; }, 50);
+  };
+  // on load: newest of local vs server profile wins; first visit
+  // seeds both from whatever individual keys already exist
+  useEffect(() => {
+    let live = true;
+    let local: { updatedAt?: number } | null = null;
+    try {
+      const raw = localStorage.getItem("forklift-settings-v1");
+      if (raw) local = JSON.parse(raw) as { updatedAt?: number };
+    } catch { local = null; }
+    const localAt = typeof local?.updatedAt === "number"
+      ? local.updatedAt : 0;
+    void api.getSettings({ logId: logIdRef.current })
+      .then((r) => {
+        if (!live) return;
+        if (r.settings && r.updatedAtMs > localAt) {
+          try {
+            applySettings(
+              JSON.parse(r.settings) as Record<string, unknown>);
+            localStorage.setItem("forklift-settings-v1", r.settings);
+          } catch { /* keep local */ }
+        } else if (local && localAt > 0) {
+          // local is newest: apply it (name/role/etc only live in
+          // the profile) and push it up if the server is behind
+          try {
+            applySettings(local as Record<string, unknown>);
+          } catch { /* keep current */ }
+          if (localAt > r.updatedAtMs) persistSettings(localAt);
+        } else {
+          // first run: seed the profile from current settings
+          persistSettings(Date.now());
+        }
+        settingsReadyRef.current = true;
+      })
+      .catch(() => {
+        // offline / standalone hiccup: local profile still applies
+        if (local && localAt > 0) {
+          try {
+            applySettings(local as Record<string, unknown>);
+          } catch { /* keep defaults */ }
+        }
+        settingsReadyRef.current = true;
+      });
+    return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  // any setting change re-saves the whole profile (debounced)
+  useEffect(() => {
+    if (!settingsReadyRef.current || applyingSettingsRef.current) return;
+    if (settingsSaveTimer.current) {
+      window.clearTimeout(settingsSaveTimer.current);
+    }
+    settingsSaveTimer.current = window.setTimeout(
+      () => persistSettings(Date.now()), 600);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    hotas, binds, name, character, vest, lift, role, goalSel,
+    minsSel, coopMode, weather, osha, autoFp, ghostLift, forkHl,
+    reverseLook, voiceOn, voiceVol, radioStation, radioVol,
+    musicMuted, muted,
+  ]);
   const activityRef = useRef<LogActivity>("menu");
   const nameRef = useRef("");
   const mutedRef = useRef(false);
@@ -1862,9 +2053,18 @@ export function App() {
           <div className="pointer-events-auto mx-2 mt-1.5 flex flex-wrap items-center gap-1.5 sm:mx-3">
             <span className="plate-sm bg-black/75 px-2.5 py-1 text-[12px] font-bold text-white backdrop-blur-sm">
               {hud.drone.aircraft === "heli" ? "🚁 LITTLE BIRD" : "🛸 DRONE"}
-              {" · "}{hud.drone.acro ? "🤸 ACRO" : "🧭 STABLE"}
+              {" · "}{hud.drone.aircraft === "heli"
+                ? "FULL MANUAL"
+                : hud.drone.acro ? "🤸 ACRO" : "🧭 STABLE"}
               {" · "}{hud.drone.altFt} ft
-              {" · "}{hud.drone.fpv ? "FPV" : "CHASE"}
+              {hud.drone.aircraft === "heli" && (
+                <>{" · "}COLL {Math.round(hud.drone.collective * 100)}%
+                {hud.drone.landed ? " · 🛬 LANDED" : ""}</>
+              )}
+              {hud.drone.gate && <>{" · "}🏁 {hud.drone.gate}</>}
+              {" · "}{hud.drone.fpv
+                ? hud.drone.aircraft === "heli" ? "🪟 COCKPIT" : "FPV"
+                : "CHASE"}
               {" · "}{hud.drone.padName
                 ? `🎮 ${hud.drone.padName}`
                 : "⌨ WASD/QE/RF"}
@@ -1877,17 +2077,31 @@ export function App() {
             >
               RECALL [N]
             </button>
-            <button
-              type="button"
-              aria-label={hotas.acro
-                ? "Turn acro flips off, back to stable flight"
-                : "Turn acro flips on for full manual control"}
-              aria-pressed={hotas.acro}
-              onClick={() => changeHotas({ acro: !hotas.acro })}
-              className={`plate-sm px-2.5 py-1 text-[12px] font-extrabold backdrop-blur-sm ${hotas.acro ? "bg-[#ff2fd6] text-white" : "bg-black/75 text-orange-300"}`}
-            >
-              {hotas.acro ? "🤸 ACRO ON" : "🤸 ACRO [Y]"}
-            </button>
+            {hud.drone.aircraft === "quad" ? (
+              <button
+                type="button"
+                aria-label={hotas.acro
+                  ? "Turn acro flips off, back to stable flight"
+                  : "Turn acro flips on for full manual control"}
+                aria-pressed={hotas.acro}
+                onClick={() => changeHotas({ acro: !hotas.acro })}
+                className={`plate-sm px-2.5 py-1 text-[12px] font-extrabold backdrop-blur-sm ${hotas.acro ? "bg-[#ff2fd6] text-white" : "bg-black/75 text-orange-300"}`}
+              >
+                {hotas.acro ? "🤸 ACRO ON" : "🤸 ACRO [Y]"}
+              </button>
+            ) : (
+              <button
+                type="button"
+                aria-label={hud.drone.fpv
+                  ? "Leave the cockpit for chase camera"
+                  : "Sit in the cockpit, first person through the windshield"}
+                aria-pressed={hud.drone.fpv}
+                onClick={() => changeHotas({ cockpit: !hotas.cockpit })}
+                className={`plate-sm px-2.5 py-1 text-[12px] font-extrabold backdrop-blur-sm ${hud.drone.fpv ? "bg-[#0e7490] text-white" : "bg-black/75 text-orange-300"}`}
+              >
+                {hud.drone.fpv ? "🪟 COCKPIT [C]" : "🪟 COCKPIT [C]"}
+              </button>
+            )}
             <button
               type="button"
               aria-label="Swap aircraft"
@@ -2862,13 +3076,17 @@ export function App() {
                       </span>
                     </button>
                     <p className="mt-1.5 text-[12px] leading-snug text-[var(--dim)]">
-                      RC mode: clear dock, nobody home — fly the whole
-                      terminal. M swaps drone ↔ Little Bird mid-flight,
-                      Y flips on ACRO: full manual loops, rolls and
-                      inverted flight on both aircraft. Co-op RC puts
-                      the whole crew in the air on that same clear
-                      dock: one person creates the room, everyone
-                      else joins with the code — even mid-flight.
+                      RC mode: clear dock, nobody home — obstacle
+                      course up: 8 pulsing gates, slalom pylons,
+                      crate stacks, a fly-under arch and landing
+                      pads (one raised). Your character stands on
+                      the pilot line with goggles + transmitter.
+                      Little Bird is full manual — hold roll to go
+                      all the way around, C sits you in the cockpit,
+                      ease the collective down to land. M swaps
+                      aircraft mid-flight. Co-op RC puts the whole
+                      crew on that same course: one person creates
+                      the room, everyone else joins with the code.
                     </p>
                     <HotasChip onOpen={() => setMenuTab("settings")} />
                     <p className="mt-2 text-[12px] leading-snug text-[var(--dim)]">
@@ -3267,6 +3485,14 @@ export function App() {
 
                 {menuTab === "settings" && (
                   <div className="flex flex-col gap-1.5">
+                    <div className="bg-emerald-900/40 px-3 py-2 text-[12px] font-semibold text-emerald-200">
+                      💾 Settings save automatically — HOTAS tuning
+                      and binds, keybinds, character, lift colour,
+                      audio, weather and toggles are kept on this
+                      device and on the server under your player
+                      profile, so everything is exactly how you
+                      left it when you come back.
+                    </div>
                     <div className="bg-white/5 px-3 py-2">
                       <div className="flex items-center gap-3">
                         <div className="min-w-0 flex-1">
@@ -3430,17 +3656,23 @@ export function App() {
                       <div className="text-[11.5px] leading-snug text-[var(--dim)]">
                         Press <b className="text-white">N</b> in a shift
                         to deploy the aircraft over wherever you are;
-                        N again recalls it. Stick flies it; the throttle
-                        is a real collective — bottom of travel is idle,
-                        hover sits ~55% up, push past it to climb,
-                        twist/pedals/Q/E yaw, C swaps chase/FPV. The
-                        Little Bird flies WARDOGS-style, arcadey:
-                        momentum carries, banking turns the nose,
-                        flare (nose up) brakes, release everything to
-                        settle into an auto-hover. On keys that's
-                        SHIFT/CTRL collective, W/S + A/D cyclic, Q/E
-                        yaw. Tune it here — changes apply live, even
-                        mid-flight.
+                        N again recalls it. The Little Bird is full
+                        manual with realistic handling and nothing
+                        extra — no torque yaw, no auto-hover, no
+                        self-levelling. Cyclic commands rotation:
+                        hold roll and she rolls all the way around,
+                        centre the stick and she holds that attitude.
+                        Collective is a position that stays put —
+                        bottom is idle, ~55% hovers, top is full
+                        power. Ease it down level and slow to land
+                        on her skids; she spools down to idle and
+                        lifts off again when you raise it. C sits
+                        you in the cockpit (drag to look around).
+                        On keys: SHIFT/CTRL collective, W/S + A/D
+                        cyclic, Q/E pedals. Tune it here — changes
+                        apply live and every setting saves
+                        automatically, so it's the same when you
+                        come back.
                       </div>
                       <div className="mt-2 flex gap-1.5" role="group" aria-label="Aircraft">
                         {([
@@ -3504,7 +3736,8 @@ export function App() {
                           ["invertRoll", "Invert roll"],
                           ["invertYaw", "Invert yaw"],
                           ["invertThrottle", "Invert throttle"],
-                          ["acro", "🤸 Acro flips (full manual)"],
+                          ["acro", "🤸 Drone acro flips"],
+                          ["cockpit", "🪟 Start in cockpit (Little Bird)"],
                         ] as Array<[keyof HotasSettings, string]>).map(([key, label]) => (
                           <button
                             key={key}
@@ -3526,7 +3759,7 @@ export function App() {
                         <button
                           type="button"
                           aria-label="Reset HOTAS settings"
-                          onClick={() => changeHotas({ ...DEFAULT_HOTAS, aircraft: hotas.aircraft, acro: hotas.acro })}
+                          onClick={() => changeHotas({ ...DEFAULT_HOTAS, aircraft: hotas.aircraft, acro: hotas.acro, cockpit: hotas.cockpit })}
                           className="plate-sm bg-white/10 px-2 py-1.5 text-[11px] font-extrabold text-white/70"
                         >
                           Reset tuning

@@ -18,6 +18,7 @@ const players = new Map(); // id -> presence row
 const scores = [];
 const rooms = new Map(); // code -> room
 const playerLog = new Map(); // logId -> who plays / played recently
+const playerSettings = new Map(); // logId -> saved settings profile
 let eventSeq = 0;
 
 const GRADE_RANK = { "A+": 6, A: 5, B: 4, C: 3, D: 2, F: 1 };
@@ -90,6 +91,25 @@ const actions = {
   },
   adminVerify(a) {
     return { ok: !!a?.token && adminTokens.has(a.token) };
+  },
+  getSettings(a) {
+    const row = playerSettings.get(String(a?.logId || ""));
+    return {
+      settings: row?.settings ?? "",
+      updatedAtMs: row?.updatedAtMs ?? 0,
+    };
+  },
+  saveSettings(a) {
+    const id = String(a?.logId || "");
+    const updatedAtMs = Math.max(0, Math.floor(Number(a?.updatedAtMs) || 0));
+    const row = playerSettings.get(id);
+    if (!id || (row && row.updatedAtMs > updatedAtMs)) {
+      return { ok: false, updatedAtMs: row?.updatedAtMs ?? 0 };
+    }
+    playerSettings.set(id, {
+      settings: String(a?.settings || "").slice(0, 16000), updatedAtMs,
+    });
+    return { ok: true, updatedAtMs };
   },
   getShift() {
     const since = now() - 20000;

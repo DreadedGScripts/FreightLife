@@ -6,10 +6,11 @@ import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import {
   FANCY_LIFT, LIFT_COLORS, MAT, NOAH_LOOK, ball, box, buildCarTrailer,
   buildDrone, buildFancyTrim, buildForklift, buildFreight, buildHeli,
-  buildOperator, buildPickup, canvasTex, cyl, mat, nameSprite, pick, rbox,
+  buildOperator, buildPickup, buildRcPilotGear, canvasTex, cyl, mat,
+  nameSprite, pick, rbox, rodBetween,
   rr, rnd, setSeed,
   type CharacterLook, type CustomerRig, type DroneRig, type FancyTrim,
-  type ForkliftRig, type FreightKind, type HeliRig,
+  type ForkliftRig, type FreightKind, type HeliRig, type RcPilotGear,
 } from "./builders";
 export { FANCY_LIFT, LIFT_COLORS };
 import {
@@ -278,6 +279,9 @@ export interface HudState {
     fpv: boolean;
     aircraft: "quad" | "heli";
     acro: boolean;
+    collective: number; // heli collective 0..1 (hover ~0.55)
+    landed: boolean; // heli on her skids
+    gate: string; // RC obstacle course progress ("" off-course)
   };
 }
 
@@ -366,6 +370,7 @@ interface RemotePlayer {
   trails: LightTrail[];
   droneRig: DroneRig;
   heliRig: HeliRig;
+  pilotGear: RcPilotGear; // goggles + transmitter while flying
   hostlerRig: HostlerRig;
   walker: PersonRig;
   character: string;
@@ -913,7 +918,8 @@ class LightTrail {
  *  inverts, and explicit device/axis mapping (-1 = auto-detect). */
 export interface HotasSettings {
   aircraft: "quad" | "heli";
-  acro: boolean; // full manual control: flips, loops, inverted
+  acro: boolean; // drone only: full manual flips (heli always is)
+  cockpit: boolean; // heli deploys into the cockpit seat
   sensitivity: number; // cyclic (pitch/roll) 0.3..2
   yawSensitivity: number;
   throttleSensitivity: number;
@@ -931,7 +937,7 @@ export interface HotasSettings {
   camDev: number; camBtn: number; // -1 = stick button 1
 }
 export const DEFAULT_HOTAS: HotasSettings = {
-  aircraft: "quad", acro: false,
+  aircraft: "quad", acro: false, cockpit: false,
   sensitivity: 1, yawSensitivity: 1, throttleSensitivity: 1,
   deadzone: 0.08, expo: 0.35,
   invertPitch: false, invertRoll: false,
@@ -998,18 +1004,46 @@ export class Game {
   private dronePitch = 0; // visual tilt
   private droneRoll = 0;
   private droneFpv = false;
-  // acro (full manual) attitude: quaternion so loops/rolls/inverted
-  // all work; heli collective is a position (-1..1, hover ~0.41,
-  // negative pitch holds her inverted like a real 3D heli)
+  // full-manual attitude: quaternion so loops/rolls/inverted all
+  // work. Heli collective is a position 0..1 (idle..full, hover
+  // ~0.55) that stays where the pilot leaves it.
   private droneQuat = new THREE.Quaternion();
-  private heliCollective = 0.41;
+  private heliCollective = 0.55;
+  private heliAngVel = new THREE.Vector3(); // body rates rad/s
+  private heliRotor = 1; // rotor speed 0..1 (spool/idle/governed)
+  private heliRotorAngle = 0;
+  private heliGrounded = false;
+  private heliCyclic = new THREE.Vector2(); // pitch, roll inputs
+  private heliYawIn = 0;
+  private heliLandToastAt = -99;
+  // cockpit head-look (drag in first person) + chase orbit offset
+  private headYaw = 0;
+  private headPitch = 0;
+  // RC obstacle course (gates/solids, RC mode only)
+  private rcCourse: THREE.Group | null = null;
+  private rcGates: Array<{
+    pos: THREE.Vector3; axis: "x" | "z"; radius: number;
+    mat: THREE.MeshStandardMaterial; ring: THREE.Mesh;
+  }> = [];
+  private rcSolids: Array<{
+    minX: number; maxX: number; minZ: number; maxZ: number;
+    bottom: number; top: number;
+  }> = [];
+  private rcGateIdx = 0;
+  private rcLapStart = 0;
+  private rcPrevPos = new THREE.Vector3();
+  private rcClipToastAt = -99;
+  // RC pilot avatar: your character stands still on the dock with
+  // goggles + transmitter while you fly (David)
+  private pilotGear: RcPilotGear | null = null;
+  private pilotStand = new THREE.Vector3(0, 0, 20.5);
+  private pilotFacing = 0;
   private dronePadName = "";
   private dronePropSpin = 0;
   private heliRig: HeliRig | null = null;
   private hotas: HotasSettings = { ...DEFAULT_HOTAS };
   private droneBoostBtn = false;
   private droneCamBtn = false;
-  private vrsToastAt = -99;
   private rcMode = false; // clear dock, nobody home, just fly
   private forkH = 0.06;
   private sideShift = 0; // carriage lateral offset, +right
@@ -1972,6 +2006,16 @@ export class Game {
     if (k === "y" && this.running) this.toggleAcro();
     if (k === "c" && this.droneMode) {
       this.droneFpv = !this.droneFpv;
+      if (this.hotas.aircraft === "heli") {
+        this.hotas = { ...this.hotas, cockpit: this.droneFpv };
+      }
+      this.headYaw = 0;
+      this.headPitch = 0;
+      if (this.hotas.aircraft === "heli") {
+        this.showToast(this.droneFpv
+          ? "🪟 Cockpit — you're in the seat. Drag to look around, C for chase."
+          : "🚁 Chase cam — C back into the cockpit.", false);
+      }
       this.emitHud();
     } else if (k === "c") this.toggleCamera();
     if (k === "v") this.resetCamera();
@@ -2903,6 +2947,21 @@ export class Game {
         this.previewSpin += dx * 0.012; // drag spins the preview
         return;
       }
+      if (this.droneMode && this.droneFpv) {
+        // cockpit head-look: drag turns your head in the seat
+        this.headYaw = THREE.MathUtils.clamp(
+          this.headYaw - dx * 0.005, -2.4, 2.4);
+        this.headPitch = THREE.MathUtils.clamp(
+          this.headPitch - dy * 0.004, -0.9, 0.7);
+        return;
+      }
+      if (this.droneMode) {
+        // chase orbit around the aircraft
+        this.camYaw -= dx * 0.006;
+        this.camPitch = THREE.MathUtils.clamp(
+          this.camPitch + dy * 0.004, -0.15, 1.1);
+        return;
+      }
       // On the forklift in operator/auto view, ANY drag (left, right
       // or touch) looks around from the seat — it never kicks you
       // out to chase. C / V are the way out of the operator shot.
@@ -3089,12 +3148,16 @@ export class Game {
       Math.floor(Math.random() * 2000000000) + 11;
     this.resetWorld();
     if (this.rcMode) this.clearDockForRc();
-    else this.setNpcVisible(true);
+    else {
+      this.setNpcVisible(true);
+      if (this.rcCourse) this.rcCourse.visible = false;
+    }
     if (opts?.seconds) this.timeLeft = opts.seconds;
     else if (opts?.shiftMins) this.timeLeft = opts.shiftMins * 60;
     this.running = true;
     this.ended = "";
     this.droneMode = false;
+    this.clearLocalPilot();
     this.syncAircraftVisibility();
     this.radioUnlocked = true;
     this.startRadio(); // dock radio takes over from the menu song
@@ -3137,6 +3200,8 @@ export class Game {
       // 4.2m up: chase cam rides 2.4m over her and the hall roof
       // is 9m — spawning at 7m put the lens above the roof membrane
       this.dronePos.set(spawnX, 4.2 + Math.floor(slot / 5) * 1.2, spawnZ);
+      this.pilotStand.set(spawnX, 0, 20.5);
+      this.pilotFacing = 0;
       this.droneVel.set(0, 0, 0);
       this.droneYaw = Math.PI;
       this.camPos.set(spawnX, 9.5, spawnZ + 9);
@@ -3150,8 +3215,8 @@ export class Game {
       const icon = this.hotas.aircraft === "heli" ? "🚁" : "🛸";
       this.showToast(
         opts?.coop
-          ? `${icon} CO-OP RC — ${craft} over a clear dock, crew in the air with you. M swaps to the ${swap}, Y acro flips, pause menu leaves.`
-          : `${icon} RC MODE — ${craft} over a clear dock, nobody home. M swaps to the ${swap}, N recalls, pause menu leaves.`,
+          ? `${icon} CO-OP RC — ${craft} on the obstacle course, crew in the air with you. Follow the pulsing gates, land on the pads. M swaps to the ${swap}, C cockpit, pause menu leaves.`
+          : `${icon} RC MODE — ${craft} on the obstacle course. Follow the pulsing gates 1-8, fly under the arch, land on the pads. M swaps to the ${swap}, C cockpit, N recalls.`,
         false,
       );
     } else if (this.gameMode === "hostler") {
@@ -3194,6 +3259,9 @@ export class Game {
     }
     this.setNpcVisible(false);
     this.timeLeft = 3600;
+    this.buildRcCourse();
+    if (this.rcCourse) this.rcCourse.visible = true;
+    this.rcGateIdx = 0;
   }
   private setNpcVisible(v: boolean) {
     this.supervisor.group.visible = v;
@@ -3208,8 +3276,14 @@ export class Game {
     if (this.brockLift) this.brockLift.group.visible = v && !this.brockSuppressed;
     if (this.brockPerson) this.brockPerson.group.visible = v && !this.brockSuppressed;
     if (this.brockProp) this.brockProp.visible = v;
-    if (this.aiHostlerRig) this.aiHostlerRig.group.visible = v;
-    this.hostlerRig.group.visible = v;
+    // Semis are yard-only: the player's hostler tractor shows only in
+    // hostler mode, the AI hostler only while it's actually working
+    // the yard. Forcing either visible here parked a semi in the
+    // middle of the dock during dock shifts (David 2026-12-27).
+    if (this.aiHostlerRig) {
+      this.aiHostlerRig.group.visible = v && this.aiHostlerOn;
+    }
+    this.hostlerRig.group.visible = v && this.gameMode === "hostler";
     this.supVape.visible = false;
     this.supCloud.visible = false;
   }
@@ -3357,6 +3431,8 @@ export class Game {
         walker.group.add(wlabel);
         walker.group.visible = false;
         this.scene.add(walker.group);
+        const pilotGear = buildRcPilotGear();
+        walker.group.add(pilotGear.group);
         const palletProp = buildFreight("boxes", 1.15);
         palletProp.visible = false;
         this.scene.add(palletProp);
@@ -3385,7 +3461,7 @@ export class Game {
         remote = {
           name: p.name,
           rig, lift: liftIdx, trim: null, trails: [], droneRig, heliRig,
-          hostlerRig, walker, character,
+          hostlerRig, walker, pilotGear, character,
           target: new THREE.Vector3(p.x, groundY(p.x, p.z), p.z),
           heading: p.heading, forkH: p.forkH, tilt: p.tilt ?? 0,
           sideShift: p.sideShift ?? 0,
@@ -4553,8 +4629,11 @@ export class Game {
         this.bark(this.ambientFlip ? "dockLife" : "unhinged");
       }
     }
-    if (this.running && !this.rcMode) {
+    if (this.running) {
+      // remotes update in RC too — co-op pilots fly the same dock
       this.updateRemotes(dt);
+    }
+    if (this.running && !this.rcMode) {
       if (this.syncAuthority) this.updateAiHostler(dt);
       this.updateRemoteYard(dt); // self-guards when we own the yard
       this.updateTraffic(dt); // road semis (owner simulates)
@@ -7592,7 +7671,9 @@ export class Game {
   }
 
   private updateRemotes(dt: number) {
+    let remoteIdx = 0;
     for (const remote of this.remotes.values()) {
+      remoteIdx++;
       const onFoot = remote.mode.startsWith("foot");
       const flying = remote.mode === "drone" || remote.mode === "heli";
       // legacy clients flagged the heli with tilt=1 on mode "drone"
@@ -7607,7 +7688,8 @@ export class Game {
             : remote.rig.group;
       remote.rig.group.visible = remote.mode === "drive";
       remote.hostlerRig.group.visible = remote.mode === "hostler";
-      remote.walker.group.visible = onFoot;
+      remote.walker.group.visible = onFoot || flying;
+      remote.pilotGear.group.visible = flying;
       remote.droneRig.group.visible = flying && !isHeli;
       remote.heliRig.group.visible = flying && isHeli;
       if (flying) {
@@ -7663,6 +7745,23 @@ export class Game {
       } else {
         active.rotation.y = newYaw;
       }
+      if (flying) {
+        // their character stands still with goggles + transmitter:
+        // RC = pilot line along the south wall, shift = beside
+        // their parked lift. Head tracks their aircraft.
+        const stand = this.rcMode
+          ? new THREE.Vector3(
+              -28 + (remoteIdx % 8) * 8, 0, 22.6)
+          : new THREE.Vector3(
+              remote.rig.group.position.x + 2.1,
+              groundY(remote.rig.group.position.x + 2.1,
+                remote.rig.group.position.z),
+              remote.rig.group.position.z);
+        this.poseRcPilot(
+          remote.walker, remote.pilotGear, stand,
+          this.rcMode ? 0 : remote.rig.group.rotation.y,
+          active.position, 0, 0, 0);
+      }
       remote.rig.carriage.position.y = CARRIAGE_BASE_Y + remote.forkH;
       remote.rig.carriage.position.x = flying ? 0 : remote.sideShift;
       remote.rig.mast.rotation.x = flying ? 0 : remote.tilt;
@@ -7716,7 +7815,9 @@ export class Game {
     if (this.droneMode) {
       return {
         text: this.hotas.aircraft === "heli"
-          ? "🚁 Little Bird — Shift/Ctrl collective, W/S+A/D cyclic, Q/E yaw. Bank to turn, flare to brake. M swaps aircraft, Y acro flips, N recalls."
+          ? (this.heliGrounded
+            ? "🚁 On her skids — raise collective past hover to lift off. C cockpit · M swap · N recall."
+            : "🚁 Little Bird — Shift/Ctrl collective (stays put), W/S+A/D cyclic (holds attitude), Q/E pedals. C cockpit, M swap, N recall.")
           : "🛸 Drone survey — stick flies, throttle climbs, Q/E yaw. M swaps aircraft, Y acro flips, N recalls.",
         target: null,
       };
@@ -8083,7 +8184,10 @@ export class Game {
   leaveToMenu() {
     this.rcMode = false;
     this.droneMode = false;
+    if (this.rcCourse) this.rcCourse.visible = false;
+    this.clearLocalPilot();
     this.setNpcVisible(true);
+    this.hostlerRig.group.visible = false; // no semi in the menu shot
     this.running = false;
     this.radioEl?.pause(); // menu song takes over (App side)
     this.radioPlaying = false;
@@ -8149,11 +8253,33 @@ export class Game {
       return;
     }
     if (this.droneMode) {
+      // wider lens in the seat so panel/frame/limbs read
+      const wantFov = this.droneFpv &&
+        this.hotas.aircraft === "heli" ? 74 : 56;
+      if (Math.abs(this.camera.fov - wantFov) > 0.1) {
+        this.camera.fov += (wantFov - this.camera.fov) *
+          Math.min(1, dt * 7);
+        this.camera.updateProjectionMatrix();
+      }
       const fwd = new THREE.Vector2(
         -Math.sin(this.droneYaw), -Math.cos(this.droneYaw));
-      if (this.droneFpv && this.hotas.acro) {
-        // true FPV: lens bolted to the airframe — flips roll the
-        // whole world, inverted is inverted
+      if (this.droneFpv && this.hotas.aircraft === "heli") {
+        // COCKPIT (David): eye in the seat, looking through the
+        // windshield — panel, cyclic, collective, pedals, knees
+        // and frame all in view. Head-look drag offsets the gaze;
+        // a whisper of rotor shake sells sitting in her.
+        const shake = this.heliRotor *
+          (this.heliGrounded ? 0.0016 : 0.0028);
+        const eye = new THREE.Vector3(
+          Math.sin(this.elapsed * 47) * shake,
+          0.22 + Math.sin(this.elapsed * 53) * shake,
+          -0.08).applyQuaternion(this.droneQuat);
+        this.camera.position.copy(this.dronePos).add(eye);
+        this.camera.quaternion.copy(this.droneQuat).multiply(
+          new THREE.Quaternion().setFromEuler(new THREE.Euler(
+            -0.15 + this.headPitch, this.headYaw, 0, "YXZ")));
+      } else if (this.droneFpv && this.hotas.acro) {
+        // drone acro FPV: lens bolted to the airframe
         const nose = new THREE.Vector3(0, -0.05, -0.35)
           .applyQuaternion(this.droneQuat);
         this.camera.position.copy(this.dronePos).add(nose);
@@ -8161,7 +8287,7 @@ export class Game {
           new THREE.Quaternion().setFromEuler(
             new THREE.Euler(-0.12, 0, 0)));
       } else if (this.droneFpv) {
-        // gimbal cam: sit at the nose, look where it points,
+        // drone gimbal cam: sit at the nose, look where it points,
         // horizon mostly level with a hint of bank
         this.camera.position.set(
           this.dronePos.x + fwd.x * 0.3,
@@ -8174,11 +8300,14 @@ export class Game {
         this.camera.lookAt(look);
         this.camera.rotation.z += this.droneRoll * 0.35;
       } else {
+        // chase, drag to orbit around her (camYaw/camPitch),
+        // eases back behind when you let go of the drag
         const back = this.hotas.aircraft === "heli" ? 8.5 : 6.5;
+        const orbitYaw = this.droneYaw + this.camYaw;
         const desired = new THREE.Vector3(
-          this.dronePos.x - fwd.x * back,
-          this.dronePos.y + 2.4,
-          this.dronePos.z - fwd.y * back);
+          this.dronePos.x + Math.sin(orbitYaw) * back,
+          this.dronePos.y + 1.2 + this.camPitch * 3,
+          this.dronePos.z + Math.cos(orbitYaw) * back);
         // indoors the lens stays under the 9m roof until the
         // aircraft herself punches through it
         if (this.dronePos.y < 8.6 &&
@@ -8189,9 +8318,12 @@ export class Game {
         this.camera.position.lerp(
           desired, Math.min(1, dt * 4.5));
         this.camera.lookAt(
-          this.dronePos.x + fwd.x * 6,
-          this.dronePos.y - 0.6,
-          this.dronePos.z + fwd.y * 6);
+          this.dronePos.x + fwd.x * 4,
+          this.dronePos.y - 0.4,
+          this.dronePos.z + fwd.y * 4);
+        if (!this.camDrag) {
+          this.camYaw += (0 - this.camYaw) * Math.min(1, dt * 0.7);
+        }
       }
       return;
     }
@@ -8843,15 +8975,43 @@ export class Game {
   // ---------------------------------------------------------- drone / RC heli
   setHotasSettings(h: HotasSettings) {
     const acroChanged = h.acro !== this.hotas.acro;
+    const aircraftChanged = h.aircraft !== this.hotas.aircraft;
+    const cockpitChanged = h.cockpit !== this.hotas.cockpit;
     this.hotas = { ...h };
-    if (acroChanged && this.droneMode) this.enterFlightMode(h.acro);
+    if (cockpitChanged && this.droneMode &&
+        this.hotas.aircraft === "heli") {
+      this.droneFpv = h.cockpit;
+      this.headYaw = 0;
+      this.headPitch = 0;
+    }
+    if (aircraftChanged && this.droneMode) this.resetHeliState();
+    if (acroChanged && this.droneMode &&
+        this.hotas.aircraft === "quad") this.enterFlightMode(h.acro);
     this.syncAircraftVisibility();
     this.emitHud();
   }
-  /** Y key / banner button: STABLE (self-levelling, auto-hover)
-   *  <-> ACRO (full manual: stick = rotation rate, loops, barrel
-   *  rolls, inverted flight, collective through zero on the heli). */
+  /** Fresh heli state: hover collective, rotor governed, airborne,
+   *  no leftover rates — used on deploy and aircraft swap. */
+  private resetHeliState() {
+    this.heliCollective = 0.55;
+    this.heliAngVel.set(0, 0, 0);
+    this.heliRotor = 1;
+    this.heliGrounded = false;
+    this.heliCyclic.set(0, 0);
+    this.heliYawIn = 0;
+    this.headYaw = 0;
+    this.headPitch = 0;
+    this.camYaw = 0;
+  }
+  /** Y key: drone STABLE <-> ACRO. The Little Bird is always
+   *  full-manual, so Y just explains that while she's selected. */
   toggleAcro() {
+    if (this.hotas.aircraft === "heli") {
+      this.showToast(
+        "🚁 Little Bird is always full-manual — hold cyclic to roll her all the way around, centre it to hold attitude. C for the cockpit.",
+        false);
+      return;
+    }
     this.hotas = { ...this.hotas, acro: !this.hotas.acro };
     if (this.droneMode) this.enterFlightMode(this.hotas.acro);
     this.showToast(
@@ -8865,7 +9025,6 @@ export class Game {
     if (acro) {
       this.droneQuat.setFromEuler(new THREE.Euler(
         -this.dronePitch, this.droneYaw, this.droneRoll, "YXZ"));
-      this.heliCollective = 0.41;
     } else {
       // recover upright on the current heading, keep the speed
       const nose = new THREE.Vector3(0, 0, -1)
@@ -8887,11 +9046,19 @@ export class Game {
       ...this.hotas,
       aircraft: this.hotas.aircraft === "quad" ? "heli" : "quad",
     };
+    if (this.droneMode) {
+      // swap in place, upright on the current heading, hover power
+      this.droneQuat.setFromEuler(
+        new THREE.Euler(0, this.droneYaw, 0, "YXZ"));
+      this.dronePitch = 0;
+      this.droneRoll = 0;
+      this.resetHeliState();
+    }
     this.syncAircraftVisibility();
     if (this.droneMode) this.poseAircraft(0, true);
     this.showToast(
       this.hotas.aircraft === "heli"
-        ? "🚁 Little Bird — collective climbs, cyclic flies, bank to turn"
+        ? "🚁 Little Bird — full manual: cyclic holds attitude, collective stays put, C cockpit, ease her down to land"
         : "🛸 Survey drone — stick flies, throttle climbs",
       false);
     this.emitHud();
@@ -8926,6 +9093,21 @@ export class Game {
     this.droneMode = !this.droneMode;
     if (this.droneMode) {
       const spot = this.playerSpot();
+      // your character stands still with goggles + transmitter:
+      // RC = pilot line along the south wall facing the course,
+      // shift = beside wherever you were working
+      if (this.rcMode) {
+        this.pilotStand.set(0, 0, 20.5);
+        this.pilotFacing = 0; // face north into the dock
+      } else if (spot.onFoot) {
+        this.pilotStand.set(spot.x, groundY(spot.x, spot.z), spot.z);
+        this.pilotFacing = this.footHeading;
+      } else {
+        this.pilotStand.set(
+          spot.x + 2.1, groundY(spot.x + 2.1, spot.z), spot.z);
+        this.pilotFacing = this.gameMode === "hostler"
+          ? this.hostler.heading : this.heading;
+      }
       this.dronePos.set(spot.x, groundY(spot.x, spot.z) + 5.5, spot.z);
       this.droneVel.set(0, 0, 0);
       this.droneYaw = this.gameMode === "hostler"
@@ -8934,7 +9116,10 @@ export class Game {
       this.droneRoll = 0;
       this.droneQuat.setFromEuler(
         new THREE.Euler(0, this.droneYaw, 0, "YXZ"));
-      this.heliCollective = 0.41;
+      this.resetHeliState();
+      if (this.hotas.aircraft === "heli") {
+        this.droneFpv = this.hotas.cockpit;
+      }
       // lens starts behind her, not travelling through walls
       const back = this.hotas.aircraft === "heli" ? 8.5 : 6.5;
       this.camera.position.set(
@@ -8944,10 +9129,11 @@ export class Game {
       this.speed = 0;
       this.showToast(
         this.hotas.aircraft === "heli"
-          ? "🚁 Little Bird up — collective climbs, cyclic flies, bank to turn. N recalls"
+          ? "🚁 Little Bird up — full manual. C cockpit, hold roll to go all the way around, ease collective down to land. N recalls"
           : "🛸 Drone up — HOTAS stick + throttle, Q/E yaw, N recalls",
         false);
     } else {
+      this.clearLocalPilot();
       this.showToast("Aircraft recalled — back to work", false);
     }
     this.syncAircraftVisibility();
@@ -9038,6 +9224,319 @@ export class Game {
       .join(" + ");
     return out;
   }
+  /** Highest landable surface under a point: dock/yard floor, or
+   *  the top of an RC obstacle (crate stack, raised pad) when the
+   *  aircraft is actually above that top — never the underside of
+   *  the arch beam she's flying under. */
+  private surfaceY(x: number, z: number): number {
+    let y = groundY(x, z);
+    if (this.rcMode) {
+      for (const s of this.rcSolids) {
+        if (x >= s.minX && x <= s.maxX && z >= s.minZ && z <= s.maxZ &&
+            s.top <= this.dronePos.y - 0.4 && s.top > y) {
+          y = s.top;
+        }
+      }
+    }
+    return y;
+  }
+
+  /** RC obstacle course (David): 8 numbered gates around the hall
+   *  (next gate pulses), slalom pylons, crate stacks, a fly-under
+   *  arch, a ground pad and a raised pad to land on. Same layout
+   *  for everyone, so co-op crews fly the identical course. */
+  private buildRcCourse() {
+    if (this.rcCourse) return;
+    const course = new THREE.Group();
+    this.rcCourse = course;
+    course.visible = false;
+    const solid = (
+      cx: number, cz: number, w: number, d: number,
+      bottom: number, top: number,
+    ) => this.rcSolids.push({
+      minX: cx - w / 2, maxX: cx + w / 2,
+      minZ: cz - d / 2, maxZ: cz + d / 2, bottom, top,
+    });
+    // ---- gates
+    const gateDefs: Array<[number, number, number, "x" | "z"]> = [
+      [0, 3.4, 17, "z"], [17, 4.8, 15, "x"], [30, 3.4, 4, "z"],
+      [24, 5.8, -13, "x"], [6, 3.6, -18, "z"], [-14, 5.2, -15, "x"],
+      [-29, 3.4, -4, "z"], [-24, 4.6, 11, "x"],
+    ];
+    gateDefs.forEach(([x, y, z, axis], i) => {
+      const color = i % 2 ? 0x14c8dc : 0xff7a1a;
+      const gateMat = new THREE.MeshStandardMaterial({
+        color, emissive: color, emissiveIntensity: 0.7,
+        roughness: 0.4,
+      });
+      const ring = new THREE.Mesh(
+        new THREE.TorusGeometry(2.3, 0.13, 10, 40), gateMat);
+      ring.position.set(x, y, z);
+      if (axis === "x") ring.rotation.y = Math.PI / 2;
+      ring.castShadow = true;
+      course.add(ring);
+      const label = nameSprite(`GATE ${i + 1}`, i % 2 ? "#7fe8f4" : "#ffb35c");
+      label.position.set(x, y + 2.85, z);
+      course.add(label);
+      // low gates stand on legs, high gates hang from the roof
+      const legMat = mat(0x2b3038, 0.7, 0.3);
+      if (y <= 3.8) {
+        for (const s of [-1, 1]) {
+          const foot = axis === "z"
+            ? new THREE.Vector3(x + s * 2.5, 0, z)
+            : new THREE.Vector3(x, 0, z + s * 2.5);
+          const hip = axis === "z"
+            ? new THREE.Vector3(x + s * 1.7, y - 1.55, z)
+            : new THREE.Vector3(x, y - 1.55, z + s * 1.7);
+          course.add(rodBetween(foot, hip, 0.055, legMat));
+          course.add(cyl(0.32, 0.38, 0.12, legMat, foot.x, 0.06, foot.z, 14));
+        }
+      } else {
+        for (const s of [-1, 1]) {
+          const top = axis === "z"
+            ? new THREE.Vector3(x + s * 1.7, 9, z)
+            : new THREE.Vector3(x, 9, z + s * 1.7);
+          const hip = axis === "z"
+            ? new THREE.Vector3(x + s * 1.7, y + 1.55, z)
+            : new THREE.Vector3(x, y + 1.55, z + s * 1.7);
+          course.add(rodBetween(hip, top, 0.03, legMat));
+        }
+      }
+      this.rcGates.push({
+        pos: new THREE.Vector3(x, y, z), axis, radius: 2.3,
+        mat: gateMat, ring,
+      });
+    });
+    // ---- slalom pylons (striped, solid)
+    const stripeTex = canvasTex(64, 256, (g, w, h) => {
+      for (let i = 0; i < 8; i++) {
+        g.fillStyle = i % 2 ? "#f2f0ea" : "#e85d04";
+        g.fillRect(0, i * h / 8, w, h / 8);
+      }
+    }, [2, 1]);
+    for (const [x, z] of [[-16, 2], [16, -4], [-4, -12], [20, 8]] as const) {
+      const pole = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.2, 0.26, 6.5, 14),
+        new THREE.MeshStandardMaterial({ map: stripeTex, roughness: 0.6 }));
+      pole.position.set(x, 3.25, z);
+      pole.castShadow = true;
+      course.add(pole);
+      course.add(ball(0.3, mat(0xffd21f, 0.5), x, 6.65, z));
+      course.add(cyl(0.55, 0.65, 0.18, mat(0x2b3038, 0.8), x, 0.09, z, 16));
+      solid(x, z, 0.55, 0.55, 0, 6.5);
+    }
+    // ---- crate stacks (solid, landable tops)
+    const crate = (
+      x: number, z: number, w: number, h: number, d: number, color: number,
+    ) => {
+      course.add(rbox(w, h, d, mat(color, 0.85), x, h / 2, z, 0.06));
+      course.add(rbox(w + 0.12, 0.14, d + 0.12, mat(0x2b3038, 0.8),
+        x, h - 0.07, z, 0.04));
+      for (const s of [-1, 1]) {
+        course.add(box(w * 0.96, 0.22, 0.04, mat(0xffd21f, 0.6),
+          x, h * 0.55, z + s * (d / 2 + 0.01)));
+      }
+      solid(x, z, w, d, 0, h);
+    };
+    crate(-20, 18.5, 4, 2.4, 3.6, 0x2e6da4);
+    crate(22, 19.5, 5, 3.2, 3.6, 0xb3541e);
+    crate(-35, -17, 6, 4, 5, 0x4a6741);
+    crate(35, -18, 6, 2.8, 5, 0x5b5f6e);
+    // ---- fly-under arch on the west straight (before gate 7)
+    const archMat = mat(0x7a2fd0, 0.6, 0.15);
+    for (const sx of [-1, 1]) {
+      course.add(rbox(1.1, 4.4, 1.1, archMat, -29 + sx * 3.4, 2.2, 6, 0.08));
+      solid(-29 + sx * 3.4, 6, 1.1, 1.1, 0, 4.4);
+    }
+    course.add(rbox(8.4, 1.1, 1.3, archMat, -29, 4.85, 6, 0.08));
+    course.add(box(8.4, 0.24, 0.05, mat(0xffd21f, 0.6), -29, 4.42, 5.32));
+    solid(-29, 6, 8.4, 1.3, 4.3, 5.4);
+    const archLabel = nameSprite("FLY UNDER", "#d8b4fe");
+    archLabel.position.set(-29, 6.1, 6);
+    course.add(archLabel);
+    // ---- landing pads: ground pad + raised precision pad
+    const padTex = canvasTex(256, 256, (g, w, h) => {
+      g.fillStyle = "#23272e"; g.fillRect(0, 0, w, h);
+      g.strokeStyle = "#ffd21f"; g.lineWidth = 12;
+      g.beginPath(); g.arc(w / 2, h / 2, 104, 0, Math.PI * 2); g.stroke();
+      g.fillStyle = "#ffd21f";
+      g.font = "900 130px Arial"; g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.fillText("H", w / 2, h / 2 + 6);
+    });
+    const pad = (x: number, y: number, z: number, r: number) => {
+      const m = new THREE.Mesh(
+        new THREE.CircleGeometry(r, 36),
+        new THREE.MeshStandardMaterial({ map: padTex, roughness: 0.85 }));
+      m.rotation.x = -Math.PI / 2;
+      m.position.set(x, y, z);
+      m.receiveShadow = true;
+      course.add(m);
+      for (let i = 0; i < 8; i++) {
+        const a = i / 8 * Math.PI * 2;
+        course.add(ball(0.07, new THREE.MeshStandardMaterial({
+          color: 0x22ff88, emissive: 0x22ff88, emissiveIntensity: 2.2,
+        }), x + Math.cos(a) * (r + 0.12), y + 0.05, z + Math.sin(a) * (r + 0.12)));
+      }
+    };
+    pad(33, 0.03, 13, 2.8);
+    // raised platform pad, west side: precision landing challenge
+    course.add(rbox(5.4, 2.2, 5.4, mat(0x3d434e, 0.8), -35, 1.1, 13, 0.06));
+    course.add(box(5.5, 0.18, 5.5, mat(0xffd21f, 0.65), -35, 2.12, 13));
+    solid(-35, 13, 5.4, 5.4, 0, 2.2);
+    pad(-35, 2.23, 13, 2.3);
+    const padLabel = nameSprite("LAND HERE", "#ffe9a8");
+    padLabel.position.set(-35, 3.6, 13);
+    course.add(padLabel);
+    this.scene.add(course);
+  }
+
+  /** Per-frame course logic: next-gate pulse, gate pass/clip,
+   *  solid obstacle collision. */
+  private updateRcCourse(prev: THREE.Vector3) {
+    const pos = this.dronePos;
+    this.rcGates.forEach((gate, i) => {
+      const isNext = i === this.rcGateIdx;
+      gate.mat.emissiveIntensity = isNext
+        ? 1.7 + Math.sin(this.elapsed * 6) * 0.8 : 0.55;
+      const sc = isNext ? 1 + Math.sin(this.elapsed * 6) * 0.03 : 1;
+      gate.ring.scale.set(sc, sc, sc);
+    });
+    // gate crossing (either direction counts)
+    const gate = this.rcGates[this.rcGateIdx];
+    if (gate) {
+      const a = gate.axis === "z" ? prev.z - gate.pos.z : prev.x - gate.pos.x;
+      const b = gate.axis === "z" ? pos.z - gate.pos.z : pos.x - gate.pos.x;
+      if (a !== 0 && Math.sign(a) !== Math.sign(b)) {
+        const t = Math.abs(a) / (Math.abs(a) + Math.abs(b));
+        const cx = prev.x + (pos.x - prev.x) * t;
+        const cy = prev.y + (pos.y - prev.y) * t;
+        const cz = prev.z + (pos.z - prev.z) * t;
+        const radial = gate.axis === "z"
+          ? Math.hypot(cx - gate.pos.x, cy - gate.pos.y)
+          : Math.hypot(cz - gate.pos.z, cy - gate.pos.y);
+        if (radial < gate.radius - 0.2) {
+          if (this.rcGateIdx === 0) this.rcLapStart = this.elapsed;
+          this.rcGateIdx++;
+          if (this.rcGateIdx >= this.rcGates.length) {
+            const lap = this.elapsed - this.rcLapStart;
+            this.rcGateIdx = 0;
+            this.showToast(
+              `🏁 Course complete — ${lap.toFixed(1)}s lap! Gate 1 is lit again.`,
+              false);
+          } else {
+            this.showToast(
+              `✅ Gate ${this.rcGateIdx}/${this.rcGates.length} — next one is pulsing`,
+              false);
+          }
+          this.emitHud();
+        } else if (radial < gate.radius + 0.5) {
+          this.droneVel.multiplyScalar(0.45);
+          if (this.elapsed - this.rcClipToastAt > 4) {
+            this.rcClipToastAt = this.elapsed;
+            this.showToast("💥 Clipped the gate ring!", true);
+          }
+        }
+      }
+    }
+    // solid obstacles: push out sideways, bleed the speed
+    const r = this.hotas.aircraft === "heli" ? 0.65 : 0.45;
+    for (const s of this.rcSolids) {
+      if (pos.x < s.minX - r || pos.x > s.maxX + r ||
+          pos.z < s.minZ - r || pos.z > s.maxZ + r) continue;
+      if (pos.y >= s.top + 0.4 || pos.y < s.bottom - 0.4) continue;
+      const pushL = pos.x - (s.minX - r);
+      const pushR = (s.maxX + r) - pos.x;
+      const pushN = pos.z - (s.minZ - r);
+      const pushS = (s.maxZ + r) - pos.z;
+      const min = Math.min(pushL, pushR, pushN, pushS);
+      if (min === pushL) { pos.x = s.minX - r; this.droneVel.x = Math.min(0, this.droneVel.x) * -0.25; }
+      else if (min === pushR) { pos.x = s.maxX + r; this.droneVel.x = Math.max(0, this.droneVel.x) * -0.25; }
+      else if (min === pushN) { pos.z = s.minZ - r; this.droneVel.z = Math.min(0, this.droneVel.z) * -0.25; }
+      else { pos.z = s.maxZ + r; this.droneVel.z = Math.max(0, this.droneVel.z) * -0.25; }
+      if (this.elapsed - this.rcClipToastAt > 4) {
+        this.rcClipToastAt = this.elapsed;
+        this.showToast("💥 Clipped an obstacle!", true);
+      }
+    }
+  }
+
+  /** Pose a character as an RC pilot (David): standing still on
+   *  the dock, goggles on, transmitter in both hands, head
+   *  tracking the aircraft. Tiny breathing/sway only — no walking. */
+  private poseRcPilot(
+    person: PersonRig, gear: RcPilotGear,
+    stand: THREE.Vector3, facing: number,
+    aircraftPos: THREE.Vector3,
+    stickPitch: number, stickRoll: number, stickThr: number,
+  ) {
+    person.group.visible = true;
+    person.group.position.copy(stand);
+    person.group.rotation.set(0, facing, 0);
+    gear.group.visible = true;
+    const sway = Math.sin(this.elapsed * 1.4 + stand.x) * 0.012;
+    person.legL.rotation.set(0.07, 0, 0.045);
+    person.legR.rotation.set(-0.07, 0, -0.045);
+    person.torso.rotation.set(0.05, 0, sway);
+    person.torso.position.y = 0.82 + Math.sin(this.elapsed * 1.8 + stand.x) * 0.006;
+    // arms forward/down to the transmitter, thumbs on the sticks
+    person.armL.rotation.set(0.68, 0, 0.2);
+    person.armR.rotation.set(0.68, 0, -0.2);
+    gear.stickR.rotation.x = -stickPitch * 0.4;
+    gear.stickR.rotation.z = -stickRoll * 0.4;
+    gear.stickL.rotation.x = -stickThr * 0.4;
+    // head tracks the aircraft through the goggles
+    const dx = aircraftPos.x - stand.x;
+    const dz = aircraftPos.z - stand.z;
+    let rel = Math.atan2(-dx, -dz) - facing;
+    while (rel > Math.PI) rel -= Math.PI * 2;
+    while (rel < -Math.PI) rel += Math.PI * 2;
+    const horiz = Math.max(1, Math.hypot(dx, dz));
+    const elev = Math.atan2(aircraftPos.y - 1.62, horiz);
+    person.head.rotation.y +=
+      (THREE.MathUtils.clamp(rel, -1.15, 1.15) - person.head.rotation.y) * 0.12;
+    person.head.rotation.x +=
+      (THREE.MathUtils.clamp(elev, -0.25, 0.85) - person.head.rotation.x) * 0.12;
+    person.head.rotation.z = sway * 0.6;
+  }
+
+  /** Local pilot avatar while flying; gear follows the walker rig
+   *  across character swaps. */
+  private poseLocalPilot() {
+    if (!this.pilotGear) this.pilotGear = buildRcPilotGear();
+    if (this.pilotGear.group.parent !== this.walker.group) {
+      this.walker.group.add(this.pilotGear.group);
+    }
+    // seated operator hides — you're standing out here now
+    this.player.operator.visible = false;
+    this.poseRcPilot(
+      this.walker, this.pilotGear, this.pilotStand, this.pilotFacing,
+      this.dronePos,
+      this.hotas.aircraft === "heli" ? this.heliCyclic.x : 0,
+      this.hotas.aircraft === "heli" ? this.heliCyclic.y : 0,
+      this.hotas.aircraft === "heli" ? this.heliCollective * 2 - 1 : 0);
+  }
+
+  /** Recall: goggles/transmitter away, character back to normal. */
+  private clearLocalPilot() {
+    if (this.pilotGear) this.pilotGear.group.visible = false;
+    this.walker.armL.rotation.set(0, 0, 0.06);
+    this.walker.armR.rotation.set(0, 0, -0.06);
+    this.walker.legL.rotation.set(0, 0, 0);
+    this.walker.legR.rotation.set(0, 0, 0);
+    this.walker.head.rotation.set(0, 0, 0);
+    this.walker.torso.rotation.set(0, 0, 0);
+    this.walker.torso.position.y = 0.82;
+    if (this.mode === "foot" && this.gameMode === "dock") {
+      this.walker.group.visible = true;
+      this.walker.group.position.copy(this.footPos);
+      this.walker.group.rotation.y = this.footHeading;
+    } else {
+      this.walker.group.visible = false;
+    }
+    this.player.operator.visible = this.mode !== "foot";
+  }
+
   private updateDrone(dt: number) {
     const heli = this.hotas.aircraft === "heli";
     const pad = this.readHotas();
@@ -9061,152 +9560,248 @@ export class Game {
     const throttle = THREE.MathUtils.clamp(
       blend(pad.throttle, kbThr), -1.25, 1.25);
     const boost = pad.boost || (!heli && k.has("shift"));
-    if (this.hotas.acro) {
-      this.updateAcro(dt, heli, pad.present,
+    this.rcPrevPos.copy(this.dronePos);
+    if (heli) {
+      // The Little Bird is always full-manual (David: realistic
+      // handling, roll all the way around, land her — no torque
+      // or other extra effects). ACRO/STABLE is a drone setting.
+      this.updateHeli(dt, pad.present,
         pitch, roll, yawIn, throttle, kbThr, boost);
+    } else if (this.hotas.acro) {
+      this.updateAcro(dt, pad.present,
+        pitch, roll, yawIn, throttle, kbThr, boost);
+    } else {
+      this.updateQuadStable(dt, pitch, roll, yawIn, throttle, boost);
+    }
+    if (this.rcMode) this.updateRcCourse(this.rcPrevPos);
+    this.poseAircraft(dt, true);
+    this.poseLocalPilot();
+    this.speed = 0;
+  }
+
+  /** Little Bird flight model (David 2026-12-27): realistic core,
+   *  nothing extra. Cyclic commands rotation RATE with inertia —
+   *  hold roll and she rolls all the way around, centre the stick
+   *  and she holds that attitude (no self-levelling, no auto-hover,
+   *  no torque yaw, no vortex ring). Collective is a position that
+   *  stays where you put it: bottom = idle, ~55% = hover, top =
+   *  full power, thrust along the mast against gravity and drag,
+   *  so banking/flaring/settling all come out of the physics.
+   *  Skids touch, settle, slide, spool down to idle, and lift off
+   *  again when collective + rotor speed say so. */
+  private updateHeli(
+    dt: number, padPresent: boolean,
+    pitch: number, roll: number, yawIn: number,
+    throttle: number, kbThr: number, boost: boolean,
+  ) {
+    const G = 9.8;
+    const HOVER = 0.55; // collective fraction that hovers
+    this.heliCyclic.set(pitch, roll);
+    this.heliYawIn = yawIn;
+    // ---- collective: lever position on HOTAS, walk-and-stay on keys
+    if (padPresent && kbThr === 0) {
+      const lever = THREE.MathUtils.clamp((throttle + 1) / 2, 0, 1);
+      this.heliCollective += (lever - this.heliCollective) *
+        Math.min(1, dt * 14);
+    } else if (kbThr !== 0) {
+      this.heliCollective = THREE.MathUtils.clamp(
+        this.heliCollective +
+          THREE.MathUtils.clamp(kbThr, -1, 1) * dt * 0.55, 0, 1);
+    }
+    // ---- rotor spool: governed in flight, idles down on the skids
+    // with the collective on the floor, spools back up to lift off
+    const rotorTarget =
+      this.heliGrounded && this.heliCollective < 0.12 ? 0.16 : 1;
+    const spoolRate = rotorTarget > this.heliRotor ? 0.5 : 0.22;
+    this.heliRotor += THREE.MathUtils.clamp(
+      rotorTarget - this.heliRotor, -spoolRate * dt, spoolRate * dt);
+    const thrust = G * (this.heliCollective / HOVER) *
+      this.heliRotor * this.heliRotor * (boost ? 1.15 : 1);
+
+    // ---- attitude: cyclic/pedals -> body rates with inertia.
+    // On the skids the airframe can't pitch/roll; pedals only bite
+    // when she's light (collective up toward hover).
+    const lightOnSkids = THREE.MathUtils.clamp(
+      (this.heliCollective - 0.2) / 0.35, 0, 1);
+    const targetRate = new THREE.Vector3(
+      this.heliGrounded ? 0 : -pitch * 2.6,
+      -yawIn * 1.7 * (this.heliGrounded ? lightOnSkids : 1),
+      this.heliGrounded ? 0 : -roll * 3.4,
+    );
+    const rateLag = 1 - Math.exp(-dt * (this.heliGrounded ? 7 : 4.2));
+    this.heliAngVel.lerp(targetRate, rateLag);
+
+    const steps = Math.max(1, Math.ceil(dt / 0.0083));
+    const h = dt / steps;
+    const dq = new THREE.Quaternion();
+    for (let i = 0; i < steps; i++) {
+      dq.setFromEuler(new THREE.Euler(
+        this.heliAngVel.x * h, this.heliAngVel.y * h,
+        this.heliAngVel.z * h, "XYZ"));
+      this.droneQuat.multiply(dq).normalize();
+
+      if (this.heliGrounded) {
+        // settle level on the skids (heading kept), skid friction
+        // holds her unless she's light, then she can slide/taxi
+        const level = new THREE.Quaternion().setFromEuler(
+          new THREE.Euler(0, this.droneYaw, 0, "YXZ"));
+        this.droneQuat.slerp(level, Math.min(1, h * 6));
+        const friction = 7 - lightOnSkids * 5.2;
+        const hs = Math.hypot(this.droneVel.x, this.droneVel.z);
+        if (hs > 0) {
+          const drop = Math.min(hs, friction * h);
+          this.droneVel.x -= this.droneVel.x / hs * drop;
+          this.droneVel.z -= this.droneVel.z / hs * drop;
+        }
+        this.droneVel.y = 0;
+        this.dronePos.x += this.droneVel.x * h;
+        this.dronePos.z += this.droneVel.z * h;
+        this.dronePos.y = this.surfaceY(this.dronePos.x, this.dronePos.z) + 0.55;
+        // lift off when thrust beats weight with the rotor up
+        if (thrust > G * 1.03 && this.heliRotor > 0.82) {
+          this.heliGrounded = false;
+          this.droneVel.y = 0.35;
+          this.showToast("🚁 Lifted off — she's yours", false);
+        }
+      } else {
+        const up = new THREE.Vector3(0, 1, 0)
+          .applyQuaternion(this.droneQuat);
+        this.droneVel.addScaledVector(up, thrust * h);
+        this.droneVel.y -= G * h;
+        // drag: momentum carries, flare/tilt bleeds speed naturally
+        const hs = Math.hypot(this.droneVel.x, this.droneVel.z);
+        const hDrag = Math.exp(-(0.11 + 0.004 * hs) * h);
+        this.droneVel.x *= hDrag;
+        this.droneVel.z *= hDrag;
+        this.droneVel.y *= Math.exp(
+          -(0.24 + 0.03 * Math.abs(this.droneVel.y)) * h);
+        const spd = this.droneVel.length();
+        if (spd > 36) this.droneVel.multiplyScalar(36 / spd);
+        this.dronePos.addScaledVector(this.droneVel, h);
+        this.touchDownHeli(up);
+      }
+      this.dronePos.x = THREE.MathUtils.clamp(this.dronePos.x, -78, 52);
+      this.dronePos.z = THREE.MathUtils.clamp(this.dronePos.z, -70, 52);
+      this.dronePos.y = Math.min(this.dronePos.y, 46);
+    }
+
+    // heading for chase cam / sync from the nose projection
+    const nose = new THREE.Vector3(0, 0, -1)
+      .applyQuaternion(this.droneQuat);
+    if (Math.hypot(nose.x, nose.z) > 0.2) {
+      this.droneYaw = Math.atan2(-nose.x, -nose.z);
+    }
+    this.dronePitch = THREE.MathUtils.clamp(-nose.y, -1, 1) * 0.6;
+    this.droneRoll = THREE.MathUtils.clamp(
+      new THREE.Vector3(1, 0, 0)
+        .applyQuaternion(this.droneQuat).y, -1, 1) * -0.6;
+    this.audio.setEngine(
+      0.12 + this.heliRotor * (0.25 + this.heliCollective * 0.45), false);
+  }
+
+  /** Skid contact: gentle + upright = landed; firm = bounce and a
+   *  warning; inverted or slamming = bent bird, reset on her skids. */
+  private touchDownHeli(up: THREE.Vector3) {
+    const floorY = this.surfaceY(this.dronePos.x, this.dronePos.z) + 0.55;
+    if (this.dronePos.y > floorY || this.droneVel.y > 0.5) return;
+    const sink = -this.droneVel.y;
+    const hs = Math.hypot(this.droneVel.x, this.droneVel.z);
+    this.dronePos.y = floorY;
+    if (up.y < 0.25 || sink > 8.5) {
+      // rotor strike / slam: put her back on her skids, idle
+      this.droneQuat.setFromEuler(
+        new THREE.Euler(0, this.droneYaw, 0, "YXZ"));
+      this.heliAngVel.set(0, 0, 0);
+      this.droneVel.set(0, 0, 0);
+      this.heliCollective = Math.min(this.heliCollective, 0.1);
+      this.heliGrounded = true;
+      this.showToast(
+        "💥 You bent the Little Bird — reset on her skids, collective idle. Spool her up and go again.",
+        true);
       return;
     }
+    if (up.y > 0.82 && sink < 4.2 && hs < 7) {
+      this.heliGrounded = true;
+      this.droneVel.y = 0;
+      this.heliAngVel.x = 0;
+      this.heliAngVel.z = 0;
+      if (this.elapsed - this.heliLandToastAt > 6) {
+        this.heliLandToastAt = this.elapsed;
+        this.showToast(
+          sink < 1.2 && hs < 2
+            ? "🛬 Greased it. Collective to the floor to idle, raise it past hover to lift off."
+            : "🛬 Landed. Collective to the floor to idle, raise it past hover to lift off.",
+          false);
+      }
+      return;
+    }
+    // hard arrival: bounce off the skids, keep flying (or not)
+    this.droneVel.y = Math.min(2.6, sink * 0.32);
+    this.droneVel.x *= 0.55;
+    this.droneVel.z *= 0.55;
+    this.heliAngVel.multiplyScalar(0.4);
+    if (this.elapsed - this.heliLandToastAt > 4) {
+      this.heliLandToastAt = this.elapsed;
+      this.showToast(
+        "⚠ Hard landing — level her, kill the drift, ease the collective down.",
+        true);
+    }
+  }
+
+  /** Quad, stable: self-levelling tilt-is-thrust with auto-hover. */
+  private updateQuadStable(
+    dt: number, pitch: number, roll: number, yawIn: number,
+    throttle: number, boost: boolean,
+  ) {
     const fwd = new THREE.Vector2(
       -Math.sin(this.droneYaw), -Math.cos(this.droneYaw));
     const right = new THREE.Vector2(
       Math.cos(this.droneYaw), -Math.sin(this.droneYaw));
-    const hSpeed0 = Math.hypot(this.droneVel.x, this.droneVel.z);
-    // yaw: pedals/twist/QE. Heli adds turn coordination (banking
-    // swings the nose around, WARDOGS-style) + a whisper of torque
-    // yaw when you pull collective.
-    let yawRate = yawIn * (heli ? 1.35 : 1.9);
-    if (heli) {
-      yawRate += -this.droneRoll *
-        Math.min(1, hSpeed0 / 14) * 1.15;
-      yawRate += throttle * 0.09;
-    }
-    this.droneYaw -= yawRate * dt;
-    if (heli) {
-      // Little Bird, arcadey: the rotor disc tilt IS the thrust.
-      // Cyclic tilts the disc (envelope-limited), the fuselage
-      // follows with lag, momentum carries a long way, and the
-      // assists (stability + auto-hover) only bite when the cyclic
-      // is near neutral — release to settle into a hover.
-      const tiltAmt = 0.55;
-      const sway = Math.sin(this.elapsed * 1.7) * 0.02;
-      this.dronePitch += ((pitch * tiltAmt) - this.dronePitch) *
-        Math.min(1, dt * 2.7);
-      this.droneRoll += ((-roll * tiltAmt + sway) - this.droneRoll) *
-        Math.min(1, dt * 2.7);
-      const thrust = 14.5 * (0.75 + Math.max(0, throttle) * 0.35);
-      this.droneVel.x +=
-        (fwd.x * this.dronePitch - right.x * this.droneRoll) *
-        thrust * dt;
-      this.droneVel.z +=
-        (fwd.y * this.dronePitch - right.y * this.droneRoll) *
-        thrust * dt;
-      const cyclicNeutral =
-        Math.abs(pitch) < 0.12 && Math.abs(roll) < 0.12;
-      // flare: nose-up against forward speed bleeds it off fast
-      const fwdSpeed =
-        this.droneVel.x * fwd.x + this.droneVel.z * fwd.y;
-      const flaring = pitch < -0.25 && fwdSpeed > 4;
-      const dampRate = cyclicNeutral ? 0.85 : 0.2;
-      const damp = Math.exp(-(dampRate + (flaring ? 0.9 : 0)) * dt);
-      this.droneVel.x *= damp;
-      this.droneVel.z *= damp;
-    } else {
-      // quad: attitude tilt IS the thrust, like the real thing —
-      // but snappy, with strong self-level damping when centred
-      const tiltAmt = 0.5;
-      this.dronePitch += ((pitch * tiltAmt) - this.dronePitch) *
-        Math.min(1, dt * 6);
-      this.droneRoll += ((-roll * tiltAmt) - this.droneRoll) *
-        Math.min(1, dt * 6);
-      const thrust = 26 * (boost ? 1.6 : 1);
-      this.droneVel.x +=
-        (fwd.x * this.dronePitch - right.x * this.droneRoll) *
-        thrust * dt;
-      this.droneVel.z +=
-        (fwd.y * this.dronePitch - right.y * this.droneRoll) *
-        thrust * dt;
-      const damp = Math.exp(-1.35 * dt);
-      this.droneVel.x *= damp;
-      this.droneVel.z *= damp;
-    }
-    const maxSpeed = (heli ? 24 : 16) * (boost ? 1.45 : 1);
+    this.droneYaw -= yawIn * 1.9 * dt;
+    const tiltAmt = 0.5;
+    this.dronePitch += ((pitch * tiltAmt) - this.dronePitch) *
+      Math.min(1, dt * 6);
+    this.droneRoll += ((-roll * tiltAmt) - this.droneRoll) *
+      Math.min(1, dt * 6);
+    const thrust = 26 * (boost ? 1.6 : 1);
+    this.droneVel.x +=
+      (fwd.x * this.dronePitch - right.x * this.droneRoll) * thrust * dt;
+    this.droneVel.z +=
+      (fwd.y * this.dronePitch - right.y * this.droneRoll) * thrust * dt;
+    const damp = Math.exp(-1.35 * dt);
+    this.droneVel.x *= damp;
+    this.droneVel.z *= damp;
+    const maxSpeed = 16 * (boost ? 1.45 : 1);
     const hSpeed = Math.hypot(this.droneVel.x, this.droneVel.z);
     if (hSpeed > maxSpeed) {
       this.droneVel.x *= maxSpeed / hSpeed;
       this.droneVel.z *= maxSpeed / hSpeed;
     }
-    // collective: centre = hover (auto-hover assist), push = climb,
-    // release the keys and she holds altitude. Heli collective
-    // spools with lag; ground effect cushions the last metres and
-    // translational lift gives a little free climb at speed.
-    // Real collective feel (David): with a HOTAS present the
-    // throttle is a position, not a spring — idle at the bottom of
-    // its travel, hover detent ~55% up, full travel climbs hard.
-    // Keyboard-only keeps rate control (hold Shift/R to climb,
-    // release to hover). The quad keeps spring-centre throttle
-    // like a real drone controller.
-    let climbTarget: number;
-    if (heli && pad.present && Math.abs(kbThr) === 0) {
-      const collective = THREE.MathUtils.clamp(
-        (pad.throttle + 1) / 2, 0, 1);
-      climbTarget = THREE.MathUtils.clamp(
-        (collective - 0.55) * 15, -7.5, 6.8);
-    } else {
-      climbTarget = throttle * (heli ? 7.5 : 6) * (boost ? 1.4 : 1);
-    }
-    if (heli) {
-      const agl = this.dronePos.y -
-        groundY(this.dronePos.x, this.dronePos.z);
-      if (agl < 2.4 && climbTarget < 0) {
-        climbTarget *= Math.max(0.25, agl / 2.4);
-      }
-      if (Math.abs(throttle) < 0.1) {
-        climbTarget += Math.min(hSpeed, 16) * 0.05;
-      }
-      // vortex ring: sinking fast with no airspeed = settling
-      // with power. Push cyclic forward to fly out of it.
-      if (this.droneVel.y < -5 && hSpeed < 3.5 && agl > 3) {
-        this.droneVel.y -= 3.2 * dt;
-        this.droneRoll += Math.sin(this.elapsed * 23) * 0.004;
-        if (this.elapsed - this.vrsToastAt > 8) {
-          this.vrsToastAt = this.elapsed;
-          this.showToast(
-            "⚠ Vortex ring — push cyclic forward to fly out of it!",
-            true);
-        }
-      }
-    }
+    const climbTarget = throttle * 6 * (boost ? 1.4 : 1);
     this.droneVel.y += (climbTarget - this.droneVel.y) *
-      Math.min(1, dt * (heli ? 1.7 : 3.5));
+      Math.min(1, dt * 3.5);
     this.dronePos.addScaledVector(this.droneVel, dt);
-    // soft bounds: whole terminal + yard, sensible ceiling
     this.dronePos.x = THREE.MathUtils.clamp(this.dronePos.x, -78, 52);
     this.dronePos.z = THREE.MathUtils.clamp(this.dronePos.z, -70, 52);
-    const floorY = groundY(this.dronePos.x, this.dronePos.z) + 0.55;
+    const floorY = this.surfaceY(this.dronePos.x, this.dronePos.z) + 0.55;
     this.dronePos.y = THREE.MathUtils.clamp(this.dronePos.y, floorY, 46);
     if (this.dronePos.y <= floorY + 0.01 && this.droneVel.y < 0) {
       this.droneVel.y = 0;
     }
-    this.poseAircraft(dt, true);
-    this.speed = 0;
     this.audio.setEngine(0.3 + Math.abs(throttle) * 0.4, false);
   }
-  /** ACRO: full manual control (David: flips + full control).
-   *  Stick = rotation RATE about the body axes — hold it and she
-   *  keeps rotating: loops, barrel rolls, inverted flight. Thrust
-   *  acts along the body's up axis against real gravity, so
-   *  inverted needs negative collective on the heli / throttle
-   *  management on the quad. No self-levelling, no auto-hover. */
+
+  /** ACRO (drone): full manual control. Stick = rotation RATE
+   *  about the body axes — hold it and she keeps rotating: loops,
+   *  barrel rolls, inverted flight. Thrust acts along the body's
+   *  up axis against real gravity. No self-levelling, no hover. */
   private updateAcro(
-    dt: number, heli: boolean, padPresent: boolean,
+    dt: number, padPresent: boolean,
     pitch: number, roll: number, yawIn: number,
     throttle: number, kbThr: number, boost: boolean,
   ) {
-    const rate = heli ? 4.6 : 7.2; // rad/s at full stick
-    const yawRate = heli ? 3.0 : 3.6;
-    // body axes: nose -Z, right +X, up +Y. Forward stick pitches
-    // the nose down (-X rotation), right stick banks right (-Z),
-    // right yaw swings the nose right (-Y).
+    const rate = 7.2; // rad/s at full stick
+    const yawRate = 3.6;
     const omega = new THREE.Vector3(
       -pitch * rate, -yawIn * yawRate, -roll * rate);
     const steps = Math.max(1, Math.ceil(dt / 0.008));
@@ -9221,19 +9816,7 @@ export class Game {
       .applyQuaternion(this.droneQuat);
     const G = 9.8;
     let thrust: number; // acceleration along body-up, m/s^2
-    if (heli) {
-      if (padPresent && Math.abs(kbThr) === 0) {
-        // collective lever position: bottom = full negative pitch,
-        // centre = zero, top = full positive (real 3D heli)
-        this.heliCollective = THREE.MathUtils.clamp(
-          throttle, -1, 1);
-      } else {
-        // keys walk the collective and it stays where you left it
-        this.heliCollective = THREE.MathUtils.clamp(
-          this.heliCollective + kbThr * dt * 1.1, -1, 1);
-      }
-      thrust = this.heliCollective * G * 2.45 * (boost ? 1.25 : 1);
-    } else if (padPresent && Math.abs(kbThr) === 0) {
+    if (padPresent && Math.abs(kbThr) === 0) {
       // throttle lever position: idle at the bottom, hover ~41% up
       const lever = THREE.MathUtils.clamp((throttle + 1) / 2, 0, 1);
       thrust = lever * G * 2.45 * (boost ? 1.3 : 1);
@@ -9244,9 +9827,9 @@ export class Game {
     }
     this.droneVel.addScaledVector(up, thrust * dt);
     this.droneVel.y -= G * dt;
-    const drag = Math.exp(-(heli ? 0.16 : 0.28) * dt);
+    const drag = Math.exp(-0.28 * dt);
     this.droneVel.multiplyScalar(drag);
-    const maxSpeed = (heli ? 32 : 30) * (boost ? 1.3 : 1);
+    const maxSpeed = 30 * (boost ? 1.3 : 1);
     const spd = this.droneVel.length();
     if (spd > maxSpeed) {
       this.droneVel.multiplyScalar(maxSpeed / spd);
@@ -9254,27 +9837,24 @@ export class Game {
     this.dronePos.addScaledVector(this.droneVel, dt);
     this.dronePos.x = THREE.MathUtils.clamp(this.dronePos.x, -78, 52);
     this.dronePos.z = THREE.MathUtils.clamp(this.dronePos.z, -70, 52);
-    const floorY = groundY(this.dronePos.x, this.dronePos.z) + 0.55;
+    const floorY = this.surfaceY(this.dronePos.x, this.dronePos.z) + 0.55;
     this.dronePos.y = THREE.MathUtils.clamp(this.dronePos.y, floorY, 46);
     if (this.dronePos.y <= floorY + 0.01 && this.droneVel.y < 0) {
       this.droneVel.y = 0;
     }
-    // heading for chase cam / sync from the nose projection
     const nose = new THREE.Vector3(0, 0, -1)
       .applyQuaternion(this.droneQuat);
     if (Math.hypot(nose.x, nose.z) > 0.12) {
       this.droneYaw = Math.atan2(-nose.x, -nose.z);
     }
-    // pitch/roll scalars kept roughly in sync for HUD/sync fallback
     this.dronePitch = THREE.MathUtils.clamp(-nose.y, -1, 1) * 0.6;
     this.droneRoll = THREE.MathUtils.clamp(
       new THREE.Vector3(1, 0, 0)
         .applyQuaternion(this.droneQuat).y, -1, 1) * -0.6;
-    this.poseAircraft(dt, true);
-    this.speed = 0;
     this.audio.setEngine(
       0.3 + Math.min(1, Math.abs(thrust) / (G * 2.45)) * 0.5, false);
   }
+
   /** Pose whichever aircraft is selected; menu preview hovers it
    *  beside the lift with rotors turning. */
   private poseAircraft(dt: number, flying: boolean) {
@@ -9316,15 +9896,8 @@ export class Game {
       const rig = this.heliRig;
       if (flying) {
         rig.group.position.copy(this.dronePos);
-        if (this.hotas.acro) {
-          rig.group.quaternion.copy(this.droneQuat);
-        } else {
-          rig.group.rotation.order = "YXZ";
-          // nose is -Z: forward cyclic = nose DOWN = negative rotation.x
-          rig.group.rotation.set(
-            -this.dronePitch, this.droneYaw, this.droneRoll);
-          this.droneQuat.copy(rig.group.quaternion);
-        }
+        // always the full attitude — rolls/loops/inverted included
+        rig.group.quaternion.copy(this.droneQuat);
       } else {
         rig.group.position.set(
           this.pos.x + 2.7,
@@ -9335,17 +9908,43 @@ export class Game {
           this.elapsed * 0.3,
           Math.cos(this.elapsed) * 0.04);
       }
-      // rotor disc leads the fuselage into the cyclic, Little
-      // Bird-style — you see the disc bite before the body follows
+      // rotor speed follows spool/idle/governed; blur disc fades
+      // out as she spools down so idle blades read as blades
+      const rotor = flying ? this.heliRotor : 0.85;
+      this.heliRotorAngle += dt * 47 * rotor;
       rig.mainRotor.rotation.order = "YXZ";
-      rig.mainRotor.rotation.y = this.dronePropSpin * 0.85;
-      rig.mainRotor.rotation.x = flying && !this.hotas.acro
-        ? -this.dronePitch * 0.4 : 0;
-      rig.mainRotor.rotation.z = flying && !this.hotas.acro
-        ? this.droneRoll * 0.4 : 0;
-      rig.tailRotor.rotation.x = this.dronePropSpin * 2.4;
+      rig.mainRotor.rotation.y = this.heliRotorAngle;
+      // disc bites into the cyclic before the fuselage follows
+      rig.mainRotor.rotation.x = flying ? -this.heliCyclic.x * 0.16 : 0;
+      rig.mainRotor.rotation.z = flying ? -this.heliCyclic.y * 0.16 : 0;
+      rig.tailRotor.rotation.x = this.heliRotorAngle * 2.6;
+      rig.rotorDisc.opacity = 0.13 * rotor;
       (rig.strobe.material as THREE.MeshStandardMaterial)
         .emissiveIntensity = strobeOn ? 4 : 0.4;
+      // cockpit controls mirror the pilot's hands/feet
+      rig.cyclic.rotation.x = flying ? -this.heliCyclic.x * 0.38 : 0;
+      rig.cyclic.rotation.z = flying ? -this.heliCyclic.y * 0.38 : 0;
+      rig.collectiveLever.rotation.x = flying
+        ? (this.heliCollective - 0.55) * 0.85 : 0;
+      rig.pedalL.position.z = -0.44 + (flying ? this.heliYawIn * 0.035 : 0);
+      rig.pedalR.position.z = -0.44 - (flying ? this.heliYawIn * 0.035 : 0);
+      // gauges: needle sweep -135deg..+135deg
+      const sweep = (v: number) =>
+        THREE.MathUtils.degToRad(135 - THREE.MathUtils.clamp(v, 0, 1) * 270);
+      rig.needleSpeed.rotation.z = sweep(this.droneVel.length() / 30);
+      rig.needleAlt.rotation.z = sweep(
+        (this.dronePos.y - groundY(this.dronePos.x, this.dronePos.z)) / 30);
+      rig.needleColl.rotation.z = sweep(flying ? this.heliCollective : 0.55);
+      const up = new THREE.Vector3(0, 1, 0)
+        .applyQuaternion(this.droneQuat);
+      rig.attitude.rotation.z = flying
+        ? Math.atan2(
+            new THREE.Vector3(1, 0, 0).applyQuaternion(this.droneQuat).y,
+            up.y)
+        : 0;
+      // your torso/head would block the lens in the seat; limbs,
+      // panel and frame stay — that's the sitting-in-it feel
+      rig.pilotBody.visible = !(flying && this.droneFpv);
     }
   }
   setCharacter(id: string, vestIdx: number) {
@@ -11732,6 +12331,10 @@ export class Game {
         fpv: this.droneFpv,
         aircraft: this.hotas.aircraft,
         acro: this.hotas.acro,
+        collective: this.heliCollective,
+        landed: this.heliGrounded,
+        gate: this.rcMode && this.droneMode
+          ? `GATE ${this.rcGateIdx + 1}/${this.rcGates.length}` : "",
       },
       forkInches: Math.max(0, this.forkH * 39.37),
       sideShiftInches: this.sideShift * 39.37,
