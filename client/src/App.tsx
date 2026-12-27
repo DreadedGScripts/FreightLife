@@ -36,8 +36,8 @@ const GOAL_FALLBACK = 14;
 
 // ---- player log (who plays / played recently) ----
 type LogActivity =
-  | "menu" | "dock" | "hostler"
-  | "coop-lobby" | "coop-dock" | "coop-hostler" | "finished";
+  | "menu" | "dock" | "hostler" | "rc"
+  | "coop-lobby" | "coop-dock" | "coop-hostler" | "coop-rc" | "finished";
 
 const ACTIVITY_LABEL: Record<string, string> = {
   menu: "in the menu",
@@ -46,6 +46,8 @@ const ACTIVITY_LABEL: Record<string, string> = {
   "coop-lobby": "in a co-op lobby",
   "coop-dock": "co-op dock shift",
   "coop-hostler": "co-op hostler",
+  rc: "RC flying",
+  "coop-rc": "co-op RC flying 🛸",
   finished: "just finished a shift",
 };
 
@@ -604,6 +606,10 @@ export function App() {
   characterRef.current = character;
   vestRef.current = vest;
   const [roomCode, setRoomCode] = useState("");
+  // co-op flavour picked on the Co-op tab (create); once in a room
+  // the server's room mode is the truth (joining auto-detects it)
+  const [coopMode, setCoopMode] = useState<"shift" | "rc">("shift");
+  const [roomModeLocal, setRoomModeLocal] = useState<"shift" | "rc">("shift");
   const [joinCode, setJoinCode] = useState("");
   const [ready, setReady] = useState(false);
   const [goalSel, setGoalSel] = useState(14);
@@ -611,6 +617,7 @@ export function App() {
   const [roomError, setRoomError] = useState("");
   const [myPlayerId, setMyPlayerId] = useState("");
   const roomCodeRef = useRef("");
+  const roomModeRef = useRef<"shift" | "rc">("shift");
   const myPlayerIdRef = useRef("");
   const roleRef = useRef("dock");
   const emoteRef = useRef<{ text: string; at: number }>({ text: "", at: 0 });
@@ -813,12 +820,18 @@ export function App() {
   });
   const roomName = () =>
     (nameRef.current || characterRef.current).slice(0, 24);
+  const roomMode: "shift" | "rc" =
+    room.data?.mode === "rc" ? "rc"
+    : room.data?.found ? "shift" : roomModeLocal;
+  roomModeRef.current = roomMode;
   const pushLobby = (ch: string, ro: string, ve: number, re: boolean) => {
     if (!roomCodeRef.current) return;
     void api.updateRoomPlayer({
       code: roomCodeRef.current, clientId: clientIdRef.current,
       name: (nameRef.current || characterRef.current).slice(0, 24),
-      character: ch, role: ro, vest: ve, lift: liftRef.current,
+      character: ch,
+      role: roomModeRef.current === "rc" ? "rc" : ro,
+      vest: ve, lift: liftRef.current,
       adminToken: adminTokenRef.current,
       ready: re,
     }).catch(() => {});
@@ -828,11 +841,15 @@ export function App() {
     try {
       const r = await api.createRoom({
         clientId: clientIdRef.current, name: roomName(),
-        character, role, vest, lift, adminToken,
-        goal: goalSel, shiftMins: minsSel,
+        character, role: coopMode === "rc" ? "rc" : role,
+        vest, lift, adminToken,
+        goal: goalSel, shiftMins: minsSel, mode: coopMode,
         logId: logIdRef.current,
       });
       setMyPlayerId(r.playerId);
+      setRoomModeLocal(r.mode === "rc" ? "rc" : "shift");
+      roomStartedRef.current = 0;
+      roomEndedRef.current = "";
       setRoomCode(r.code);
       setReady(true);
     } catch {
@@ -846,11 +863,20 @@ export function App() {
     try {
       const r = await api.joinRoom({
         code, clientId: clientIdRef.current, name: roomName(),
-        character, role, vest, lift, adminToken,
+        character, role: coopMode === "rc" ? "rc" : role,
+        vest, lift, adminToken,
         logId: logIdRef.current,
       });
       if (!r.ok) { setRoomError(r.error); return; }
+      // the room decides the game: an RC code drops you into RC
+      // flying, a shift code into the team shift — no toggle to
+      // get wrong before joining
       setMyPlayerId(r.playerId);
+      setRoomModeLocal(r.mode === "rc" ? "rc" : "shift");
+      setCoopMode(r.mode === "rc" ? "rc" : "shift");
+      roomStartedRef.current = 0;
+      roomEndedRef.current = "";
+      setReady(false);
       setRoomCode(code);
     } catch {
       setRoomError("Couldn't join — check the code and try again.");
@@ -864,7 +890,21 @@ export function App() {
       code: roomCode, clientId: clientIdRef.current,
       goal: goalSel, shiftMins: minsSel,
     }).catch(() => null);
-    if (!r?.ok) setRoomError(r?.error ?? "Couldn't start the shift.");
+    if (!r?.ok) {
+      setRoomError(r?.error ?? (roomMode === "rc"
+        ? "Couldn't start RC flying." : "Couldn't start the shift."));
+    }
+  };
+  const leaveRoom = () => {
+    setRoomCode("");
+    setStarted(false);
+    setReady(false);
+    roomStartedRef.current = 0;
+    roomEndedRef.current = "";
+    gameRef.current?.setRemotePlayers([]);
+    // RC rooms hide the whole cast; put the menu lineup back
+    gameRef.current?.setBrockSuppressed(false, true);
+    gameRef.current?.setCharacter(characterRef.current, vestRef.current);
   };
   const sendRadio = (text: string) => {
     emoteRef.current = { text, at: Date.now() };
@@ -1065,6 +1105,58 @@ export function App() {
     const others = data.players.filter(
       (p) => p.playerId !== myPlayerId && p.active,
     );
+    if (data.mode === "rc") {
+      // co-op RC flying: clear dock, no NPCs/AI/freight/clock —
+      // just every pilot's aircraft, synced like co-op flight
+      // already was (position, altitude, full attitude for flips)
+      game.setRemotePlayers(others.map((p) => ({
+        id: p.playerId, name: p.name, x: p.x, z: p.z,
+        heading: p.heading, forkH: p.forkH, tilt: p.tilt,
+        sideShift: p.sideShift,
+        carrying: false, carryingKind: p.carrying,
+        carryingH: p.carryingH, character: p.character,
+        vest: p.vest, lift: p.lift, mode: p.mode,
+        emote: Date.now() - p.emoteAt < 6000 ? p.emote : "",
+        door: 0,
+      })));
+      game.setAiCount(0);
+      game.setAiHostler(false);
+      game.setPartyDoors(false, []);
+      if (authorityRef.current) {
+        authorityRef.current = false;
+        game.setSyncAuthority(false);
+      }
+      game.setDamienMode(false);
+      game.setBrockSuppressed(true, true);
+      // shared boombox still works on the clear dock
+      for (const e of data.events) {
+        if (e.kind !== "station" || e.id <= stationEventRef.current) continue;
+        stationEventRef.current = e.id;
+        if (e.playerId === myPlayerId) continue;
+        applyingStationRef.current = true;
+        const [stationId = "", atRaw = "0"] = e.text.split("@");
+        game.setRadioStation(stationId, Number(atRaw) || 0, true);
+        applyingStationRef.current = false;
+      }
+      if (data.state === "running" &&
+          data.startedAtMs !== roomStartedRef.current) {
+        roomStartedRef.current = data.startedAtMs;
+        savedForShiftRef.current = true; // no report card for flying
+        setStarted(true);
+        setPaused(false);
+        game.setPaused(false);
+        game.unlockAudio();
+        ensureVoiceEl();
+        game.setCharacter(characterRef.current, vestRef.current);
+        // stagger spawns across the dock by lobby slot
+        const mySlot = Math.max(0, data.players.findIndex(
+          (p) => p.playerId === myPlayerId,
+        ));
+        game.startShift({ rc: true, coop: true, spawnSlot: mySlot });
+        sendPresenceRef.current("coop-rc");
+      }
+      return;
+    }
     const dockCrewAll = data.players.filter((p) => p.role !== "hostler");
     game.setRemotePlayers(others.map((p) => ({
       id: p.playerId, name: p.name, x: p.x, z: p.z,
@@ -1231,7 +1323,7 @@ export function App() {
 
   // team goal reached -> end shift (and close the room for everyone)
   useEffect(() => {
-    if (running && goalMet) {
+    if (running && goalMet && !hud?.rcMode) {
       gameRef.current?.endShift("goal");
       if (roomCode) {
         void api.endRoom({
@@ -1239,12 +1331,12 @@ export function App() {
         }).catch(() => {});
       }
     }
-  }, [running, goalMet, roomCode]);
+  }, [running, goalMet, roomCode, hud?.rcMode]);
 
   // save report card once per shift
   const ended = hud?.ended ?? "";
   useEffect(() => {
-    if (!ended || !hud || savedForShiftRef.current) return;
+    if (!ended || !hud || hud.rcMode || savedForShiftRef.current) return;
     savedForShiftRef.current = true;
     saveScore.mutate({
       name: displayName.slice(0, 24),
@@ -1316,18 +1408,30 @@ export function App() {
     if (!game) return;
     setPaused(false);
     game.setPaused(false);
-    savedForShiftRef.current = false;
+    savedForShiftRef.current = true; // flying earns no report card
     setStarted(true);
     game.unlockAudio();
     ensureVoiceEl();
     game.setCharacter(character, vest);
-    authorityRef.current = true;
-    game.setSyncAuthority(true);
     game.setAiCount(0);
     game.setAiHostler(false);
     game.setPartyDoors(false, []);
-    game.startShift({ rc: true });
-    sendPresence("dock", { shiftStarted: false });
+    if (roomCode && roomModeRef.current === "rc") {
+      // respawn my aircraft in the shared session — the crew and
+      // their aircraft stay right where they are
+      authorityRef.current = false;
+      game.setSyncAuthority(false);
+      const mySlot = Math.max(0, (room.data?.players ?? []).findIndex(
+        (p) => p.playerId === myPlayerId,
+      ));
+      game.startShift({ rc: true, coop: true, spawnSlot: mySlot });
+      sendPresence("coop-rc");
+    } else {
+      authorityRef.current = true;
+      game.setSyncAuthority(true);
+      game.startShift({ rc: true });
+      sendPresence("rc");
+    }
   };
 
   const toggleVoice = () => {
@@ -1449,6 +1553,13 @@ export function App() {
   };
 
   const presentNames = useMemo(() => {
+    if (roomCode && room.data?.found && room.data.mode === "rc") {
+      // clear dock: only the pilots, nobody else is home
+      return room.data.players
+        .filter((p) => p.active)
+        .map((p) => p.playerId === myPlayerId
+          ? `${p.name} (you · pilot)` : `${p.name} (pilot)`);
+    }
     if (roomCode && room.data?.found) {
       const names = room.data.players
         .filter((p) => p.active)
@@ -1473,6 +1584,7 @@ export function App() {
     return [...names];
   }, [shift.data, myIds, roomCode, room.data, myPlayerId, characterLabel, character]);
 
+  const coopUiMode: "shift" | "rc" = roomCode ? roomMode : coopMode;
   const phase = !started || (!running && !ended)
     ? "menu"
     : running
@@ -1544,12 +1656,14 @@ export function App() {
   // what the player log says I'm doing right now
   activityRef.current = ended
     ? "finished"
-    : running
-      ? ((roomCode ? "coop-" : "") +
-          (hud?.gameMode ?? "dock")) as LogActivity
-      : roomCode
-        ? "coop-lobby"
-        : "menu";
+    : running && hud?.rcMode
+      ? (roomCode ? "coop-rc" : "rc")
+      : running
+        ? ((roomCode ? "coop-" : "") +
+            (hud?.gameMode ?? "dock")) as LogActivity
+        : roomCode
+          ? "coop-lobby"
+          : "menu";
 
   return (
     <div className="font-body relative h-[100dvh] w-full overflow-hidden bg-black text-[var(--text)] select-none">
@@ -1632,15 +1746,16 @@ export function App() {
                 className="plate-sm bg-white/10 px-4 py-3 text-left font-cond text-xl font-bold text-white"
                 onClick={() => (hud?.rcMode ? startRc() : startShift(lastModeRef.current))}
               >
-                {hud?.rcMode ? "⟲ RESET RC MODE" : "⟲ RESET SHIFT"}
+                {hud?.rcMode
+                  ? (roomCode ? "⟲ RESPAWN MY AIRCRAFT" : "⟲ RESET RC MODE")
+                  : "⟲ RESET SHIFT"}
               </button>
               <button
                 type="button"
                 className="plate-sm bg-[#4d148c] px-4 py-3 text-left font-cond text-xl font-bold text-white"
                 onClick={() => {
                   setPaused(false);
-                  setStarted(false);
-                  setRoomCode("");
+                  leaveRoom();
                   gameRef.current?.leaveToMenu();
                 }}
               >
@@ -1659,8 +1774,12 @@ export function App() {
           <div className="flex items-center gap-1.5 px-2 pt-2 sm:px-3">
             {hud?.rcMode ? (
               <div className="plate-sm flex items-baseline gap-1.5 bg-[#0e7490]/85 px-2.5 py-1 backdrop-blur-sm">
-                <span className="font-cond text-lg leading-none font-extrabold tracking-wide text-white">
-                  🛸 RC MODE — CLEAR DOCK
+                <span className="font-cond text-[15px] leading-none font-extrabold tracking-wide whitespace-nowrap text-white sm:text-lg">
+                  {roomCode
+                    ? `🛸 CO-OP RC · ${roomCode} · ${
+                        (room.data?.players ?? []).filter((p) => p.active).length
+                      } PILOT${(room.data?.players ?? []).filter((p) => p.active).length === 1 ? "" : "S"}`
+                    : "🛸 RC MODE — CLEAR DOCK"}
                 </span>
               </div>
             ) : (<>
@@ -1786,10 +1905,12 @@ export function App() {
         {phase === "playing" && (
           <div className="pointer-events-auto mx-2 mt-1.5 flex flex-wrap gap-1.5 sm:mx-3">
             {([
-              ["doors", hud?.hostler ? "🚛 DISPATCH" : "🚪 DOORS"],
+              ...(hud?.rcMode ? [] : [[
+                "doors", hud?.hostler ? "🚛 DISPATCH" : "🚪 DOORS",
+              ]] as const),
               ["radio", "📻 RADIO"],
               ["controls", "⌨ CONTROLS"],
-              ["crew", "👥 CREW"],
+              ["crew", hud?.rcMode ? "👥 PILOTS" : "👥 CREW"],
             ] as const).map(([id, label]) => (
               <button
                 key={id}
@@ -1878,12 +1999,18 @@ export function App() {
               {hudPanel === "radio" && (
                 <div className="max-w-xl">
                   <div className="flex flex-wrap gap-1.5">
-                    {[
-                      "Coming through!", "Brendon's coming!", "Vanilla baby!",
-                      "📯 Honk!", "🕺 Dance with Jon", "Door ready to pull!",
-                      "Need an empty trailer!", "Spot it straight this time!",
-                      "Where's my trailer?",
-                    ].map((t) => (
+                    {(hud?.rcMode
+                      ? [
+                          "On your wing!", "Watch my loop! 🤸",
+                          "Race you to the yard!", "Coming in low!",
+                          "🛸 Nice flying!", "Vanilla baby!",
+                        ]
+                      : [
+                          "Coming through!", "Brendon's coming!", "Vanilla baby!",
+                          "📯 Honk!", "🕺 Dance with Jon", "Door ready to pull!",
+                          "Need an empty trailer!", "Spot it straight this time!",
+                          "Where's my trailer?",
+                        ]).map((t) => (
                       <button
                         key={t}
                         type="button"
@@ -1907,8 +2034,18 @@ export function App() {
               )}
               {hudPanel === "crew" && (
                 <div className="max-w-xl text-[12px] text-white/90">
-                  <div>On the dock: {presentNames.join(" · ")}</div>
-                  {hud && (
+                  <div>
+                    {hud?.rcMode ? "In the air: " : "On the dock: "}
+                    {presentNames.join(" · ")}
+                  </div>
+                  {hud?.rcMode && roomCode && (
+                    <div className="mt-0.5 text-[var(--dim)]">
+                      Room code <b className="text-amber-300">{roomCode}</b> —
+                      friends join from Co-op → RC Flying with that code,
+                      even mid-flight.
+                    </div>
+                  )}
+                  {hud && !hud.rcMode && (
                     <div className="mt-0.5 text-[var(--dim)]">
                       Unloaded {hud.unloaded} · Sorted {hud.sorted}
                       {hud.inboundLeft > 0 ? ` · ${hud.inboundLeft} in inbound` : ""}
@@ -2519,7 +2656,9 @@ export function App() {
                 >
                   {([
                     ["play", "PLAY"],
-                    ["coop", roomCode ? `CO-OP · ${roomCode}` : "CO-OP"],
+                    ["coop", roomCode
+                      ? `${coopUiMode === "rc" ? "🛸 RC" : "CO-OP"} · ${roomCode}`
+                      : "CO-OP"],
                     ["log", (playerLog.data?.onlineCount ?? 0) > 0
                       ? `LOG · ${playerLog.data?.onlineCount} on`
                       : "LOG"],
@@ -2709,13 +2848,27 @@ export function App() {
                         </span>
                       </button>
                     </div>
+                    <button
+                      type="button"
+                      aria-label="Co-op RC flying: create or join a room with a code"
+                      onClick={() => {
+                        setCoopMode("rc");
+                        setMenuTab("coop");
+                      }}
+                      className="plate-sm mt-1.5 w-full bg-[#155e75] px-3 py-2.5"
+                    >
+                      <span className="font-cond text-[clamp(0.95rem,4.2vw,1.25rem)] font-extrabold tracking-wide whitespace-nowrap text-white">
+                        👥 CO-OP RC FLYING — CREATE OR JOIN
+                      </span>
+                    </button>
                     <p className="mt-1.5 text-[12px] leading-snug text-[var(--dim)]">
                       RC mode: clear dock, nobody home — fly the whole
                       terminal. M swaps drone ↔ Little Bird mid-flight,
                       Y flips on ACRO: full manual loops, rolls and
-                      inverted flight on both aircraft.
-                      In co-op, press N during the shift to deploy
-                      either aircraft; the crew sees you fly.
+                      inverted flight on both aircraft. Co-op RC puts
+                      the whole crew in the air on that same clear
+                      dock: one person creates the room, everyone
+                      else joins with the code — even mid-flight.
                     </p>
                     <HotasChip onOpen={() => setMenuTab("settings")} />
                     <p className="mt-2 text-[12px] leading-snug text-[var(--dim)]">
@@ -2759,42 +2912,108 @@ export function App() {
                 {menuTab === "coop" && (
                   <div>
                     <div className="font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
-                      CO-OP TEAM SHIFT
+                      {coopUiMode === "rc"
+                        ? "CO-OP RC FLYING 🛸"
+                        : "CO-OP TEAM SHIFT"}
                     </div>
-                    <p className="mt-1 text-[12px] leading-snug text-[var(--dim)]">
-                      Create a room, share the code, friends join from
-                      their own phone or browser. Host starts; joining
-                      mid-shift keeps the team's progress. AI crew fills
-                      empty roles and drops out as people join. Press
-                      N mid-shift to deploy the drone or Little Bird
-                      (M swaps) — teammates see you fly the terminal.
-                      You're{" "}
-                      <b className="text-white">{characterLabel}</b> — change
-                      character on the Play tab.
+                    {!roomCode && (
+                      <div className="mt-2 grid grid-cols-2 gap-1.5" role="group" aria-label="Co-op game type">
+                        {([
+                          ["shift", "🏭 TEAM SHIFT"],
+                          ["rc", "🛸 RC FLYING"],
+                        ] as const).map(([id, label]) => (
+                          <button
+                            key={id}
+                            type="button"
+                            aria-label={`Co-op type: ${label}`}
+                            aria-pressed={coopMode === id}
+                            onClick={() => setCoopMode(id)}
+                            className={`plate-sm px-2.5 py-2.5 text-[13px] font-extrabold ${
+                              coopMode === id
+                                ? (id === "rc" ? "bg-[#0e7490] text-white" : "bg-[#4d148c] text-white")
+                                : "bg-white/8 text-white"
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <p className="mt-1.5 text-[12px] leading-snug text-[var(--dim)]">
+                      {coopUiMode === "rc" ? (
+                        <>
+                          Everyone flies the clear dock together — no
+                          NPCs, no freight, no clock.{" "}
+                          {roomCode
+                            ? "Share the room code and friends join from their own device — joining mid-flight drops them straight into the air with the crew."
+                            : "Create an RC room and share the code, or type a friend's code below to join theirs. Host starts the session; joining mid-flight drops you straight into the air with the crew."}{" "}
+                          Pick your aircraft below (M swaps
+                          mid-flight, Y is ACRO flips). You're{" "}
+                          <b className="text-white">{characterLabel}</b>.
+                        </>
+                      ) : (
+                        <>
+                          Create a room, share the code, friends join
+                          from their own phone or browser. Host
+                          starts; joining mid-shift keeps the team's
+                          progress. AI crew fills empty roles and
+                          drops out as people join. Press N mid-shift
+                          to deploy the drone or Little Bird (M swaps)
+                          — teammates see you fly the terminal.
+                          You're{" "}
+                          <b className="text-white">{characterLabel}</b> —
+                          change character on the Play tab.
+                        </>
+                      )}
                     </p>
-                    <div className="mt-2.5 grid grid-cols-2 gap-1.5">
-                      {([
-                        ["dock", "Dock Worker"], ["hostler", "Hostler"],
-                      ] as const).map(([id, label]) => (
-                        <button
-                          key={id}
-                          type="button"
-                          aria-label={`Role: ${label}`}
-                          aria-pressed={role === id}
-                          onClick={() => {
-                            setRole(id);
-                            pushLobby(character, id, vest, ready);
-                          }}
-                          className={`px-2.5 py-2.5 text-[13px] font-bold ${
-                            role === id ? "bg-[#4d148c] text-white" : "bg-white/8 text-white"
-                          }`}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
+                    {coopUiMode === "rc" ? (
+                      <div className="mt-2.5 grid grid-cols-2 gap-1.5">
+                        {([
+                          ["quad", "🛸 Drone"],
+                          ["heli", "🚁 Little Bird"],
+                        ] as const).map(([id, label]) => (
+                          <button
+                            key={id}
+                            type="button"
+                            aria-label={`Fly the ${label.replace(/^\S+\s/, "")}`}
+                            aria-pressed={hotas.aircraft === id}
+                            onClick={() => changeHotas({ aircraft: id })}
+                            className={`px-2.5 py-2.5 text-[13px] font-bold ${
+                              hotas.aircraft === id
+                                ? "bg-[#0e7490] text-white"
+                                : "bg-white/8 text-white"
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="mt-2.5 grid grid-cols-2 gap-1.5">
+                        {([
+                          ["dock", "Dock Worker"], ["hostler", "Hostler"],
+                        ] as const).map(([id, label]) => (
+                          <button
+                            key={id}
+                            type="button"
+                            aria-label={`Role: ${label}`}
+                            aria-pressed={role === id}
+                            onClick={() => {
+                              setRole(id);
+                              pushLobby(character, id, vest, ready);
+                            }}
+                            className={`px-2.5 py-2.5 text-[13px] font-bold ${
+                              role === id ? "bg-[#4d148c] text-white" : "bg-white/8 text-white"
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                     {!roomCode ? (
                       <div className="mt-3">
+                        {coopMode === "shift" && (
                         <div className="flex flex-wrap items-center gap-2">
                           <label className="flex items-center gap-1.5 text-[12px] font-semibold text-[var(--dim)]">
                             Goal
@@ -2819,13 +3038,20 @@ export function App() {
                             </select>
                           </label>
                         </div>
+                        )}
                         <button
                           type="button"
-                          aria-label="Create co-op room"
+                          aria-label={coopMode === "rc"
+                            ? "Create co-op RC flying room"
+                            : "Create co-op room"}
                           onClick={createRoom}
-                          className="plate-sm mt-2 w-full bg-emerald-700 px-4 py-3 text-[14px] font-extrabold text-white"
+                          className={`plate-sm mt-2 w-full px-4 py-3 text-[14px] font-extrabold text-white ${
+                            coopMode === "rc" ? "bg-[#0e7490]" : "bg-emerald-700"
+                          }`}
                         >
-                          CREATE ROOM
+                          {coopMode === "rc"
+                            ? "🛸 CREATE RC ROOM"
+                            : "CREATE ROOM"}
                         </button>
                         <div className="mt-2 flex gap-2">
                           <input
@@ -2845,6 +3071,12 @@ export function App() {
                             JOIN ROOM
                           </button>
                         </div>
+                        <p className="mt-1.5 text-[12px] leading-snug text-[var(--dim)]">
+                          Joining a friend? Just type their code — an
+                          RC code drops you into RC flying, a shift
+                          code into the team shift. Works mid-flight
+                          and mid-shift too.
+                        </p>
                       </div>
                     ) : (
                       <div className="mt-3">
@@ -2856,15 +3088,21 @@ export function App() {
                           <button
                             type="button"
                             aria-label="Leave room"
-                            onClick={() => { setRoomCode(""); setStarted(false); }}
+                            onClick={leaveRoom}
                             className="bg-white/8 px-2.5 py-1.5 text-[12px] font-bold text-white"
                           >
                             Leave
                           </button>
                         </div>
                         <p className="mt-1 text-[12px] text-[var(--dim)]">
-                          Share the code — friends join from their own device.
-                          {room?.data?.state === "running" ? " Shift is live!" : " Waiting in lobby."}
+                          {coopUiMode === "rc"
+                            ? "🛸 RC flying room — share the code and friends join the session from their own device, even after you've started flying."
+                            : "Share the code — friends join from their own device."}
+                          {room?.data?.state === "running"
+                            ? (coopUiMode === "rc"
+                              ? " Session is live — you're in the air!"
+                              : " Shift is live!")
+                            : " Waiting in lobby."}
                         </p>
                         <div className="mt-2 flex flex-wrap gap-1.5">
                           {(room?.data?.players ?? []).map((p) => (
@@ -2872,12 +3110,13 @@ export function App() {
                               key={p.playerId}
                               className={`px-2.5 py-1.5 text-[12px] font-semibold ${p.active ? "bg-white/10 text-white" : "bg-white/5 text-[var(--dim)]"}`}
                             >
-                              {p.isHost ? "👑 " : ""}{p.name} · {p.character} · {p.role}
+                              {p.isHost ? "👑 " : ""}{p.name} · {p.character} · {p.role === "rc" ? "pilot 🛸" : p.role}
                               {p.ready ? " ✓ ready" : " …"}
                               {p.playerId === myPlayerId ? " (you)" : ""}
                             </span>
                           ))}
-                          {!room?.data?.players.some((p) => p.role === "hostler" && p.active) && (
+                          {coopUiMode !== "rc" &&
+                            !room?.data?.players.some((p) => p.role === "hostler" && p.active) && (
                             <span className="bg-white/5 px-2.5 py-1.5 text-[12px] font-semibold text-[var(--dim)]">
                               David (AI) · hostler — fills in until a human takes it
                             </span>
@@ -2899,11 +3138,17 @@ export function App() {
                           {isHost && room?.data?.state !== "running" && (
                             <button
                               type="button"
-                              aria-label="Host: start team shift"
+                              aria-label={coopUiMode === "rc"
+                                ? "Host: start co-op RC flying"
+                                : "Host: start team shift"}
                               onClick={hostStart}
-                              className="plate-sm flex-1 bg-[#ff6200] px-4 py-2.5 text-[13px] font-extrabold text-white"
+                              className={`plate-sm flex-1 px-4 py-2.5 text-[13px] font-extrabold text-white ${
+                                coopUiMode === "rc" ? "bg-[#0e7490]" : "bg-[#ff6200]"
+                              }`}
                             >
-                              HOST: START TEAM SHIFT ▸
+                              {coopUiMode === "rc"
+                                ? "HOST: START RC FLYING 🛸 ▸"
+                                : "HOST: START TEAM SHIFT ▸"}
                             </button>
                           )}
                           {!isHost && room?.data?.state !== "running" && (

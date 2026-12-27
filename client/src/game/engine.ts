@@ -3074,6 +3074,7 @@ export class Game {
     mode?: "dock" | "hostler"; shiftMins?: number; seconds?: number;
     seed?: number; spawnSlot?: number; countdownSecs?: number;
     rc?: boolean; // RC mode: clear dock, no NPCs/freight/clock
+    coop?: boolean; // co-op RC: crew flying the same clear dock
   }) {
     this.audio.unlock();
     this.rcMode = !!opts?.rc;
@@ -3126,22 +3127,31 @@ export class Game {
     if (this.rcMode) {
       // straight into the air over a silent, empty dock — centre
       // dock, nose north, camera already behind her (deploying at
-      // the wall put the chase cam inside the building)
+      // the wall put the chase cam inside the building). Co-op
+      // pilots stagger across the dock by slot so nobody spawns
+      // inside a teammate's aircraft (solo slot 2 = dead centre).
       this.toggleDrone();
+      const slot = Math.max(0, this.spawnSlot);
+      const spawnX = ((slot % 5) - 2) * 6;
+      const spawnZ = 10 + Math.floor(slot / 5) * 6;
       // 4.2m up: chase cam rides 2.4m over her and the hall roof
       // is 9m — spawning at 7m put the lens above the roof membrane
-      this.dronePos.set(0, 4.2, 10);
+      this.dronePos.set(spawnX, 4.2 + Math.floor(slot / 5) * 1.2, spawnZ);
       this.droneVel.set(0, 0, 0);
       this.droneYaw = Math.PI;
-      this.camPos.set(0, 9.5, 19);
+      this.camPos.set(spawnX, 9.5, spawnZ + 9);
       // snap the lens behind the aircraft — lerping from the menu
       // camera travelled through the building (beige wall view)
       this.camera.position.set(
-        0, 6.6, 10 - (this.hotas.aircraft === "heli" ? 8.5 : 6.5));
+        spawnX, 6.6,
+        spawnZ - (this.hotas.aircraft === "heli" ? 8.5 : 6.5));
+      const craft = this.hotas.aircraft === "heli" ? "Little Bird" : "drone";
+      const swap = this.hotas.aircraft === "heli" ? "drone" : "Little Bird";
+      const icon = this.hotas.aircraft === "heli" ? "🚁" : "🛸";
       this.showToast(
-        this.hotas.aircraft === "heli"
-          ? "🚁 RC MODE — Little Bird over a clear dock, nobody home. M swaps to the drone, N recalls, pause menu leaves."
-          : "🛸 RC MODE — drone over a clear dock, nobody home. M swaps to the Little Bird, N recalls, pause menu leaves.",
+        opts?.coop
+          ? `${icon} CO-OP RC — ${craft} over a clear dock, crew in the air with you. M swaps to the ${swap}, Y acro flips, pause menu leaves.`
+          : `${icon} RC MODE — ${craft} over a clear dock, nobody home. M swaps to the ${swap}, N recalls, pause menu leaves.`,
         false,
       );
     } else if (this.gameMode === "hostler") {

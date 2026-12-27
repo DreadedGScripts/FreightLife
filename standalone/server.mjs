@@ -169,16 +169,21 @@ const actions = {
       code = Array.from({ length: 5 }, () =>
         alphabet[Math.floor(Math.random() * alphabet.length)]).join("");
     } while (rooms.has(code));
+    const mode = a.mode === "rc" ? "rc" : "shift";
     const room = {
-      code, hostId: a.clientId, state: "lobby", goal: a.goal,
+      code, hostId: a.clientId, state: "lobby", mode, goal: a.goal,
       shiftMins: a.shiftMins, teamLoads: 0, startedAtMs: 0,
       players: new Map(), pallets: new Map(), doors: new Map(),
       events: [],
     };
     room.players.set(a.clientId, {
       playerId: a.clientId, name: a.name, character: a.character,
-      role: a.role, vest: a.vest, lift: liftFor(a), ready: true, isHost: true,
-      x: 0, z: 0, heading: 0, forkH: 0, tilt: 0, mode: "drive",
+      role: mode === "rc" ? "rc" : a.role, vest: a.vest,
+      lift: liftFor(a), ready: true, isHost: true,
+      // RC pilots start airborne at centre dock (no forklift flash)
+      x: 0, z: mode === "rc" ? 10 : 0, heading: 0,
+      forkH: mode === "rc" ? 4.2 : 0, tilt: 0,
+      mode: mode === "rc" ? "drone" : "drive",
       carrying: "", emote: "", emoteAt: 0, loads: 0, flips: 0,
       decks: 0, straps: 0, scans: 0, hostlerMoves: 0, brendonHits: 0,
       safety: 100, worldState: "", sideShift: 0, carryingH: 0,
@@ -187,7 +192,7 @@ const actions = {
     rooms.set(code, room);
     touchPlayerLog(a.logId || a.clientId, a.name, a.character, "coop-lobby");
     return {
-      code, playerId: a.clientId,
+      code, playerId: a.clientId, mode,
       token: room.players.get(a.clientId).secret,
     };
   },
@@ -195,7 +200,7 @@ const actions = {
     const room = roomOrNull(a.code);
     if (!room) {
       return {
-        ok: false, playerId: a.clientId, state: "",
+        ok: false, playerId: a.clientId, state: "", mode: "",
         error: "No room with that code — check it and try again.",
       };
     }
@@ -207,26 +212,35 @@ const actions = {
       a = { ...a, clientId: randomUUID() };
       existing = undefined;
     }
+    // the room's mode decides: RC room = pilot, shift = dock/hostler
+    const role = room.mode === "rc" ? "rc"
+      : a.role === "hostler" ? "hostler" : "dock";
     room.players.set(a.clientId, {
       ...(existing ?? {
-        x: 0, z: 0, heading: 0, forkH: 0, tilt: 0, mode: "drive",
+        x: 0, z: room.mode === "rc" ? 10 : 0, heading: 0,
+        forkH: room.mode === "rc" ? 4.2 : 0, tilt: 0,
+        mode: room.mode === "rc" ? "drone" : "drive",
         carrying: "", emote: "", emoteAt: 0, loads: 0, flips: 0,
         decks: 0, straps: 0, scans: 0, hostlerMoves: 0, brendonHits: 0,
         safety: 100, worldState: "", sideShift: 0, carryingH: 0,
       }),
       playerId: a.clientId, name: a.name, character: a.character,
-      role: a.role, vest: a.vest, lift: liftFor(a), ready: existing?.ready ?? false,
+      role, vest: a.vest, lift: liftFor(a), ready: existing?.ready ?? false,
       isHost: room.hostId === a.clientId, updatedAt: now(),
       secret: existing?.secret ?? randomUUID(),
     });
     pushEvent(room, a.clientId, a.name, "join",
-      `${a.name} clocked in (${a.role})`);
+      room.mode === "rc"
+        ? `${a.name} joined the RC session 🛸`
+        : `${a.name} clocked in (${role})`);
     touchPlayerLog(a.logId || a.clientId, a.name, a.character,
       room.state === "running"
-        ? (a.role === "hostler" ? "coop-hostler" : "coop-dock")
+        ? (room.mode === "rc" ? "coop-rc"
+          : role === "hostler" ? "coop-hostler" : "coop-dock")
         : "coop-lobby");
     return {
-      ok: true, playerId: a.clientId, state: room.state, error: "",
+      ok: true, playerId: a.clientId, state: room.state,
+      mode: room.mode ?? "shift", error: "",
       token: room.players.get(a.clientId).secret,
     };
   },
@@ -234,13 +248,15 @@ const actions = {
     const room = roomOrNull(a.code);
     if (!room) {
       return {
-        found: false, state: "", hostId: "", goal: 14, shiftMins: 12,
+        found: false, state: "", mode: "shift", hostId: "",
+        goal: 14, shiftMins: 12,
         teamLoads: 0, startedAtMs: 0, serverNowMs: now(),
         players: [], pallets: [], doors: [], events: [],
       };
     }
     return {
-      found: true, state: room.state, hostId: room.hostId,
+      found: true, state: room.state, mode: room.mode ?? "shift",
+      hostId: room.hostId,
       goal: room.goal, shiftMins: room.shiftMins,
       teamLoads: room.teamLoads, startedAtMs: room.startedAtMs,
       serverNowMs: now(),
@@ -260,7 +276,9 @@ const actions = {
     const p = room?.players.get(a.clientId);
     if (p) {
       Object.assign(p, {
-        name: a.name, character: a.character, role: a.role,
+        name: a.name, character: a.character,
+        role: room.mode === "rc" ? "rc"
+          : a.role === "hostler" ? "hostler" : "dock",
         vest: a.vest, lift: liftFor(a), ready: a.ready, updatedAt: now(),
       });
     }
@@ -270,7 +288,7 @@ const actions = {
     const room = roomOrNull(a.code);
     if (!room) return { ok: false, error: "Room not found." };
     if (room.hostId !== a.clientId || !verifyPlayer(room, a)) {
-      return { ok: false, error: "Only the host can start the shift." };
+      return { ok: false, error: "Only the host can start the session." };
     }
     room.state = "running";
     room.goal = a.goal;
@@ -280,7 +298,9 @@ const actions = {
     room.pallets.clear();
     room.doors.clear();
     pushEvent(room, a.clientId, "Host", "start",
-      "Shift started — clock's ticking, team!");
+      room.mode === "rc"
+        ? "RC session started — clear dock, everybody fly! 🛸"
+        : "Shift started — clock's ticking, team!");
     return { ok: true, error: "" };
   },
   syncRoomPlayer(a) {
