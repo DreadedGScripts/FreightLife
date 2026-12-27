@@ -17,7 +17,37 @@ const shift = { teamLoads: 0, goal: 14, updatedAt: Date.now() };
 const players = new Map(); // id -> presence row
 const scores = [];
 const rooms = new Map(); // code -> room
+const playerLog = new Map(); // logId -> who plays / played recently
 let eventSeq = 0;
+
+const GRADE_RANK = { "A+": 6, A: 5, B: 4, C: 3, D: 2, F: 1 };
+function touchPlayerLog(id, name, character, activity, opts = {}) {
+  if (!id) return;
+  const existing = playerLog.get(id);
+  const newVisit = opts.clockIn && existing &&
+    now() - existing.lastSeenMs > 30 * 60 * 1000;
+  playerLog.set(id, {
+    id,
+    name: String(name || existing?.name || "Operator").slice(0, 24),
+    character: character || existing?.character || "",
+    activity,
+    visits: existing ? existing.visits + (newVisit ? 1 : 0) : 1,
+    shifts: (existing?.shifts ?? 0) + (opts.shiftStarted ? 1 : 0),
+    lastLoads: opts.loads ?? existing?.lastLoads ?? -1,
+    bestGrade: opts.grade &&
+        (GRADE_RANK[opts.grade] ?? 0) > (GRADE_RANK[existing?.bestGrade ?? ""] ?? 0)
+      ? opts.grade
+      : existing?.bestGrade ?? "",
+    firstSeenMs: existing?.firstSeenMs ?? now(),
+    lastSeenMs: now(),
+  });
+  if (opts.clockIn) {
+    const cutoff = now() - 90 * 24 * 60 * 60 * 1000;
+    for (const [k, v] of playerLog) {
+      if (v.lastSeenMs < cutoff) playerLog.delete(k);
+    }
+  }
+}
 
 const now = () => Date.now();
 function roomOrNull(code) {
@@ -78,7 +108,31 @@ const actions = {
       name: a.name, loads: a.loads, safety: a.safety, grade: a.grade,
       createdAt: new Date().toISOString(),
     });
+    touchPlayerLog(a.logId, a.name, a.character, "finished",
+      { loads: a.loads, grade: a.grade });
     return { ok: true };
+  },
+  logPresence(a) {
+    touchPlayerLog(a.logId, a.name, a.character, a.activity, {
+      clockIn: a.clockIn, shiftStarted: a.shiftStarted,
+    });
+    return { ok: true };
+  },
+  getPlayerLog(a) {
+    const rows = [...playerLog.values()]
+      .sort((x, y) => y.lastSeenMs - x.lastSeenMs)
+      .slice(0, 50);
+    return {
+      serverNowMs: now(),
+      onlineCount: [...playerLog.values()]
+        .filter((p) => now() - p.lastSeenMs < 45000).length,
+      totalPlayers: playerLog.size,
+      players: rows.map(({ id, ...p }) => ({
+        ...p,
+        online: now() - p.lastSeenMs < 45000,
+        isYou: !!a.logId && id === a.logId,
+      })),
+    };
   },
   createRoom(a) {
     const alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -103,6 +157,7 @@ const actions = {
       updatedAt: now(), secret: randomUUID(),
     });
     rooms.set(code, room);
+    touchPlayerLog(a.logId || a.clientId, a.name, a.character, "coop-lobby");
     return {
       code, playerId: a.clientId,
       token: room.players.get(a.clientId).secret,
@@ -138,6 +193,10 @@ const actions = {
     });
     pushEvent(room, a.clientId, a.name, "join",
       `${a.name} clocked in (${a.role})`);
+    touchPlayerLog(a.logId || a.clientId, a.name, a.character,
+      room.state === "running"
+        ? (a.role === "hostler" ? "coop-hostler" : "coop-dock")
+        : "coop-lobby");
     return {
       ok: true, playerId: a.clientId, state: room.state, error: "",
       token: room.players.get(a.clientId).secret,
@@ -297,6 +356,9 @@ const server = createServer(async (req, res) => {
     res.end(JSON.stringify({
       ok: true, game: "FreightLife", rooms: rooms.size,
       players: players.size,
+      onlineNow: [...playerLog.values()]
+        .filter((p) => now() - p.lastSeenMs < 45000).length,
+      loggedPlayers: playerLog.size,
     }));
     return;
   }
