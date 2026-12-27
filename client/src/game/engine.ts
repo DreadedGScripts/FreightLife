@@ -165,6 +165,14 @@ import {
   type DoorDef, type DoorRig, type PersonRig, type WarehouseRig
 } from "./warehouse";
 
+/** Menu staging (David): the lift + character preview park in front
+ *  of the dock office at the southwest end — well away from the
+ *  center dock stand — with the office windows/sign as backdrop.
+ *  East of the rework lane, clear of Door 41's drop-off and the
+ *  pedestrian walkway. Gameplay spawn is untouched: startShift's
+ *  resetWorld still lines the crew up at the north wall. */
+const MENU_STAGE = { x: -29.8, z: 20.2 };
+
 export interface CarryingInfo {
   kind: string;
   weight: number;
@@ -934,8 +942,8 @@ export class Game {
     return CHARACTER_NAMES[this.characterId] ?? "David";
   }
   // preview starts facing the menu camera (people face -Z, camera is
-  // south of them) instead of showing the character's back
-  private previewSpin = Math.PI + 0.35;
+  // north of them by the office) instead of showing the back
+  private previewSpin = 0.35;
   // live dock radio (boombox on the center dock stand)
   private radioStation = "paradise-rock"; // menu/start station: Paradise Rock (David)
   // when the station last changed (ms epoch): newest change wins
@@ -1596,6 +1604,7 @@ export class Game {
     this.setupAi();
     this.setupHostler();
     this.resetWorld();
+    this.stageMenu();
     this.resize();
     window.addEventListener("resize", this.resize);
     window.addEventListener("keydown", this.onKeyDown);
@@ -7236,7 +7245,28 @@ export class Game {
     this.paused = false;
     this.autoFpActive = false;
     this.resetWorld();
+    this.stageMenu();
     this.emitHud();
+  }
+
+  /** Park the menu preview by the office (see MENU_STAGE): lift
+   *  forks-north toward the camera, character beside it, camera
+   *  snapped north of them looking south at the office face — no
+   *  travelling across the dock when leaving a shift. Only the
+   *  menu pose moves; resetWorld/startShift keep the lineup. */
+  private stageMenu() {
+    this.pos.set(MENU_STAGE.x, 0, MENU_STAGE.z);
+    this.heading = 0; // forks toward the menu camera
+    this.speed = 0;
+    this.steer = 0;
+    this.footPos.set(MENU_STAGE.x - 2.6, 0, MENU_STAGE.z + 0.6);
+    this.footHeading = 0;
+    this.walker.group.visible = true;
+    this.walker.group.position.copy(this.footPos);
+    this.previewSpin = 0.35; // facing the camera, slight angle
+    this.camPos.set(MENU_STAGE.x - 2.6, 2.5, MENU_STAGE.z - 7.6);
+    this.camera.position.copy(this.camPos);
+    this.camera.lookAt(MENU_STAGE.x + 0.9, 1.05, MENU_STAGE.z + 0.6);
   }
 
   private updateCamera(dt: number) {
@@ -7249,21 +7279,26 @@ export class Game {
       this.previewSpin += dt * 0.55;
       this.walker.group.visible = true;
       this.player.operator.visible = true; // seated look in menu too
-      this.walker.group.position.set(this.pos.x + 2.6, 0, this.pos.z - 0.6);
+      // west of the lift: looking south at the office, west is
+      // screen-right, so the character still stands right of it
+      this.walker.group.position.set(this.pos.x - 2.6, 0, this.pos.z + 0.6);
       this.walker.group.rotation.y = this.previewSpin;
       animateWalk(this.walker, this.previewPhase, 0.12);
       this.previewSignature(dt);
       // framed so lift + preview character sit right of the menu
-      // panel (desktop) / above it (portrait), gentle sway
+      // panel (desktop) / above it (portrait), gentle sway; camera
+      // north of them looking south, office face as the backdrop
+      // (lookAt offset kept small so the DOCK OFFICE sign, west of
+      // the lift, stays in frame instead of clipping off the edge)
       const sway = Math.sin(this.elapsed * 0.16) * 1.6;
       if (portrait) {
-        this.camPos.set(this.pos.x + 1.3 + sway * 0.4, 3.4, this.pos.z + 10.5);
+        this.camPos.set(this.pos.x - 1.3 - sway * 0.4, 3.4, this.pos.z - 10.5);
         this.camera.position.lerp(this.camPos, Math.min(1, dt * 2.5));
-        this.camera.lookAt(this.pos.x + 0.6, 0.1, this.pos.z - 0.6);
+        this.camera.lookAt(this.pos.x - 0.6, 0.1, this.pos.z + 0.6);
       } else {
-        this.camPos.set(this.pos.x + 2.6 + sway, 2.5, this.pos.z + 7.6);
+        this.camPos.set(this.pos.x - 2.6 - sway, 2.5, this.pos.z - 7.6);
         this.camera.position.lerp(this.camPos, Math.min(1, dt * 2.5));
-        this.camera.lookAt(this.pos.x - 2.2, 1.05, this.pos.z - 0.6);
+        this.camera.lookAt(this.pos.x + 0.9, 1.05, this.pos.z + 0.6);
       }
       return;
     }
