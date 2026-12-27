@@ -249,6 +249,76 @@ export function hose(
   return m;
 }
 
+let blobTexCache: THREE.CanvasTexture | null = null;
+/** Soft radial contact shadow: grounds lifts, people and freight
+ *  even where the real shadow map is coarse or switched off. */
+export function contactShadow(w: number, d: number, opacity = 0.34): THREE.Mesh {
+  if (!blobTexCache) {
+    blobTexCache = canvasTex(128, 128, (g, gw, gh) => {
+      const grad = g.createRadialGradient(gw / 2, gh / 2, 4, gw / 2, gh / 2, gw / 2);
+      grad.addColorStop(0, "rgba(0,0,0,0.85)");
+      grad.addColorStop(0.62, "rgba(0,0,0,0.42)");
+      grad.addColorStop(1, "rgba(0,0,0,0)");
+      g.fillStyle = grad;
+      g.fillRect(0, 0, gw, gh);
+    });
+  }
+  const m = new THREE.Mesh(
+    new THREE.PlaneGeometry(w, d),
+    new THREE.MeshBasicMaterial({
+      map: blobTexCache, transparent: true, opacity,
+      depthWrite: false,
+    }),
+  );
+  m.rotation.x = -Math.PI / 2;
+  m.position.y = 0.015;
+  m.renderOrder = 1;
+  m.castShadow = false;
+  m.receiveShadow = false;
+  return m;
+}
+
+let glowTexCache: THREE.CanvasTexture | null = null;
+/** Additive lamp halo sprite (yard floods, dock lights, markers). */
+export function glowSprite(scale: number, color = 0xffc37a, opacity = 0.5): THREE.Sprite {
+  if (!glowTexCache) {
+    glowTexCache = canvasTex(128, 128, (g, gw, gh) => {
+      const grad = g.createRadialGradient(gw / 2, gh / 2, 2, gw / 2, gh / 2, gw / 2);
+      grad.addColorStop(0, "rgba(255,255,255,1)");
+      grad.addColorStop(0.25, "rgba(255,255,255,0.45)");
+      grad.addColorStop(1, "rgba(255,255,255,0)");
+      g.fillStyle = grad;
+      g.fillRect(0, 0, gw, gh);
+    });
+  }
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: glowTexCache, color, transparent: true, opacity,
+    blending: THREE.AdditiveBlending, depthWrite: false,
+  }));
+  s.scale.setScalar(scale);
+  return s;
+}
+
+/** Volumetric-looking headlight beam: open cone, apex at the lamp,
+ *  opening toward -Z and tipping down at the floor. */
+export function headlightCone(
+  len = 5.2, radius = 1.05, opacity = 0.07,
+): THREE.Mesh {
+  const geo = new THREE.ConeGeometry(radius, len, 20, 1, true);
+  geo.translate(0, -len / 2, 0); // apex at origin, opens along -Y
+  const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
+    color: 0xffe2ae, transparent: true, opacity,
+    blending: THREE.AdditiveBlending, depthWrite: false,
+    side: THREE.DoubleSide, fog: false,
+  }));
+  // -Y (beam axis) -> -Z with a slight downward tip
+  m.rotation.x = Math.PI / 2 - 0.13;
+  m.castShadow = false;
+  m.receiveShadow = false;
+  m.renderOrder = 3;
+  return m;
+}
+
 /** Deterministic pseudo-random from an index (stable detail placement). */
 export function hash01(n: number): number {
   const v = Math.sin(n * 127.1 + 311.7) * 43758.5453;
@@ -382,12 +452,33 @@ export function buildHead(look: CharacterLook): THREE.Group {
   nose.castShadow = true;
   head.add(nose);
   head.add(ball(r * 0.16, skinShade, 0, -r * 0.3, -r * 0.96, 1.25, 0.62, 0.7));
+  // nostrils + nose bridge shading + cheek warmth: faces read as
+  // faces at conversational distance, not painted spheres
+  for (const s of [-1, 1]) {
+    head.add(ball(r * 0.055, mat(0x4a3226, 0.8),
+      s * r * 0.13, -r * 0.36, -r * 1.0, 1, 0.7, 0.5));
+    const cheek = ball(r * 0.3,
+      mat(new THREE.Color(look.skin).multiplyScalar(0.94).getHex(), 0.66),
+      s * r * 0.58, -r * 0.3, -r * 0.72, 1, 0.8, 0.55);
+    head.add(cheek);
+    // inner ear shadow
+    head.add(ball(r * 0.13, mat(0x8a5f42, 0.8),
+      s * r * 1.02, -r * 0.08, r * 0.02, 0.3, 0.62, 0.42));
+  }
+  head.add(rodBetween(
+    new THREE.Vector3(0, r * 0.34, -r * 0.9),
+    new THREE.Vector3(0, -r * 0.08, -r * 1.0),
+    r * 0.09, skinShade, r * 0.13,
+  ));
   // eyes, brows, lids
   const eyeWhite = mat(0xf4f1ea, 0.35);
   const iris = mat(0x241812, 0.3);
   for (const s of [-1, 1]) {
     head.add(ball(r * 0.17, eyeWhite, s * r * 0.38, r * 0.16, -r * 0.88, 1, 0.82, 0.5));
     head.add(ball(r * 0.085, iris, s * r * 0.38, r * 0.16, -r * 0.99, 1, 1, 0.45));
+    // catchlight: the tiny specular dot that makes eyes look alive
+    head.add(ball(r * 0.032, mat(0xffffff, 0.2),
+      s * r * 0.35, r * 0.21, -r * 1.05, 1, 1, 0.4));
     const brow = box(r * 0.42, r * 0.09, r * 0.1, hair,
       s * r * 0.4, r * 0.42, -r * 0.9);
     brow.rotation.z = s * (look.tired ? 0.16 : -0.06);
@@ -1366,6 +1457,20 @@ export function buildForklift(
   mergeStaticMeshes(group, new Set<THREE.Object3D>([
     mast, operator, steerWheel, beacon, cupCan, ...frontWheels, ...rearWheels,
   ]));
+  // work-light beams from the guard-post lamps + a soft contact
+  // shadow under the truck (added after merging so they stay
+  // transparent and unmerged)
+  for (const s of [-1, 1]) {
+    const beam = headlightCone(3.4, 0.6, 0.032);
+    beam.position.set(s * 0.4, 2.06, -0.75);
+    group.add(beam);
+    const halo = glowSprite(0.55, 0xffe2ae, 0.55);
+    halo.position.set(s * 0.4, 2.06, -0.78);
+    group.add(halo);
+  }
+  const truckShadow = contactShadow(2.1, 3.6, 0.36);
+  truckShadow.position.z = 0.15;
+  group.add(truckShadow);
 
   return {
     group, mast, carriage, frontWheels, rearWheels,
@@ -1508,6 +1613,32 @@ const makeCardboardTex = () =>
     g.fillStyle = "#c0392b";
     g.font = "900 30px Arial";
     g.fillText("↑↑", 196, 52);
+    // handling stamps + scuffs: every carton has been somewhere
+    g.save();
+    g.translate(178, 196);
+    g.rotate(-0.14);
+    g.strokeStyle = "rgba(192,57,43,0.85)";
+    g.lineWidth = 3;
+    g.strokeRect(-52, -24, 104, 44);
+    g.fillStyle = "rgba(192,57,43,0.9)";
+    g.font = "900 25px Arial";
+    g.textAlign = "center";
+    g.fillText(pick(["FRAGILE", "THIS SIDE UP", "DO NOT STACK", "HEAVY"]), 0, 8);
+    g.restore();
+    g.fillStyle = "rgba(52,38,22,0.75)";
+    g.font = "800 19px Arial";
+    g.textAlign = "left";
+    g.fillText(pick(["JXN → ORD", "JXN → DTW", "JXN → CLE", "JXN → IND"]), 26, 52);
+    for (let i = 0; i < 22; i++) {
+      g.fillStyle = `rgba(60,44,26,${0.08 + rnd() * 0.16})`;
+      g.fillRect(rnd() * w, h - rnd() * 40, rr(6, 30), rr(2, 6));
+    }
+    // crushed corner shading
+    const corner = g.createLinearGradient(0, h - 60, 60, h);
+    corner.addColorStop(0, "rgba(0,0,0,0)");
+    corner.addColorStop(1, "rgba(40,28,16,0.35)");
+    g.fillStyle = corner;
+    g.fillRect(0, h - 60, 60, 60);
   });
 
 export function buildFreight(kind: FreightKind, height: number): THREE.Group {
@@ -1566,14 +1697,30 @@ export function buildFreight(kind: FreightKind, height: number): THREE.Group {
     for (const fy of [0.22, 0.55, 0.88]) {
       g.add(box(1.2, 0.09, 1.0, bandMat, 0, top + loadH * fy, 0));
     }
+    // stretch-wrap wrinkles catching the light + two poly straps
+    const wrinkleMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff, transparent: true, opacity: 0.2, roughness: 0.18,
+    });
+    for (let i = 0; i < 5; i++) {
+      const wr = box(1.21, 0.035, 1.01, wrinkleMat,
+        0, top + loadH * (0.14 + i * 0.19), 0);
+      wr.rotation.y = (hash01(i * 7) - 0.5) * 0.02;
+      g.add(wr);
+    }
+    for (const sx of [-0.36, 0.36]) {
+      g.add(box(0.045, loadH + 0.02, 1.01, mat(0x2e6b46, 0.6),
+        sx, top + loadH / 2, 0));
+      g.add(box(0.07, 0.05, 0.1, MAT.darkSteel, sx, top + loadH + 0.02, -0.3));
+    }
     g.add(box(1.17, 0.02, 0.97, mat(0xc9c2b4, 0.9), 0, top + loadH + 0.01, 0));
   } else if (kind === "drums") {
-    const drumMat = new THREE.MeshStandardMaterial({
-      color: pick([0x2456a6, 0x37424e, 0x7a1f1f, 0x2e6b46]),
-      roughness: 0.45, metalness: 0.55,
-    });
+    const drumColors = [0x2456a6, 0x37424e, 0x7a1f1f, 0x2e6b46, 0xd8d5cd, 0x8c5a1f];
     for (const sx of [-0.245, 0.245]) {
       for (const sz of [-0.245, 0.245]) {
+        // mixed drums on one skid, like real chemical freight
+        const drumMat = new THREE.MeshStandardMaterial({
+          color: pick(drumColors), roughness: 0.42, metalness: 0.55,
+        });
         const d = cyl(0.24, 0.24, loadH, drumMat, sx, top + loadH / 2, sz, 22);
         g.add(d);
         for (const fy of [0.25, 0.55, 0.82]) {
@@ -1603,8 +1750,15 @@ export function buildFreight(kind: FreightKind, height: number): THREE.Group {
         dLabel.position.set(sx, top + loadH * 0.62, sz - 0.243);
         dLabel.rotation.y = Math.PI;
         g.add(dLabel);
+        // rust weep under the chime + a forklift dent low on the shell
+        g.add(box(0.05, loadH * 0.34, 0.012, mat(0x6e4526, 0.95),
+          sx + 0.14, top + loadH * 0.8, sz - 0.238));
+        g.add(ball(0.09, mat(0x2a2c30, 0.7, 0.4),
+          sx - 0.16, top + loadH * 0.24, sz - 0.2, 1, 0.8, 0.45));
       }
     }
+    // banding strap around all four drums
+    g.add(box(1.0, 0.05, 1.0, mat(0x23262b, 0.6), 0, top + loadH * 0.42, 0));
     const placard = new THREE.Mesh(
       new THREE.PlaneGeometry(0.3, 0.3),
       new THREE.MeshStandardMaterial({
@@ -1632,6 +1786,16 @@ export function buildFreight(kind: FreightKind, height: number): THREE.Group {
         gg.fillText("THIS SIDE UP", w / 2, 60);
         gg.font = "900 44px Arial";
         gg.fillText("↑ ↑", w / 2, 112);
+        gg.fillStyle = "rgba(160,32,32,0.9)";
+        gg.font = "900 36px Arial";
+        gg.fillText("FRAGILE", w / 2, 178);
+        gg.fillStyle = "#3a2a16";
+        gg.font = "800 26px Arial";
+        gg.fillText("NET 412 LB · JXN", w / 2, 222);
+        for (let i = 0; i < 26; i++) {
+          gg.fillStyle = `rgba(70,48,24,${0.1 + rnd() * 0.2})`;
+          gg.fillRect(rnd() * w, h - rnd() * 34, rr(8, 36), rr(2, 6));
+        }
       }),
       roughness: 0.9,
     });
@@ -1658,6 +1822,14 @@ export function buildFreight(kind: FreightKind, height: number): THREE.Group {
       const diag = box(0.09, diagLen, 0.025, batten, 0, top + loadH / 2, sz);
       diag.rotation.z = Math.atan2(1.04, loadH * 0.84) * (sz > 0 ? 1 : -1);
       g.add(diag);
+    }
+    // steel corner brackets + lag bolts
+    for (const sx of [-0.56, 0.56]) {
+      for (const sz of [-0.47, 0.47]) {
+        for (const fy of [0.06, 0.94]) {
+          g.add(box(0.1, 0.14, 0.1, MAT.darkSteel, sx, top + loadH * fy, sz));
+        }
+      }
     }
   } else if (kind === "machinery") {
     const machineMat = new THREE.MeshStandardMaterial({
@@ -1738,6 +1910,25 @@ export function buildFreight(kind: FreightKind, height: number): THREE.Group {
       g.add(tread);
       g.add(cyl(0.42, 0.42, 0.015, mat(0xa8835c, 0.92),
         0, top + 0.015 + i * 0.27, 0, 28));
+      // raised white-letter ring + size sticker on the top tire
+      if (i === n - 1) {
+        const ring = new THREE.Mesh(
+          new THREE.TorusGeometry(0.38, 0.016, 8, 36), mat(0xd8d5cd, 0.8));
+        ring.rotation.x = Math.PI / 2;
+        ring.position.y = top + 0.14 + i * 0.27 + 0.125;
+        g.add(ring);
+        const sticker = new THREE.Mesh(
+          new THREE.PlaneGeometry(0.3, 0.18),
+          new THREE.MeshStandardMaterial({
+            map: signTexture(["245/45R20", "99V · M+S"], "#f5f3ec", "#222222"),
+            roughness: 0.7,
+          }),
+        );
+        sticker.position.set(0, top + 0.14 + i * 0.27 + 0.06, -0.47);
+        sticker.rotation.y = Math.PI;
+        sticker.rotation.x = 0.35;
+        g.add(sticker);
+      }
     }
     const wrap = cyl(0.5, 0.5, loadH, new THREE.MeshStandardMaterial({
       color: 0xffffff, transparent: true, opacity: 0.12, roughness: 0.3,
@@ -1746,11 +1937,23 @@ export function buildFreight(kind: FreightKind, height: number): THREE.Group {
   } else if (kind === "flat") {
     // flat skid: sheet goods / lumber bundle, low and stable —
     // the double-stackable one
-    const sheetMat = woodMaterial(0xd8c2a4);
+    // sheet goods vary: plywood, drywall, or banded metal plate
+    const sheetKind = pick(["plywood", "drywall", "plate"] as const);
+    const sheetMat = sheetKind === "plywood" ? woodMaterial(0xd8c2a4)
+      : sheetKind === "drywall" ? mat(0xe6e2d8, 0.95)
+      : mat(0x7d858e, 0.35, 0.85);
+    const sheetAlt = sheetKind === "plywood" ? woodMaterial(0xcbb693)
+      : sheetKind === "drywall" ? mat(0xd8d2c4, 0.95)
+      : mat(0x6b727a, 0.4, 0.85);
     const layers = Math.max(3, Math.round(loadH / 0.09));
     for (let l = 0; l < layers; l++) {
-      g.add(box(1.18, 0.055, 0.98, l % 2 ? sheetMat : woodMaterial(0xcbb693),
+      g.add(box(1.18, 0.055, 0.98, l % 2 ? sheetMat : sheetAlt,
         0, top + 0.04 + l * (loadH / layers), 0));
+    }
+    // cardboard edge protectors under the banding
+    for (const sx of [-0.57, 0.57]) {
+      g.add(box(0.05, loadH, 0.99, mat(0x8a6a40, 0.92),
+        sx, top + loadH / 2, 0));
     }
     for (const sx of [-0.4, 0.4]) {
       g.add(box(0.07, loadH + 0.04, 1.0, MAT.darkSteel, sx, top + loadH / 2, 0));
@@ -1819,9 +2022,15 @@ export function buildFreight(kind: FreightKind, height: number): THREE.Group {
         pipe.rotation.z = Math.PI / 2;
         g.add(pipe);
         for (const ex of [-len / 2, len / 2]) {
-          const cap = cyl(0.06, 0.06, 0.03, MAT.darkSteel, ex, py, pz, 12);
-          cap.rotation.z = Math.PI / 2;
-          g.add(cap);
+          // hollow bore: dark inner disc + rolled rim ring
+          const bore = cyl(0.058, 0.058, 0.02, mat(0x0c0d0f, 1), ex, py, pz, 14);
+          bore.rotation.z = Math.PI / 2;
+          g.add(bore);
+          const rim = new THREE.Mesh(
+            new THREE.TorusGeometry(0.066, 0.011, 8, 18), pipeMat);
+          rim.position.set(ex + (ex > 0 ? 0.008 : -0.008), py, pz);
+          rim.rotation.y = Math.PI / 2;
+          g.add(rim);
         }
       }
     } else if (variant === "lumber") {
@@ -1920,6 +2129,8 @@ export function buildFreight(kind: FreightKind, height: number): THREE.Group {
   label.visible = false;
   g.add(label);
   mergeStaticMeshes(g);
+  g.add(contactShadow(kind === "long" ? 3.3 : 1.65,
+    kind === "long" ? 1.35 : 1.45, 0.3));
   return g;
 }
 

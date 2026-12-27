@@ -3,7 +3,8 @@
 // office, safety signage — the standard LTL freight center layout.
 import * as THREE from "three";
 import {
-  MAT, ball, box, buildHead, canvasTex, cyl, hash01, hose, mat,
+  MAT, ball, box, buildHead, canvasTex, contactShadow, cyl, glowSprite,
+  hash01, hose, mat,
   mergeStaticMeshes, rbox, rodBetween, rr, rnd, pick, signTexture,
   woodMaterial, type CharacterLook,
 } from "./builders";
@@ -174,6 +175,8 @@ export interface WarehouseRig {
   // boombox display on Chantelle's center dock stand: redraws the
   // little LCD when the live radio station changes
   setRadioDisplay: (genre: string, station: string) => void;
+  // wet-patch materials: engine deepens them when it rains
+  puddleMats: THREE.MeshStandardMaterial[];
 }
 
 function concreteFloor(): THREE.CanvasTexture {
@@ -213,6 +216,63 @@ function concreteFloor(): THREE.CanvasTexture {
         y += (hash01(i * 9 + k) - 0.5) * 130;
         g.lineTo(x, y);
       }
+      g.stroke();
+    }
+    // polished traffic lanes: years of cushion tires buffing the
+    // concrete lighter + darker rubber deposits in the wheel paths
+    for (const ly of [0.22, 0.55, 0.84]) {
+      const lane = g.createLinearGradient(0, h * (ly - 0.09), 0, h * (ly + 0.09));
+      lane.addColorStop(0, "rgba(190,192,196,0)");
+      lane.addColorStop(0.5, "rgba(190,192,196,0.13)");
+      lane.addColorStop(1, "rgba(190,192,196,0)");
+      g.fillStyle = lane;
+      g.fillRect(0, h * (ly - 0.09), w, h * 0.18);
+      for (const off of [-0.045, 0.045]) {
+        g.fillStyle = "rgba(34,34,36,0.14)";
+        g.fillRect(0, h * (ly + off) - 7, w, 14);
+      }
+    }
+    // oil sheen spots with a faint rainbow edge, salt residue,
+    // patched slabs and fork gouges
+    for (let i = 0; i < 10; i++) {
+      const x = rnd() * w, y = rnd() * h, r = rr(26, 80);
+      const oil = g.createRadialGradient(x, y, 2, x, y, r);
+      oil.addColorStop(0, "rgba(16,16,20,0.5)");
+      oil.addColorStop(0.75, "rgba(30,32,48,0.28)");
+      oil.addColorStop(0.92, "rgba(90,70,110,0.16)");
+      oil.addColorStop(1, "rgba(0,0,0,0)");
+      g.fillStyle = oil;
+      g.beginPath(); g.ellipse(x, y, r, r * 0.62, rnd() * 3, 0, Math.PI * 2); g.fill();
+    }
+    for (let i = 0; i < 16; i++) {
+      g.fillStyle = `rgba(226,228,224,${0.05 + rnd() * 0.1})`;
+      g.beginPath();
+      g.ellipse(rnd() * w, rnd() * h, rr(30, 110), rr(12, 40), rnd() * 3, 0, Math.PI * 2);
+      g.fill();
+    }
+    for (let i = 0; i < 5; i++) {
+      const px = rnd() * (w - 220), py = rnd() * (h - 160);
+      g.fillStyle = "rgba(88,90,94,0.55)";
+      g.fillRect(px, py, rr(120, 220), rr(80, 160));
+      g.strokeStyle = "rgba(48,49,52,0.8)";
+      g.lineWidth = 3;
+      g.strokeRect(px, py, 160, 110);
+    }
+    g.strokeStyle = "rgba(210,212,216,0.28)";
+    for (let i = 0; i < 26; i++) {
+      g.lineWidth = rr(1, 2.4);
+      const x = rnd() * w, y = rnd() * h, a = rnd() * Math.PI;
+      g.beginPath();
+      g.moveTo(x, y);
+      g.lineTo(x + Math.cos(a) * rr(24, 90), y + Math.sin(a) * rr(24, 90));
+      g.stroke();
+    }
+    // heavy tire scuff arcs where lifts pivot at the doors
+    for (let i = 0; i < 14; i++) {
+      g.strokeStyle = `rgba(22,22,24,${0.18 + rnd() * 0.2})`;
+      g.lineWidth = rr(7, 13);
+      g.beginPath();
+      g.arc(rnd() * w, rnd() * h, rr(50, 150), rnd() * 6, rnd() * 1.6 + 0.5);
       g.stroke();
     }
     // expansion joints
@@ -325,8 +385,41 @@ function trailerSideTex(): THREE.CanvasTexture {
   return canvasTex(1024, 256, (g, w, h) => {
     g.fillStyle = "#eceae6";
     g.fillRect(0, 0, w, h);
-    g.fillStyle = "rgba(0,0,0,0.10)";
-    for (let x = 0; x < w; x += 64) g.fillRect(x, 0, 3, h);
+    // vertical logistic-post ribs: light/shade pair per post so the
+    // side reads corrugated, not a flat billboard
+    for (let x = 0; x < w; x += 42) {
+      const rib = g.createLinearGradient(x, 0, x + 42, 0);
+      rib.addColorStop(0, "rgba(0,0,0,0.16)");
+      rib.addColorStop(0.35, "rgba(255,255,255,0.10)");
+      rib.addColorStop(0.62, "rgba(0,0,0,0.05)");
+      rib.addColorStop(1, "rgba(0,0,0,0.20)");
+      g.fillStyle = rib;
+      g.fillRect(x, 0, 42, h);
+    }
+    // road grime: streaks running down from the top rail, spray
+    // dirt low, scuffs and a patched panel
+    for (let i = 0; i < 46; i++) {
+      const x = rnd() * w;
+      const streak = g.createLinearGradient(0, 0, 0, rr(50, 170));
+      streak.addColorStop(0, `rgba(74,70,64,${0.12 + rnd() * 0.18})`);
+      streak.addColorStop(1, "rgba(74,70,64,0)");
+      g.fillStyle = streak;
+      g.fillRect(x, 0, rr(3, 9), rr(50, 170));
+    }
+    const spray = g.createLinearGradient(0, h - 90, 0, h);
+    spray.addColorStop(0, "rgba(70,64,56,0)");
+    spray.addColorStop(1, "rgba(70,64,56,0.38)");
+    g.fillStyle = spray;
+    g.fillRect(0, h - 90, w, 90);
+    g.fillStyle = "rgba(196,198,200,0.85)";
+    g.fillRect(w * 0.78, 38, 118, 92);
+    g.strokeStyle = "rgba(90,94,100,0.9)";
+    g.lineWidth = 3;
+    g.strokeRect(w * 0.78, 38, 118, 92);
+    g.fillStyle = "rgba(90,94,100,0.9)";
+    for (const [rx, ry] of [[6, 6], [112, 6], [6, 86], [112, 86]] as const) {
+      g.beginPath(); g.arc(w * 0.78 + rx, 38 + ry, 3.4, 0, Math.PI * 2); g.fill();
+    }
     g.fillStyle = "#4d148c";
     g.font = "900 104px Arial";
     g.textAlign = "center";
@@ -369,14 +462,73 @@ function sign(
   return m;
 }
 
+let wornPaintTex: THREE.CanvasTexture | null = null;
+const wornPaintMats = new Map<number, THREE.MeshStandardMaterial>();
+function wornPaintMat(color: number): THREE.MeshStandardMaterial {
+  const cached = wornPaintMats.get(color);
+  if (cached) return cached;
+  if (!wornPaintTex) {
+    // alpha-chip texture: paint worn through to concrete in the
+    // wheel paths, edges ragged — lanes look driven on, not decals
+    wornPaintTex = canvasTex(256, 64, (g, w, h) => {
+      g.fillStyle = "#ffffff";
+      g.fillRect(0, 0, w, h);
+      g.globalCompositeOperation = "destination-out";
+      for (let i = 0; i < 900; i++) {
+        g.fillStyle = `rgba(0,0,0,${0.25 + hash01(i) * 0.75})`;
+        const edge = hash01(i + 500) > 0.55;
+        const y = edge
+          ? (hash01(i + 900) > 0.5 ? hash01(i + 1300) * 9 : h - hash01(i + 1300) * 9)
+          : hash01(i + 1700) * h;
+        g.fillRect(hash01(i + 2100) * w, y, 1 + hash01(i + 2500) * 7, 1 + hash01(i + 2900) * 3.4);
+      }
+      for (let i = 0; i < 26; i++) {
+        g.fillStyle = "rgba(0,0,0,0.55)";
+        g.beginPath();
+        g.ellipse(hash01(i + 3300) * w, h / 2 + (hash01(i + 3700) - 0.5) * h * 0.7,
+          6 + hash01(i + 4100) * 22, 2.5 + hash01(i + 4500) * 5, 0, 0, Math.PI * 2);
+        g.fill();
+      }
+    }, [6, 1]);
+  }
+  const m = new THREE.MeshStandardMaterial({
+    color, map: wornPaintTex, transparent: true, roughness: 0.82,
+    polygonOffset: true, polygonOffsetFactor: -1,
+  });
+  wornPaintMats.set(color, m);
+  return m;
+}
+
 function floorLine(
   group: THREE.Group, x: number, z: number, w: number, d: number, color: number,
 ) {
-  const m = box(w, 0.012, d, new THREE.MeshStandardMaterial({
-    color, roughness: 0.85,
-  }), x, 0.008, z);
+  const m = box(w, 0.012, d, wornPaintMat(color), x, 0.008, z);
   m.castShadow = false;
   group.add(m);
+}
+
+/** Glossy wet patch: near-mirror roughness so dock lights and the
+ *  dusk sky streak across it. Materials collected for rain mode. */
+const puddleMats: THREE.MeshStandardMaterial[] = [];
+function puddle(
+  group: THREE.Group, x: number, y: number, z: number,
+  rx: number, rz: number, tint = 0x2c3440,
+) {
+  const m = new THREE.MeshStandardMaterial({
+    color: tint, roughness: 0.12, metalness: 0.25,
+    transparent: true, opacity: 0.42, envMapIntensity: 1.25,
+    polygonOffset: true, polygonOffsetFactor: -2,
+  });
+  puddleMats.push(m);
+  const p = new THREE.Mesh(new THREE.CircleGeometry(1, 28), m);
+  p.rotation.x = -Math.PI / 2;
+  p.rotation.z = hash01(x * 3 + z) * Math.PI;
+  p.scale.set(rx, rz, 1);
+  p.position.set(x, y, z);
+  p.receiveShadow = true;
+  p.castShadow = false;
+  group.add(p);
+  return p;
 }
 
 function laneBox(
@@ -711,6 +863,18 @@ export function buildWarehouse(): WarehouseRig {
   floor.position.set(0, 0, 0);
   floor.receiveShadow = true;
   group.add(floor);
+  // wet patches + oil sheen where trailers drip and lifts pivot:
+  // glossy ellipses that streak the sodium light back at you
+  for (const [px, pz, prx, prz] of [
+    [-18, -17.5, 3.4, 1.5], [9, -12, 2.6, 1.2], [24, 4, 3.8, 1.7],
+    [-9, 10.5, 2.4, 1.1], [16, 19, 3.0, 1.4], [-30, 2, 2.2, 1.0],
+    [34, -8, 2.8, 1.3], [-2, -3.5, 1.9, 0.9],
+  ] as const) {
+    puddle(group, px, 0.012, pz, prx, prz);
+  }
+  for (const def of DOORS) {
+    puddle(group, def.x + 1.2, 0.011, doorHallZ(def, 2.1), 1.5, 0.8, 0x22262e);
+  }
 
   // ---- walls
   // north wall segments between door openings (3.0m wide each)
@@ -887,10 +1051,32 @@ export function buildWarehouse(): WarehouseRig {
   willCallSign.position.set(-HALL.halfW - 0.3, 3.4, (RAMP.zMin + RAMP.zMax) / 2);
   willCallSign.rotation.y = -Math.PI / 2;
   group.add(willCallSign);
-  // yard floodlights
+  // yard floodlights: twin heads, halo, and a visible light cone
   for (const [lx, lz] of [[-52, 2], [-52, 20], [-64, 10]] as const) {
     group.add(cyl(0.07, 0.09, 6.2, MAT.darkSteel, lx, RAMP.yardY + 3.1, lz, 10));
-    group.add(box(0.7, 0.22, 0.3, MAT.headlamp, lx, RAMP.yardY + 6.25, lz));
+    group.add(box(0.9, 0.1, 0.12, MAT.darkSteel, lx, RAMP.yardY + 6.32, lz));
+    for (const s of [-1, 1]) {
+      const head = box(0.34, 0.2, 0.26, MAT.headlamp,
+        lx + s * 0.3, RAMP.yardY + 6.22, lz);
+      head.rotation.x = 0.5;
+      group.add(head);
+    }
+    const halo = glowSprite(3.4, 0xffc37a, 0.4);
+    halo.position.set(lx, RAMP.yardY + 6.2, lz);
+    group.add(halo);
+    const cone = new THREE.Mesh(
+      new THREE.ConeGeometry(3.6, 6.1, 22, 1, true),
+      new THREE.MeshBasicMaterial({
+        color: 0xffc37a, transparent: true, opacity: 0.05,
+        blending: THREE.AdditiveBlending, depthWrite: false,
+        side: THREE.DoubleSide,
+      }),
+    );
+    cone.position.set(lx, RAMP.yardY + 3.15, lz);
+    cone.castShadow = false;
+    cone.receiveShadow = false;
+    group.add(cone);
+    puddle(group, lx + 1.5, RAMP.yardY + 0.045, lz + 2, 2.6, 1.4, 0x35404e);
   }
   // high windows south
   const winMat = new THREE.MeshStandardMaterial({
@@ -951,15 +1137,18 @@ export function buildWarehouse(): WarehouseRig {
       group.add(cyl(0.03, 0.03, 1.1, MAT.darkSteel, x, 8.0, z, 8));
       group.add(cyl(0.34, 0.46, 0.3, MAT.steel, x, 7.4, z, 20));
       const bulbMat = new THREE.MeshStandardMaterial({
-        color: 0xfff6dd, emissive: 0xffedb8,
-        emissiveIntensity: 2.6, roughness: 0.3,
+        color: 0xfff1d6, emissive: 0xffb45e,
+        emissiveIntensity: 3.0, roughness: 0.3,
       });
       const bulb = cyl(0.3, 0.3, 0.05, bulbMat, x, 7.24, z, 20);
       bulb.castShadow = false;
       group.add(bulb);
-      // fake volumetric cone: pools of dock light you can see
+      const halo = glowSprite(2.6, 0xffb45e, 0.32);
+      halo.position.set(x, 7.2, z);
+      group.add(halo);
+      // fake volumetric cone: warm sodium pools you can see
       const coneMat = new THREE.MeshBasicMaterial({
-        color: 0xffe6bb, transparent: true, opacity: 0.045,
+        color: 0xffc37a, transparent: true, opacity: 0.06,
         blending: THREE.AdditiveBlending, depthWrite: false,
         side: THREE.DoubleSide,
       });
@@ -972,7 +1161,7 @@ export function buildWarehouse(): WarehouseRig {
       // real light on a subset (perf): warm pools over the dock
       let light: THREE.PointLight | null = null;
       if ((x === -24 || x === 0 || x === 24) && z !== 0) {
-        light = new THREE.PointLight(0xffe6bb, 55, 36, 1.8);
+        light = new THREE.PointLight(0xffb45e, 68, 38, 1.8);
         light.position.set(x, 6.9, z);
         group.add(light);
       }
@@ -1405,6 +1594,24 @@ export function buildWarehouse(): WarehouseRig {
         def.x + s * 0.72, -0.35, gearZ - dir * 0.42));
       trailerGroup.add(box(0.16, 0.08, 0.03, MAT.amberBeacon,
         def.x + s * (TRAILER.width / 2 + 0.06), 0.55, (wz + dir * 0.4)));
+      // side marker lamps down the skirt (amber front, red rear)
+      // + reflective tape segments between them
+      for (const [off, lamp] of [
+        [2.2, MAT.redLamp], [6.5, MAT.amberBeacon],
+        [10.5, MAT.amberBeacon], [14.6, MAT.amberBeacon],
+      ] as const) {
+        trailerGroup.add(box(0.03, 0.07, 0.16, lamp,
+          def.x + s * (TRAILER.width / 2 + 0.07), 0.42, (wz + dir * off)));
+      }
+      for (const off of [4.2, 8.5, 12.6]) {
+        trailerGroup.add(box(0.025, 0.09, 0.7, MAT.whitePaint,
+          def.x + s * (TRAILER.width / 2 + 0.065), 0.42, (wz + dir * off)));
+      }
+      // mudflap logo plate
+      const flap = sign(["FL"], "#17181a", "#ff6200", 0.34, 0.3);
+      flap.position.set(def.x + s * 1.05, 0.34, (wz + dir * 3.43));
+      flap.rotation.y = dir > 0 ? 0 : Math.PI;
+      trailerGroup.add(flap);
     }
     // gear cross shaft + crank handle on the east leg
     const gearZ2 = wz + dir * (TRAILER.depth - 2.4);
@@ -1424,8 +1631,33 @@ export function buildWarehouse(): WarehouseRig {
     for (const s of [-1, 1]) {
       trailerGroup.add(box(0.14, TRAILER.height, 0.1, MAT.steel,
         def.x + s * (TRAILER.width / 2 + 0.04), TRAILER.height / 2, (wz + dir * 0.05)));
-      trailerGroup.add(box(0.16, 0.16, 0.05, MAT.redLamp, def.x + s * 1.42, 0.42, (wz - dir * 0.02)));
+      // rear light cluster: stop/turn/reverse in a black housing
+      trailerGroup.add(box(0.34, 0.2, 0.06, MAT.blackPlastic,
+        def.x + s * 1.36, 0.46, (wz - dir * 0.03)));
+      for (const [lx, lr, lm] of [
+        [1.46, 0.055, MAT.redLamp], [1.34, 0.045, MAT.amberBeacon],
+        [1.24, 0.04, MAT.headlamp],
+      ] as const) {
+        const lamp = cyl(lr, lr, 0.04, lm,
+          def.x + s * lx, 0.46, (wz - dir * 0.07), 12);
+        lamp.rotation.x = Math.PI / 2;
+        trailerGroup.add(lamp);
+      }
+      // roof-edge marker + hinge hardware on the rear frame
+      trailerGroup.add(ball(0.035, MAT.redLamp,
+        def.x + s * 1.42, TRAILER.height + 0.02, (wz - dir * 0.02)));
+      for (const hy of [0.8, 1.9, 3.0]) {
+        trailerGroup.add(box(0.09, 0.22, 0.07, MAT.darkSteel,
+          def.x + s * (TRAILER.width / 2 + 0.06), hy, (wz + dir * 0.02)));
+      }
     }
+    // license plate + underride guard bar
+    const plateSign = sign(["MI · FL-8842"], "#f2f0ea", "#23262b", 0.52, 0.17);
+    plateSign.position.set(def.x - 0.9, 0.62, (wz - dir * 0.06));
+    plateSign.rotation.y = dir > 0 ? Math.PI : 0;
+    trailerGroup.add(plateSign);
+    trailerGroup.add(box(2.5, 0.14, 0.08, MAT.darkSteel,
+      def.x, 0.3, (wz + dir * 0.32)));
     // decking support bars (hidden until a dockhand installs them):
     // crossbars on the logistic posts, three under the deck-board zone
     const barZ = [1.6, 3.4, 5.2, 7.0, 8.8, 10.6];
@@ -1754,6 +1986,7 @@ export function buildWarehouse(): WarehouseRig {
   return {
     group, doors, colliders, fans, scannerLasers, scannerScreen,
     officeDoors, dockLights, setRadioDisplay,
+    puddleMats: [...puddleMats],
   };
 }
 
@@ -2006,8 +2239,24 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     ));
     const hand = ball(0.055, gloveMat, side * 0.045, -0.7, -0.035, 0.85, 1.15, 0.95);
     pivot.add(hand);
+    // thumb + finger segments so hands grip, not mitten
+    pivot.add(rodBetween(
+      new THREE.Vector3(side * 0.02, -0.68, -0.07),
+      new THREE.Vector3(side * 0.005, -0.75, -0.09),
+      0.016, gloveMat, 0.013,
+    ));
+    for (let f = 0; f < 4; f++) {
+      const fx = side * 0.045 + (f - 1.5) * 0.021;
+      pivot.add(rodBetween(
+        new THREE.Vector3(fx, -0.74, -0.04),
+        new THREE.Vector3(fx, -0.8 + (f === 0 || f === 3 ? 0.012 : 0), -0.055),
+        0.01, gloveMat, 0.008,
+      ));
+    }
     if (opts.gloves !== undefined) {
       pivot.add(cyl(0.052, 0.056, 0.09, gloveMat, side * 0.045, -0.62, -0.03, 12));
+      // reflective glove cuff band
+      pivot.add(cyl(0.057, 0.057, 0.025, MAT.chrome, side * 0.045, -0.585, -0.03, 12));
     }
     group.add(pivot);
     return pivot;
@@ -2141,7 +2390,13 @@ export function buildPerson(opts: PersonOptions): PersonRig {
         0, -0.575, 0.005, 14));
     }
     pivot.add(ball(0.058, shoeMat, 0, -0.765, -0.2, 0.95, 0.72, 1));
+    // steel toe cap sheen + reflective heel strip + tread lugs
+    pivot.add(ball(0.052, mat(0x3a3f46, 0.35, 0.6), 0, -0.755, -0.205, 0.92, 0.62, 0.8));
+    pivot.add(box(0.1, 0.03, 0.015, MAT.chrome, 0, -0.73, 0.125));
     pivot.add(box(0.125, 0.04, 0.32, MAT.rubber, 0, -0.795, -0.055));
+    for (let tI = 0; tI < 5; tI++) {
+      pivot.add(box(0.13, 0.018, 0.035, MAT.rubber, 0, -0.81, -0.18 + tI * 0.07));
+    }
     pivot.add(box(0.11, 0.07, 0.06, shoeMat, 0, -0.775, 0.1)); // heel
     // laces
     for (let i = 0; i < 3; i++) {
@@ -2160,6 +2415,7 @@ export function buildPerson(opts: PersonOptions): PersonRig {
   mergeStaticMeshes(legR);
   mergeStaticMeshes(group, new Set<THREE.Object3D>([head, armL, armR, legL, legR, torso]));
   mergeStaticMeshes(torso);
+  group.add(contactShadow(0.85, 0.85, 0.32));
   return { group, legL, legR, armL, armR, head, torso, beerCan };
 }
 
@@ -2167,10 +2423,19 @@ export function animateWalk(p: PersonRig, phase: number, amount: number) {
   const s = Math.sin(phase) * 0.55 * amount;
   p.legL.rotation.x = s;
   p.legR.rotation.x = -s;
+  // knees soften the swing; arms counter-swing with a little
+  // outward sway and elbow bend so nobody marches like a robot
   p.armL.rotation.x = -s * 0.8;
   p.armR.rotation.x = s * 0.8;
+  p.armL.rotation.z = 0.06 + Math.sin(phase) * 0.03 * amount;
+  p.armR.rotation.z = -0.06 - Math.sin(phase) * 0.03 * amount;
   p.torso.rotation.z = Math.sin(phase) * 0.035 * amount;
+  p.torso.rotation.x = 0.045 * amount +
+    Math.sin(phase * 2) * 0.012 * amount; // forward lean + bounce
+  p.torso.rotation.y = Math.sin(phase) * 0.05 * amount;
   p.torso.position.y = 0.82 + Math.abs(Math.cos(phase)) * 0.02 * amount;
+  p.head.rotation.x = Math.sin(phase * 2 + 0.6) * 0.02 * amount;
+  p.head.rotation.z = Math.sin(phase) * 0.018 * amount;
 }
 
 /**
@@ -2600,8 +2865,27 @@ function pupTrailer(group: THREE.Group, x: number, z: number, rotY: number, _tin
       map: canvasTex(512, 128, (g, w, h) => {
         g.fillStyle = "#eceae6";
         g.fillRect(0, 0, w, h);
-        g.fillStyle = "rgba(0,0,0,0.12)";
-        for (let px = 0; px < w; px += 32) g.fillRect(px, 0, 3, h);
+        for (let px = 0; px < w; px += 26) {
+          const rib = g.createLinearGradient(px, 0, px + 26, 0);
+          rib.addColorStop(0, "rgba(0,0,0,0.16)");
+          rib.addColorStop(0.4, "rgba(255,255,255,0.10)");
+          rib.addColorStop(1, "rgba(0,0,0,0.20)");
+          g.fillStyle = rib;
+          g.fillRect(px, 0, 26, h);
+        }
+        for (let i = 0; i < 30; i++) {
+          const x = rnd() * w;
+          const streak = g.createLinearGradient(0, 0, 0, rr(30, 90));
+          streak.addColorStop(0, `rgba(74,70,64,${0.1 + rnd() * 0.16})`);
+          streak.addColorStop(1, "rgba(74,70,64,0)");
+          g.fillStyle = streak;
+          g.fillRect(x, 0, rr(2, 6), rr(30, 90));
+        }
+        const spray = g.createLinearGradient(0, h - 44, 0, h);
+        spray.addColorStop(0, "rgba(70,64,56,0)");
+        spray.addColorStop(1, "rgba(70,64,56,0.4)");
+        g.fillStyle = spray;
+        g.fillRect(0, h - 44, w, 44);
         g.fillStyle = "#4d148c";
         g.font = "900 54px Arial";
         g.textAlign = "center";
@@ -2635,7 +2919,23 @@ function pupTrailer(group: THREE.Group, x: number, z: number, rotY: number, _tin
     t.add(box(0.12, 0.85, 0.12, MAT.steel, s * 1.0, 0.42, -3.4));
     t.add(box(0.38, 0.06, 0.38, MAT.darkSteel, s * 1.0, 0.03, -3.4));
     t.add(box(0.5, 0.55, 0.04, MAT.rubber, s * 1.05, 0.42, 3.55));
+    const flap = sign(["FL"], "#17181a", "#ff6200", 0.3, 0.26);
+    flap.position.set(s * 1.05, 0.42, 3.58);
+    t.add(flap);
+    // side markers + rear light cluster
+    for (const [mz, lamp] of [
+      [-3.6, MAT.amberBeacon], [0, MAT.amberBeacon], [3.8, MAT.redLamp],
+    ] as const) {
+      t.add(box(0.03, 0.07, 0.16, lamp, s * 1.32, 1.35, mz));
+    }
+    t.add(box(0.32, 0.18, 0.06, MAT.blackPlastic, s * 1.08, 1.42, 4.34));
+    t.add(ball(0.055, MAT.redLamp, s * 1.16, 1.42, 4.38));
+    t.add(ball(0.045, MAT.amberBeacon, s * 1.02, 1.42, 4.38));
+    t.add(ball(0.035, MAT.redLamp, s * 1.18, 3.82, 4.34));
   }
+  const pupPlate = sign(["MI · FL-2210"], "#f2f0ea", "#23262b", 0.5, 0.16);
+  pupPlate.position.set(-0.75, 1.42, 4.36);
+  t.add(pupPlate);
   const pupShaft = cyl(0.03, 0.03, 2.0, MAT.steel, 0, 1.05, -3.4, 10);
   pupShaft.rotation.z = Math.PI / 2;
   t.add(pupShaft);
@@ -3010,7 +3310,36 @@ function buildTerminalSite(group: THREE.Group) {
   for (const [lx, lz] of [[-78, 60], [-62, 60], [-46, 60], [-78, 76], [-46, 76],
     [-44, -62], [30, -62], [68, -62], [88, -20], [88, 16], [-78, -8]] as const) {
     group.add(cyl(0.07, 0.1, 7.4, MAT.darkSteel, lx, yardY + 3.7, lz, 10));
-    group.add(box(0.9, 0.16, 0.34, MAT.headlamp, lx, yardY + 7.45, lz));
+    group.add(box(1.5, 0.09, 0.12, MAT.darkSteel, lx, yardY + 7.52, lz));
+    for (const s of [-1, 1]) {
+      const head = box(0.42, 0.16, 0.34, MAT.headlamp,
+        lx + s * 0.55, yardY + 7.42, lz);
+      head.rotation.x = 0.45;
+      group.add(head);
+    }
+    const halo = glowSprite(4.2, 0xffc37a, 0.38);
+    halo.position.set(lx, yardY + 7.4, lz);
+    group.add(halo);
+    const cone = new THREE.Mesh(
+      new THREE.ConeGeometry(4.4, 7.3, 22, 1, true),
+      new THREE.MeshBasicMaterial({
+        color: 0xffc37a, transparent: true, opacity: 0.04,
+        blending: THREE.AdditiveBlending, depthWrite: false,
+        side: THREE.DoubleSide,
+      }),
+    );
+    cone.position.set(lx, yardY + 3.75, lz);
+    cone.castShadow = false;
+    cone.receiveShadow = false;
+    group.add(cone);
+  }
+  // apron puddles catching the yard lights + dusk sky
+  for (const [px, pz, prx, prz] of [
+    [-30, -48, 5.5, 2.4], [18, -58, 7, 2.8], [58, -44, 5, 2.2],
+    [-16, 52, 6, 2.6], [36, 58, 5.4, 2.3], [84, 34, 4.6, 2],
+    [-66, -30, 5, 2.2], [96, -34, 4.4, 1.9], [-58, 34, 4.2, 1.8],
+  ] as const) {
+    puddle(group, px, yardY + 0.04, pz, prx, prz, 0x3a4656);
   }
   // fence + gate around the yard (posts + top rail, chain-link suggestion)
   const fenceMat = mat(0x8a9096, 0.5, 0.7);
@@ -3130,5 +3459,63 @@ function buildTerminalSite(group: THREE.Group) {
   group.add(trunks);
   group.add(canopies);
   group.add(branches);
+
+  // ---- horizon: low dusk hills, a water tower, distant lit
+  // warehouses so the yard sits in a place, not a void
+  const hillMat = mat(0x2e3440, 1);
+  for (const [hx, hz, hr, hh] of [
+    [-190, -120, 130, 17], [40, -205, 170, 21], [230, -90, 140, 18],
+    [245, 90, 150, 15], [-60, 215, 180, 14], [-225, 70, 130, 16],
+  ] as const) {
+    const hill = new THREE.Mesh(new THREE.ConeGeometry(hr, hh, 24), hillMat);
+    hill.position.set(hx, yardY + hh / 2 - 1.5, hz);
+    hill.scale.z = 0.55;
+    hill.castShadow = false;
+    hill.receiveShadow = false;
+    group.add(hill);
+  }
+  // water tower NW with a red aircraft beacon
+  const tower = new THREE.Group();
+  tower.position.set(-168, yardY, -148);
+  for (const [tx, tz] of [[-4, -4], [4, -4], [-4, 4], [4, 4]] as const) {
+    tower.add(rodBetween(
+      new THREE.Vector3(tx * 1.5, 0, tz * 1.5),
+      new THREE.Vector3(tx, 26, tz), 0.22, MAT.darkSteel));
+  }
+  tower.add(cyl(7.5, 6.2, 8, mat(0x9aa4ae, 0.6, 0.4), 0, 30, 0, 22));
+  const towerRoof = new THREE.Mesh(
+    new THREE.ConeGeometry(7.8, 3.2, 22), mat(0x6b727a, 0.7, 0.3));
+  towerRoof.position.y = 35.6;
+  tower.add(towerRoof);
+  const beaconGlow = glowSprite(3.2, 0xff2a2a, 0.65);
+  beaconGlow.position.y = 37.6;
+  tower.add(beaconGlow);
+  tower.add(ball(0.32, MAT.redLamp, 0, 37.6, 0));
+  const towerSign = sign(["JACKSON"], "#4d148c", "#ffffff", 9, 2.2, "#ff6200");
+  towerSign.position.set(0, 30.5, 7.05);
+  tower.add(towerSign);
+  group.add(tower);
+  // distant warehouses with lit windows E + N
+  const winGlowMat = new THREE.MeshStandardMaterial({
+    color: 0xffd9a0, emissive: 0xffb45e, emissiveIntensity: 1.5,
+    roughness: 0.4,
+  });
+  for (const [bx, bz, bw, bh, rot] of [
+    [205, -30, 64, 13, 0.2], [190, 62, 52, 11, -0.15],
+    [-40, -178, 78, 12, 0.05], [96, -168, 58, 14, -0.1],
+    [-198, 26, 56, 11, 0.35],
+  ] as const) {
+    const bld = new THREE.Group();
+    bld.position.set(bx, yardY, bz);
+    bld.rotation.y = rot;
+    bld.add(box(bw, bh, 26, mat(0x3c424c, 0.9), 0, bh / 2, 0));
+    bld.add(box(bw + 1, 0.6, 27, mat(0x2c313a, 0.95), 0, bh + 0.3, 0));
+    for (let i = 0; i < Math.floor(bw / 6); i++) {
+      if (hash01(bx + i * 7) < 0.35) continue;
+      bld.add(box(2.6, 1.7, 0.15, winGlowMat,
+        -bw / 2 + 5 + i * 6, 3.2 + (i % 2) * 3.4, 13.1));
+    }
+    group.add(bld);
+  }
 }
 

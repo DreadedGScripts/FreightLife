@@ -1159,6 +1159,12 @@ export class Game {
   private shadowT = 0;
   private ambientAcc = 0; // NPC/AI updates run at 30Hz in the menu
   private dust: THREE.Points | null = null;
+  // dusk sky + weather (clear / rain / snow, Settings toggle)
+  private weather: "clear" | "rain" | "snow" = "clear";
+  private precip: THREE.Points | null = null;
+  private precipVel: Float32Array | null = null;
+  private hemiLight: THREE.HemisphereLight | null = null;
+  private keyLight: THREE.DirectionalLight | null = null;
   private ambientT = 6;
   private prevForkH = 0;
   private reverseBeepT = 0;
@@ -1228,32 +1234,112 @@ export class Game {
       this.softwareGL = /swiftshader|llvmpipe|software|angle \(google/i.test(name);
     } catch { this.softwareGL = false; }
     this.renderer.shadowMap.enabled = !this.softwareGL;
-    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.12;
-    this.scene.background = new THREE.Color(0x14171c);
-    this.scene.fog = new THREE.Fog(0x14171c, 75, 360);
-    this.camera = new THREE.PerspectiveCamera(56, 1, 0.1, 650);
+    this.renderer.toneMappingExposure = 1.16;
+    this.scene.background = new THREE.Color(0x232038);
+    this.scene.fog = new THREE.Fog(0x2a2438, 80, 380);
+    this.camera = new THREE.PerspectiveCamera(56, 1, 0.1, 900);
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    this.scene.environmentIntensity = 0.35;
+    this.scene.environmentIntensity = 0.32;
 
-    // lights
-    this.scene.add(new THREE.HemisphereLight(0xdfe8f2, 0x4a4238, 1.05));
-    const key = new THREE.DirectionalLight(0xfff1da, 2.2);
-    key.position.set(18, 26, 10);
+    // ---- dusk sky: gradient dome (ember west -> deep blue east),
+    // early stars, a low moon. One shader draw + one Points draw.
+    {
+      const sky = new THREE.Mesh(
+        new THREE.SphereGeometry(420, 28, 16),
+        new THREE.ShaderMaterial({
+          side: THREE.BackSide, depthWrite: false, fog: false,
+          uniforms: {
+            top: { value: new THREE.Color(0x1b2340) },
+            mid: { value: new THREE.Color(0x4a3a5e) },
+            horizon: { value: new THREE.Color(0xd96a35) },
+            ground: { value: new THREE.Color(0x241e2e) },
+          },
+          vertexShader: `
+            varying vec3 vDir;
+            void main() {
+              vDir = normalize(position);
+              gl_Position = projectionMatrix * modelViewMatrix *
+                vec4(position, 1.0);
+            }`,
+          fragmentShader: `
+            uniform vec3 top; uniform vec3 mid;
+            uniform vec3 horizon; uniform vec3 ground;
+            varying vec3 vDir;
+            void main() {
+              float h = clamp(vDir.y, -1.0, 1.0);
+              float west = clamp(-vDir.x * 0.5 + 0.5, 0.0, 1.0);
+              vec3 col = mix(mid, top, smoothstep(0.08, 0.65, h));
+              float glow = pow(1.0 - abs(h), 5.0) * (0.35 + 0.65 * west);
+              col = mix(col, horizon, clamp(glow, 0.0, 1.0));
+              col = mix(col, ground, smoothstep(-0.02, -0.3, h));
+              gl_FragColor = vec4(col, 1.0);
+            }`,
+        }),
+      );
+      sky.renderOrder = -10;
+      this.scene.add(sky);
+      const starN = 700;
+      const starPos = new Float32Array(starN * 3);
+      for (let i = 0; i < starN; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const y = 0.18 + Math.random() * 0.8;
+        const r = Math.sqrt(Math.max(0, 1 - y * y)) * 405;
+        starPos[i * 3] = Math.cos(a) * r;
+        starPos[i * 3 + 1] = y * 405;
+        starPos[i * 3 + 2] = Math.sin(a) * r;
+      }
+      const starGeo = new THREE.BufferGeometry();
+      starGeo.setAttribute("position",
+        new THREE.BufferAttribute(starPos, 3));
+      const stars = new THREE.Points(starGeo, new THREE.PointsMaterial({
+        color: 0xdfe6ff, size: 1.6, sizeAttenuation: false,
+        transparent: true, opacity: 0.75, depthWrite: false, fog: false,
+      }));
+      stars.renderOrder = -9;
+      this.scene.add(stars);
+      const moon = new THREE.Mesh(
+        new THREE.CircleGeometry(13, 28),
+        new THREE.MeshBasicMaterial({ color: 0xf2ecdc, fog: false }),
+      );
+      moon.position.set(265, 205, -295);
+      moon.lookAt(0, 0, 0);
+      this.scene.add(moon);
+      const moonHalo = new THREE.Mesh(
+        new THREE.CircleGeometry(24, 28),
+        new THREE.MeshBasicMaterial({
+          color: 0xcfd8f2, transparent: true, opacity: 0.16,
+          depthWrite: false, fog: false,
+        }),
+      );
+      moonHalo.position.copy(moon.position).multiplyScalar(0.99);
+      moonHalo.lookAt(0, 0, 0);
+      this.scene.add(moonHalo);
+    }
+
+    // lights: dusk-blue hemisphere over warm ground bounce, low
+    // amber key from the west (long shadows), cool moon fill east
+    this.hemiLight = new THREE.HemisphereLight(0x8a94c4, 0x4a3826, 0.92);
+    this.scene.add(this.hemiLight);
+    const key = new THREE.DirectionalLight(0xffb37a, 2.35);
+    key.position.set(-34, 30, -14);
     key.castShadow = true;
-    key.shadow.mapSize.set(1024, 1024);
-    key.shadow.camera.left = -46;
-    key.shadow.camera.right = 46;
-    key.shadow.camera.top = 34;
-    key.shadow.camera.bottom = -34;
-    key.shadow.camera.far = 80;
-    key.shadow.bias = -0.0004;
+    key.shadow.mapSize.set(2048, 2048);
+    key.shadow.camera.left = -52;
+    key.shadow.camera.right = 52;
+    key.shadow.camera.top = 40;
+    key.shadow.camera.bottom = -40;
+    key.shadow.camera.far = 110;
+    key.shadow.bias = -0.0003;
+    key.shadow.normalBias = 0.025;
+    key.shadow.radius = 4;
     this.scene.add(key);
-    const fill = new THREE.DirectionalLight(0xbfd4ea, 0.5);
-    fill.position.set(-24, 18, -14);
+    this.keyLight = key;
+    const fill = new THREE.DirectionalLight(0x9db4dd, 0.42);
+    fill.position.set(30, 22, 18);
     this.scene.add(fill);
     // (No hall point lights: hemisphere + key/fill carry the interior, and
     // the only point light in the scene is the player's beacon.)
@@ -1292,6 +1378,15 @@ export class Game {
     this.player = buildForklift(
       MAT.orangePaint, "114", characterLook("david", 0));
     this.scene.add(this.player.group);
+    // real work-light spotlight on the player's truck: the beam
+    // cones are on every lift, this one actually lights freight
+    {
+      const spot = new THREE.SpotLight(0xffe2ae, 85, 19, 0.52, 0.65, 1.5);
+      spot.position.set(0, 2.06, -0.72);
+      spot.target.position.set(0, 0.1, -9.5);
+      this.player.group.add(spot);
+      this.player.group.add(spot.target);
+    }
     // Ghost lift: clone every material on the player's truck so
     // fading it in operator view never touches shared MAT materials
     // elsewhere. Everything ghosts to 20% opacity EXCEPT the forks
@@ -1893,7 +1988,7 @@ export class Game {
     this.reggaeBlend = THREE.MathUtils.clamp(
       this.reggaeBlend + (reggae ? dt * 1.4 : -dt * 1.4), 0, 1);
     const b = Math.max(this.partyBlend, this.reggaeBlend);
-    const warm = new THREE.Color(0xffe6bb);
+    const warm = new THREE.Color(0xffb45e);
     const beat = 0.72 + Math.abs(Math.sin(this.elapsed * 6.3)) * 0.55;
     const ryg = [
       new THREE.Color(0xff2a1e), // red
@@ -1912,12 +2007,12 @@ export class Game {
         ? reggaeCol : partyCol;
       const col = warm.clone().lerp(target, b);
       d.bulb.emissive.copy(col);
-      d.bulb.emissiveIntensity = 2.6 + b * 2.2 * beat;
+      d.bulb.emissiveIntensity = 3.0 + b * 2.2 * beat;
       d.cone.color.copy(col);
-      d.cone.opacity = 0.045 + b * 0.11 * beat;
+      d.cone.opacity = 0.06 + b * 0.11 * beat;
       if (d.light) {
         d.light.color.copy(col);
-        d.light.intensity = 55 * (1 + b * (beat - 0.72) * 1.5);
+        d.light.intensity = 68 * (1 + b * (beat - 0.72) * 1.5);
       }
     }
   }
@@ -2004,7 +2099,9 @@ export class Game {
   }
   private startRadio(restart = false) {
     const def = this.radioDef();
-    if (!def || !this.radioUnlocked || this.paused) return;
+    // menu has its own song now (David): the dock radio stays
+    // muted until a shift actually starts
+    if (!def || !this.radioUnlocked || this.paused || !this.running) return;
     if (!this.radioEl) {
       this.radioEl = new Audio();
       this.radioEl.preload = "none";
@@ -2067,9 +2164,8 @@ export class Game {
   private updateRadioVolume() {
     if (!this.radioEl) return;
     const inCab = this.inSemiCab();
-    // menu background music (David): in the menu the listener sits
-    // right by the boombox so Paradise Rock plays behind the menu; in game
-    // it's positional from the dock stand as before
+    // in game the radio is positional from the dock stand; the
+    // menu has its own song and the radio stays muted there
     const cam = this.running ? this.camera.position : {
       x: BOOMBOX_POS.x + 2.6, y: BOOMBOX_POS.y + 0.6,
       z: BOOMBOX_POS.z + 2.6,
@@ -2274,6 +2370,128 @@ export class Game {
           }
         });
       }
+    }
+  }
+  /** Yard weather: clear dusk, rain, or snow. Precipitation is one
+   *  Points cloud recycled around the camera, hidden while you're
+   *  inside the hall; puddles deepen and fog closes in with it. */
+  setWeather(mode: "clear" | "rain" | "snow") {
+    this.weather = mode;
+    if (this.precip) {
+      this.scene.remove(this.precip);
+      this.precip.geometry.dispose();
+      (this.precip.material as THREE.Material).dispose();
+      this.precip = null;
+      this.precipVel = null;
+    }
+    const fog = this.scene.fog as THREE.Fog | null;
+    if (mode === "clear") {
+      if (fog) { fog.color.setHex(0x2a2438); fog.near = 80; fog.far = 380; }
+      if (this.hemiLight) this.hemiLight.intensity = 0.92;
+      if (this.keyLight) this.keyLight.intensity = 2.35;
+      for (const m of this.warehouse.puddleMats) m.opacity = 0.42;
+      return;
+    }
+    const rain = mode === "rain";
+    if (fog) {
+      fog.color.setHex(rain ? 0x2c3038 : 0x3a3f4e);
+      fog.near = rain ? 45 : 38;
+      fog.far = rain ? 260 : 230;
+    }
+    if (this.hemiLight) this.hemiLight.intensity = rain ? 0.78 : 1.0;
+    if (this.keyLight) this.keyLight.intensity = rain ? 1.5 : 1.25;
+    for (const m of this.warehouse.puddleMats) {
+      m.opacity = rain ? 0.75 : 0.34;
+    }
+    const N = rain ? 2600 : 1900;
+    const pos = new Float32Array(N * 3);
+    this.precipVel = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      pos[i * 3] = (Math.random() - 0.5) * 110;
+      pos[i * 3 + 1] = Math.random() * 22;
+      pos[i * 3 + 2] = (Math.random() - 0.5) * 110;
+      this.precipVel[i] = rain
+        ? 13 + Math.random() * 6
+        : 1.1 + Math.random() * 1.3;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    const tex = canvasTex(32, 64, (g, w, h) => {
+      g.clearRect(0, 0, w, h);
+      if (rain) {
+        const grad = g.createLinearGradient(0, 0, 0, h);
+        grad.addColorStop(0, "rgba(190,210,235,0)");
+        grad.addColorStop(0.5, "rgba(190,210,235,0.9)");
+        grad.addColorStop(1, "rgba(190,210,235,0)");
+        g.fillStyle = grad;
+        g.fillRect(w / 2 - 1.5, 0, 3, h);
+      } else {
+        const grad = g.createRadialGradient(16, 32, 1, 16, 32, 13);
+        grad.addColorStop(0, "rgba(255,255,255,1)");
+        grad.addColorStop(1, "rgba(255,255,255,0)");
+        g.fillStyle = grad;
+        g.beginPath(); g.arc(16, 32, 13, 0, Math.PI * 2); g.fill();
+      }
+    });
+    this.precip = new THREE.Points(geo, new THREE.PointsMaterial({
+      map: tex, transparent: true, depthWrite: false,
+      color: rain ? 0xbdd2eb : 0xffffff,
+      size: rain ? 0.55 : 0.34,
+      opacity: rain ? 0.55 : 0.9,
+    }));
+    this.precip.frustumCulled = false;
+    this.scene.add(this.precip);
+  }
+  private updateWeather(dt: number) {
+    if (!this.precip || !this.precipVel) return;
+    // no rain through the roof: hide while the camera is in the hall
+    const c = this.camera.position;
+    const inside = c.x > -44 && c.x < 72 && c.z > -28 && c.z < 40 &&
+      c.y < 10;
+    this.precip.visible = !inside;
+    if (inside) return;
+    const rain = this.weather === "rain";
+    const attr = this.precip.geometry.getAttribute("position") as
+      THREE.BufferAttribute;
+    const arr = attr.array as Float32Array;
+    const t = this.elapsed;
+    for (let i = 0; i < this.precipVel.length; i++) {
+      let y = (arr[i * 3 + 1] ?? 0) - (this.precipVel[i] ?? 2) * dt;
+      let x = arr[i * 3] ?? 0;
+      let z = arr[i * 3 + 2] ?? 0;
+      if (rain) {
+        x += dt * 2.2; // wind slant
+      } else {
+        x += Math.sin(t * 1.3 + i) * dt * 0.7;
+        z += Math.cos(t * 0.9 + i * 0.7) * dt * 0.5;
+      }
+      // recycle in a box that follows the camera
+      if (y < -1.2) y = 20 + Math.random() * 3;
+      if (x - c.x > 55) x -= 110;
+      if (x - c.x < -55) x += 110;
+      if (z - c.z > 55) z -= 110;
+      if (z - c.z < -55) z += 110;
+      arr[i * 3] = x;
+      arr[i * 3 + 1] = y;
+      arr[i * 3 + 2] = z;
+    }
+    attr.needsUpdate = true;
+  }
+  /** Idle life: breathing, weight shift, looking around — applied
+   *  after the NPC updates so standing crew never freeze solid. */
+  private updateIdleLife() {
+    const t = this.elapsed;
+    const people: Array<[PersonRig | null, number]> = [
+      [this.supervisor, 0], [this.chantelle, 1.7], [this.bryant, 3.1],
+      [this.jon, 4.4], [this.brockPerson, 5.6], [this.pedestrian, 2.5],
+    ];
+    for (const [p, ph] of people) {
+      if (!p || !p.group.visible) continue;
+      const breath = Math.sin(t * 1.55 + ph);
+      p.torso.scale.set(1 + breath * 0.006, 1 + breath * 0.004, 1);
+      p.head.rotation.y = Math.sin(t * 0.32 + ph * 2.1) * 0.15 +
+        Math.sin(t * 0.83 + ph) * 0.04;
+      p.head.position.y = 1.62 + Math.sin(t * 1.55 + ph) * 0.004;
     }
   }
   private osha = true;
@@ -2600,6 +2818,8 @@ export class Game {
     else if (opts?.shiftMins) this.timeLeft = opts.shiftMins * 60;
     this.running = true;
     this.ended = "";
+    this.radioUnlocked = true;
+    this.startRadio(); // dock radio takes over from the menu song
     if (this.gameMode === "hostler") {
       // hostler lines up with the crew: semi parked on the apron by
       // the wall, driver on foot beside the cab, same start moment
@@ -3829,6 +4049,8 @@ export class Game {
       }
     }
     this.updateDockLights(dt);
+    this.updateWeather(dt);
+    this.updateIdleLife();
     this.prevForkH = this.forkH;
     if (this.dust) {
       this.dust.rotation.y += dt * 0.004;
@@ -7240,7 +7462,8 @@ export class Game {
   }
   leaveToMenu() {
     this.running = false;
-    this.startRadio(); // menu background music keeps rolling
+    this.radioEl?.pause(); // menu song takes over (App side)
+    this.radioPlaying = false;
     this.ended = "";
     this.paused = false;
     this.autoFpActive = false;

@@ -5,7 +5,8 @@
 // A human drives David first; AI David only fills in when nobody does.
 import * as THREE from "three";
 import {
-  MAT, ball, box, buildOperator, canvasTex, cyl, mat,
+  MAT, ball, box, buildOperator, canvasTex, contactShadow, cyl, glowSprite,
+  headlightCone, mat,
   mergeStaticMeshes, nameSprite, rbox, rodBetween, type CharacterLook,
 } from "./builders";
 import { RAMP } from "./warehouse";
@@ -373,6 +374,18 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
   mergeStaticMeshes(g, new Set<THREE.Object3D>([
     fifthWheel, operator, beacon, steerWheel, ...frontWheels, ...rearWheels,
   ]));
+  // headlight beams + halos + contact shadow (post-merge, transparent)
+  for (const sx of [-1, 1]) {
+    const beam = headlightCone(8, 1.45, 0.03);
+    beam.position.set(sx * 0.88, 1.32, -4.55);
+    g.add(beam);
+    const halo = glowSprite(1.1, 0xffe2ae, 0.55);
+    halo.position.set(sx * 0.88, 1.32, -4.6);
+    g.add(halo);
+  }
+  const semiShadow = contactShadow(3.4, 9.6, 0.34);
+  semiShadow.position.z = -0.3;
+  g.add(semiShadow);
   return {
     group: g, fifthWheel, beacon, operator, frontWheels, rearWheels,
     steerWheel, setRadioDisplay,
@@ -404,8 +417,34 @@ export function buildYardTrailer(id: number, num: string): YardTrailer {
       map: canvasTex(1024, 190, (gc, w, h) => {
         gc.fillStyle = "#eceae6";
         gc.fillRect(0, 0, w, h);
-        gc.fillStyle = "rgba(0,0,0,0.10)";
-        for (let px = 0; px < w; px += 42) gc.fillRect(px, 0, 3, h);
+        // logistic-post ribs + grime streaks + road spray
+        for (let px = 0; px < w; px += 34) {
+          const rib = gc.createLinearGradient(px, 0, px + 34, 0);
+          rib.addColorStop(0, "rgba(0,0,0,0.16)");
+          rib.addColorStop(0.38, "rgba(255,255,255,0.10)");
+          rib.addColorStop(1, "rgba(0,0,0,0.20)");
+          gc.fillStyle = rib;
+          gc.fillRect(px, 0, 34, h);
+        }
+        for (let i = 0; i < 52; i++) {
+          const x = (i * 197) % w;
+          const streak = gc.createLinearGradient(0, 0, 0, 60 + (i % 5) * 22);
+          streak.addColorStop(0, "rgba(74,70,64,0.22)");
+          streak.addColorStop(1, "rgba(74,70,64,0)");
+          gc.fillStyle = streak;
+          gc.fillRect(x, 0, 3 + (i % 4) * 2, 60 + (i % 5) * 22);
+        }
+        const spray = gc.createLinearGradient(0, h - 58, 0, h);
+        spray.addColorStop(0, "rgba(70,64,56,0)");
+        spray.addColorStop(1, "rgba(70,64,56,0.42)");
+        gc.fillStyle = spray;
+        gc.fillRect(0, h - 58, w, 58);
+        // patched panel with rivets
+        gc.fillStyle = "rgba(196,198,200,0.85)";
+        gc.fillRect(w * 0.12, 26, 96, 74);
+        gc.strokeStyle = "rgba(90,94,100,0.9)";
+        gc.lineWidth = 3;
+        gc.strokeRect(w * 0.12, 26, 96, 74);
         gc.fillStyle = "#4d148c";
         gc.font = "900 84px Arial";
         gc.textAlign = "center";
@@ -439,6 +478,18 @@ export function buildYardTrailer(id: number, num: string): YardTrailer {
     // aero skirt + reflective tape
     g.add(box(0.04, 0.62, 6.5, mat(0xd8d5cd, 0.7), s * 1.24, 0.78, 0.6));
     g.add(box(0.03, 0.09, VAN.halfLen * 2 - 0.6, MAT.redLamp, s * 1.32, 1.42, 0));
+    // side marker lamps + white conspicuity segments
+    for (const [mz, lamp] of [
+      [-7.2, MAT.amberBeacon], [-2.5, MAT.amberBeacon],
+      [2.5, MAT.amberBeacon], [7.4, MAT.redLamp],
+    ] as const) {
+      g.add(box(0.03, 0.07, 0.18, lamp, s * 1.33, 1.62, mz));
+    }
+    for (const mz of [-4.8, 0, 4.9]) {
+      g.add(box(0.025, 0.09, 0.9, MAT.whitePaint, s * 1.325, 1.42, mz));
+    }
+    // roof edge rail
+    g.add(box(0.06, 0.1, VAN.halfLen * 2, MAT.steel, s * 1.3, 4.12, 0));
   }
   // rear open (David: no swing-door panels on the sides — removed),
   // dark interior + floor lip
@@ -452,10 +503,38 @@ export function buildYardTrailer(id: number, num: string): YardTrailer {
       VAN.halfLen - 0.01));
   }
   for (const sx of [-1, 1]) {
-    g.add(box(0.2, 0.16, 0.05, MAT.redLamp, sx * 1.08, 1.5, VAN.halfLen + 0.08));
+    // rear light cluster in a black housing
+    g.add(box(0.4, 0.22, 0.06, MAT.blackPlastic, sx * 1.04, 1.5, VAN.halfLen + 0.07));
+    g.add(ball(0.065, MAT.redLamp, sx * 1.16, 1.5, VAN.halfLen + 0.11));
+    g.add(ball(0.052, MAT.amberBeacon, sx * 1.02, 1.5, VAN.halfLen + 0.11));
+    g.add(ball(0.045, MAT.headlamp, sx * 0.9, 1.5, VAN.halfLen + 0.11));
+    g.add(ball(0.04, MAT.redLamp, sx * 1.18, 4.05, VAN.halfLen + 0.05));
     g.add(box(0.62, 0.66, 0.05, MAT.rubber, sx * 0.98, 0.44, 7.05)); // mudflaps
+    // hinge hardware on the rear frame edges
+    for (const hy of [1.9, 2.9, 3.8]) {
+      g.add(box(0.1, 0.24, 0.08, MAT.darkSteel, sx * 1.3, hy, VAN.halfLen + 0.02));
+    }
   }
   g.add(box(2.3, 0.18, 0.1, MAT.darkSteel, 0, 0.62, VAN.halfLen + 0.12)); // ICC bumper
+  // license plate + registration sticker
+  const vanPlate = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.56, 0.18),
+    new THREE.MeshStandardMaterial({
+      map: canvasTex(256, 84, (gc, w, h) => {
+        gc.fillStyle = "#f2f0ea";
+        gc.fillRect(0, 0, w, h);
+        gc.fillStyle = "#23262b";
+        gc.font = "900 44px Arial";
+        gc.textAlign = "center";
+        gc.fillText("MI · FL-8842", w / 2, 56);
+        gc.fillStyle = "#c0272d";
+        gc.fillRect(w - 42, 6, 34, 24);
+      }),
+      roughness: 0.6,
+    }),
+  );
+  vanPlate.position.set(-0.72, 0.95, VAN.halfLen + 0.1);
+  g.add(vanPlate);
   // landing gear (crank on the right side): static outer housing,
   // telescoping inner leg + foot named so they crank up/down
   const gearParts: THREE.Mesh[] = [];
@@ -547,6 +626,7 @@ export function buildYardTrailer(id: number, num: string): YardTrailer {
   g.add(tag);
   mergeStaticMeshes(g, new Set<THREE.Object3D>(
     [...gearParts, ...wheels]));
+  g.add(contactShadow(3.6, VAN.halfLen * 2 + 1.2, 0.32));
   g.position.y = RAMP.yardY;
   return {
     id, num, group: g, x: 0, z: 0, heading: 0,

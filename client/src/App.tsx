@@ -11,6 +11,7 @@ import {
 
 const FIELDS = actionFields<typeof Actions>();
 import { BARK_CLIPS } from "./game/barks";
+import menuSongUrl from "./assets/freight-life-menu.mp3";
 
 const BIND_LABELS: Array<{ key: keyof Keybinds; label: string }> = [
   { key: "liftUp", label: "Lift forks" },
@@ -204,6 +205,13 @@ export function App() {
   const [name, setName] = useState("");
   const [menuTab, setMenuTab] = useState<"play" | "coop" | "log" | "settings">("play");
   const [muted, setMuted] = useState(false);
+  // menu song (David's Freight Life track): loops behind the menu,
+  // dock radio stays muted until the shift starts
+  const menuSongRef = useRef<HTMLAudioElement | null>(null);
+  const [musicMuted, setMusicMuted] = useState(() => {
+    try { return localStorage.getItem("forklift-menu-music-muted") === "on"; }
+    catch { return false; }
+  });
   // v2 keys: the old voice's saved off/low settings must not silently
   // carry over — Brendon's new AI voice defaults ON at full volume.
   const [voiceOn, setVoiceOn] = useState(() => {
@@ -243,6 +251,12 @@ export function App() {
   const [reverseLook, setReverseLook] = useState(() => {
     try { return localStorage.getItem("forklift-reverse-look") !== "off"; }
     catch { return true; }
+  });
+  const [weather, setWeather] = useState<"clear" | "rain" | "snow">(() => {
+    try {
+      const w = localStorage.getItem("forklift-weather");
+      return w === "rain" || w === "snow" ? w : "clear";
+    } catch { return "clear"; }
   });
   const [localTeam, setLocalTeam] = useState(0);
   // co-op room lobby
@@ -695,6 +709,8 @@ export function App() {
       game.setForkHighlights(localStorage.getItem("forklift-fork-highlights") !== "off");
       game.setReverseLook(localStorage.getItem("forklift-reverse-look") !== "off");
       game.setOsha(localStorage.getItem("forklift-osha") !== "off");
+      const w = localStorage.getItem("forklift-weather");
+      game.setWeather(w === "rain" || w === "snow" ? w : "clear");
     } catch {
       game.setAutoFirstPerson(true); game.setGhostLift(true);
       game.setReverseLook(true);
@@ -1010,6 +1026,12 @@ export function App() {
     apply(next);
   };
 
+  const changeWeather = (w: "clear" | "rain" | "snow") => {
+    setWeather(w);
+    try { localStorage.setItem("forklift-weather", w); } catch { /* noop */ }
+    gameRef.current?.setWeather(w);
+  };
+
   const toggleMute = () => {
     const next = !muted;
     setMuted(next);
@@ -1059,6 +1081,47 @@ export function App() {
     : running
       ? "playing"
       : "ended";
+
+  // menu song: autoplays hidden behind the menu (first tap
+  // unlocks it — browsers block autoplay with sound), pauses the
+  // moment a shift starts so the dock radio takes over, resumes
+  // back at the menu. Only a small mute button shows.
+  useEffect(() => {
+    if (!menuSongRef.current) {
+      const el = new Audio(menuSongUrl);
+      el.loop = true;
+      el.preload = "auto";
+      el.volume = 0.55;
+      menuSongRef.current = el;
+    }
+    const el = menuSongRef.current;
+    el.muted = muted || musicMuted;
+    if (phase !== "menu" || boot !== "done") {
+      el.pause();
+      return;
+    }
+    const tryPlay = () => { void el.play().catch(() => {}); };
+    tryPlay();
+    window.addEventListener("pointerdown", tryPlay);
+    window.addEventListener("keydown", tryPlay);
+    return () => {
+      window.removeEventListener("pointerdown", tryPlay);
+      window.removeEventListener("keydown", tryPlay);
+    };
+  }, [phase, boot, muted, musicMuted]);
+
+  const toggleMusicMute = () => {
+    const next = !musicMuted;
+    setMusicMuted(next);
+    try {
+      localStorage.setItem("forklift-menu-music-muted", next ? "on" : "off");
+    } catch { /* noop */ }
+    const el = menuSongRef.current;
+    if (el) {
+      el.muted = muted || next;
+      if (!next) void el.play().catch(() => {});
+    }
+  };
   // what the player log says I'm doing right now
   activityRef.current = ended
     ? "finished"
@@ -1129,6 +1192,20 @@ export function App() {
                       <span className={on ? "text-emerald-300" : "text-red-300"}>{on ? "✓ ON" : "OFF"}</span>
                     </button>
                   ))}
+                  <button
+                    type="button"
+                    aria-label={`Yard weather: ${weather}. Tap to change`}
+                    onClick={() => changeWeather(
+                      weather === "clear" ? "rain"
+                        : weather === "rain" ? "snow" : "clear")}
+                    className="flex items-center justify-between bg-white/5 px-3 py-2 font-semibold"
+                  >
+                    <span>Yard weather</span>
+                    <span className="text-amber-300">
+                      {weather === "clear" ? "🌆 CLEAR DUSK"
+                        : weather === "rain" ? "🌧 RAIN" : "🌨 SNOW"}
+                    </span>
+                  </button>
                 </div>
               )}
               <button
@@ -1881,8 +1958,21 @@ export function App() {
                   <div className="font-cond text-[10px] font-bold tracking-[0.35em] text-[#b78bff]">
                     DG-SCRIPTS
                   </div>
-                  <div className="text-[11px] font-semibold text-[var(--dim)]">
-                    Drag the scene to spin {characterLabel}
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] font-semibold text-[var(--dim)]">
+                      Drag the scene to spin {characterLabel}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={musicMuted
+                        ? "Unmute menu music"
+                        : "Mute menu music"}
+                      aria-pressed={musicMuted}
+                      onClick={toggleMusicMute}
+                      className="plate-sm shrink-0 bg-white/10 px-2 py-1 text-[13px] leading-none text-white"
+                    >
+                      {musicMuted ? "🔇" : "🎵"}
+                    </button>
                   </div>
                 </div>
                 <h1 className="font-cond text-[clamp(2.4rem,9vw,3.6rem)] leading-none font-extrabold tracking-wide text-white">
@@ -2382,8 +2472,9 @@ export function App() {
                         muffling as you work away from it, dull out
                         in the yard. Walk up to the stand on foot to
                         switch stations and turn it down. Paradise
-                        Rock plays behind the menu and starts the
-                        shift at 15%. The semi's dash radio plays
+                        Rock starts the shift at 15% — the menu has
+                        its own Freight Life song, and the radio
+                        stays muted until you clock in. The semi's dash radio plays
                         the same station in sync at 3% in the cab,
                         and the whole crew hears the same station.
                         Party flips the dock high-bays into party
@@ -2442,6 +2533,38 @@ export function App() {
                       onToggle={() => flipSetting(reverseLook, setReverseLook, "forklift-reverse-look",
                         (v) => gameRef.current?.setReverseLook(v))}
                     />
+                    <div className="bg-white/5 px-3 py-2">
+                      <div className="text-[13px] font-bold text-white">
+                        🌆 Yard weather — dusk shift
+                      </div>
+                      <div className="text-[11.5px] leading-snug text-[var(--dim)]">
+                        Clear dusk, rain, or snow over the yard. Wet
+                        concrete and puddles streak the yard lights;
+                        inside the dock stays dry.
+                      </div>
+                      <div className="mt-2 flex gap-1.5" role="group" aria-label="Yard weather">
+                        {([
+                          ["clear", "🌆 Clear dusk"],
+                          ["rain", "🌧 Rain"],
+                          ["snow", "🌨 Snow"],
+                        ] as Array<["clear" | "rain" | "snow", string]>).map(([w, label]) => (
+                          <button
+                            key={w}
+                            type="button"
+                            aria-pressed={weather === w}
+                            aria-label={`Weather: ${label}`}
+                            onClick={() => changeWeather(w)}
+                            className={`plate-sm flex-1 px-2 py-2 text-[12px] font-extrabold ${
+                              weather === w
+                                ? "bg-[#ff6200] text-white"
+                                : "bg-white/10 text-white/70"
+                            }`}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
 
                     <div className="font-cond mt-2 text-xs font-bold tracking-[0.2em] text-amber-300">
                       KEYBINDS — TAP ONE, THEN PRESS A KEY
