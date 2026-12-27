@@ -3659,6 +3659,84 @@ export class Game {
     return new THREE.Vector2(-Math.sin(this.heading), -Math.cos(this.heading));
   }
 
+  /** Where the player actually is and how fast they're moving.
+   *  In hostler mode this.mode/this.pos still describe the parked
+   *  forklift at the lineup wall — right on Brendon's patrol line —
+   *  while this.speed mirrors the semi, so NPC contact tests that
+   *  read pos/speed directly kept "hitting" the supervisor from
+   *  across the yard every time he walked past the empty lift
+   *  (David: "driving the semi i keep hitting the supervisor").
+   *  Every people-interaction test goes through here instead. */
+  private playerSpot(): {
+    x: number; z: number; speed: number;
+    onFoot: boolean; inSemi: boolean;
+  } {
+    if (this.gameMode === "hostler") {
+      return this.hostler.onFoot
+        ? {
+            x: this.footPos.x, z: this.footPos.z,
+            speed: Math.abs(this.footSpeed),
+            onFoot: true, inSemi: false,
+          }
+        : {
+            x: this.hostler.x, z: this.hostler.z,
+            speed: Math.abs(this.hostler.speed),
+            onFoot: false, inSemi: true,
+          };
+    }
+    return this.mode === "foot"
+      ? {
+          x: this.footPos.x, z: this.footPos.z,
+          speed: Math.abs(this.footSpeed),
+          onFoot: true, inSemi: false,
+        }
+      : {
+          x: this.pos.x, z: this.pos.z,
+          speed: Math.abs(this.speed),
+          onFoot: false, inSemi: false,
+        };
+  }
+
+  /** Closest distance from a person at (x, z) to whatever the
+   *  player is driving: the semi's tractor circles plus the coupled
+   *  van's body line, the forklift body/fork tips, or their feet.
+   *  Fork tips count 0.9m farther than they are so a 1.45m body
+   *  reach means tips only connect inside 0.55m, as before. */
+  private playerContactDist(x: number, z: number): number {
+    const spot = this.playerSpot();
+    if (spot.inSemi) {
+      const h = this.hostler;
+      let best = Infinity;
+      for (const lz of [-3.4, 0, 2.9]) {
+        best = Math.min(best, Math.hypot(
+          h.x + Math.sin(h.heading) * lz - x,
+          h.z + Math.cos(h.heading) * lz - z));
+      }
+      const t = h.coupled;
+      if (t) {
+        const a = this.trailerPoint(t, 0, -VAN.halfLen);
+        const b = this.trailerPoint(t, 0, VAN.halfLen);
+        const abx = b.x - a.x;
+        const abz = b.z - a.z;
+        const len2 = abx * abx + abz * abz;
+        const tt = THREE.MathUtils.clamp(
+          ((x - a.x) * abx + (z - a.z) * abz) / len2, 0, 1);
+        best = Math.min(best, Math.hypot(
+          x - (a.x + abx * tt), z - (a.z + abz * tt)));
+      }
+      return best;
+    }
+    if (!spot.onFoot) {
+      const fwd = this.forward();
+      return Math.min(
+        Math.hypot(this.pos.x - x, this.pos.z - z),
+        Math.hypot(
+          this.pos.x + fwd.x * 1.9 - x,
+          this.pos.z + fwd.y * 1.9 - z) + 0.9);
+    }
+    return Math.hypot(spot.x - x, spot.z - z);
+  }
+
   private update(dt: number) {
     this.elapsed += dt;
     this.updateRadioVolume();
@@ -3668,9 +3746,9 @@ export class Game {
     this.updateShutters(dt);
     // office doors swing open as Noah approaches on foot
     for (const doorPivot of this.warehouse.officeDoors) {
-      const px = this.mode === "foot" ? this.footPos.x : this.pos.x;
-      const pz = this.mode === "foot" ? this.footPos.z : this.pos.z;
-      const near = this.mode === "foot" &&
+      const px = this.playerSpot().x;
+      const pz = this.playerSpot().z;
+      const near = this.playerSpot().onFoot &&
         Math.hypot(px - doorPivot.position.x, pz - doorPivot.position.z) < 2.1;
       const target = near ? -1.9 : 0;
       doorPivot.rotation.y += (target - doorPivot.rotation.y) * Math.min(1, dt * 7);
@@ -5994,8 +6072,8 @@ export class Game {
     if (b.sheeshT <= -1.8) b.sheeshT = 11 + rnd() * 9;
     this.brockSheesh.visible = sheeshing;
     if (sheeshing && this.running) {
-      const px = this.mode === "foot" ? this.footPos.x : this.pos.x;
-      const pz = this.mode === "foot" ? this.footPos.z : this.pos.z;
+      const px = this.playerSpot().x;
+      const pz = this.playerSpot().z;
       if (Math.hypot(px - b.x, pz - b.z) < 16 &&
           b.sheeshT > -0.1) {
         this.showToast("Driver Brock: “Sheesh.”", false);
@@ -6117,11 +6195,13 @@ export class Game {
     const b = this.bryantState;
     const rig = this.bryant;
     b.bumpCd = Math.max(0, b.bumpCd - dt);
-    const px = this.mode === "foot" ? this.footPos.x : this.pos.x;
-    const pz = this.mode === "foot" ? this.footPos.z : this.pos.z;
-    const pDist = Math.hypot(px - b.x, pz - b.z);
-    const pSpeed = this.mode === "foot" ? Math.abs(this.footSpeed) : Math.abs(this.speed);
-    if (this.running && b.bumpCd <= 0 && pDist < 1.3 && pSpeed > 0.6) {
+    const spot = this.playerSpot();
+    const px = spot.x;
+    const pz = spot.z;
+    const pDist = this.playerContactDist(b.x, b.z);
+    const pSpeed = spot.speed;
+    if (this.running && b.bumpCd <= 0 &&
+        pDist < (spot.inSemi ? 1.6 : 1.3) && pSpeed > 0.6) {
       b.bumpCd = 6;
       b.pauseT = 1.6;
       b.x += (b.x - px) * 0.8;
@@ -6186,11 +6266,13 @@ export class Game {
     const rig = this.chantelle;
     c.bumpCd = Math.max(0, c.bumpCd - dt);
     c.sidestepT = Math.max(0, c.sidestepT - dt);
-    const px = this.mode === "foot" ? this.footPos.x : this.pos.x;
-    const pz = this.mode === "foot" ? this.footPos.z : this.pos.z;
-    const pDist = Math.hypot(px - c.x, pz - c.z);
-    const pSpeed = this.mode === "foot" ? Math.abs(this.footSpeed) : Math.abs(this.speed);
-    if (this.running && c.bumpCd <= 0 && c.mode !== "stand" && pDist < 1.25 && pSpeed > 0.6) {
+    const spot = this.playerSpot();
+    const px = spot.x;
+    const pz = spot.z;
+    const pDist = this.playerContactDist(c.x, c.z);
+    const pSpeed = spot.speed;
+    if (this.running && c.bumpCd <= 0 && c.mode !== "stand" &&
+        pDist < (spot.inSemi ? 1.6 : 1.25) && pSpeed > 0.6) {
       c.bumpCd = 7;
       c.sidestepT = 1.1;
       c.x += (c.x - px) * 0.7;
@@ -6243,8 +6325,8 @@ export class Game {
       if (c.danceCd <= 0 && this.running) {
         c.mode = "dance";
         c.t = 9;
-        const px2 = this.mode === "foot" ? this.footPos.x : this.pos.x;
-        const pz2 = this.mode === "foot" ? this.footPos.z : this.pos.z;
+        const px2 = this.playerSpot().x;
+        const pz2 = this.playerSpot().z;
         if (Math.hypot(px2 - c.x, pz2 - c.z) < 22) {
           this.showToast(
             this.radioStation !== "off"
@@ -6409,8 +6491,8 @@ export class Game {
     // off tonight, this rig stays hidden.
     if (this.supIsDamien) { jon.group.visible = false; return; }
     jon.group.visible = true;
-    const px = this.mode === "foot" ? this.footPos.x : this.pos.x;
-    const pz = this.mode === "foot" ? this.footPos.z : this.pos.z;
+    const px = this.playerSpot().x;
+    const pz = this.playerSpot().z;
     const near = Math.hypot(px - js.x, pz - js.z) < 3;
 
     // outfit rotation: every ~30s Jon spin-changes on the spot
@@ -6511,23 +6593,19 @@ export class Game {
     s.hitCd = Math.max(0, s.hitCd - dt);
     const sup = this.activeSup();
 
-    // ---- can the player hit him? truck body/forks, or a shove on foot
+    // ---- can the player hit him? Only with the vehicle they're
+    // actually in (forklift body/forks, semi + coupled van) or a
+    // shove on foot — never the parked lift while they're out in
+    // the yard driving the semi (David).
     if (this.running && s.hitCd <= 0 && s.mode !== "stumble") {
-      if (this.mode === "drive") {
-        const fwd = this.forward();
-        const tipX = this.pos.x + fwd.x * 1.9;
-        const tipZ = this.pos.z + fwd.y * 1.9;
-        const dBody = Math.hypot(this.pos.x - s.x, this.pos.z - s.z);
-        const dTip = Math.hypot(tipX - s.x, tipZ - s.z);
-        if ((dBody < 1.45 || dTip < 0.55) && Math.abs(this.speed) > 0.35) {
-          this.hitBrendon(this.pos.x, this.pos.z, Math.abs(this.speed));
-          this.speed *= 0.35;
-        }
-      } else {
-        const d = Math.hypot(this.footPos.x - s.x, this.footPos.z - s.z);
-        if (d < 0.72 && Math.abs(this.footSpeed) > 0.75) {
-          this.hitBrendon(this.footPos.x, this.footPos.z, Math.abs(this.footSpeed));
-        }
+      const spot = this.playerSpot();
+      const reach = spot.onFoot ? 0.72 : spot.inSemi ? 1.6 : 1.45;
+      const speedNeed = spot.onFoot ? 0.75 : 0.35;
+      if (this.playerContactDist(s.x, s.z) < reach &&
+          spot.speed > speedNeed) {
+        this.hitBrendon(spot.x, spot.z, spot.speed);
+        if (spot.inSemi) this.hostler.speed *= 0.35;
+        else if (!spot.onFoot) this.speed *= 0.35;
       }
     }
 
@@ -6560,8 +6638,8 @@ export class Game {
     if (s.mode === "vape") {
       // glares at you, takes a huge rip, blows a cloud
       s.t += dt;
-      const px = this.mode === "foot" ? this.footPos.x : this.pos.x;
-      const pz = this.mode === "foot" ? this.footPos.z : this.pos.z;
+      const px = this.playerSpot().x;
+      const pz = this.playerSpot().z;
       sup.group.position.set(s.x, 0, s.z);
       sup.group.rotation.y = Math.atan2(-(px - s.x), -(pz - s.z)) + Math.PI;
       sup.armR.rotation.x = s.t < 1.1 ? 1.95 : 1.1; // vape to mouth, then down
@@ -6607,7 +6685,7 @@ export class Game {
       sup.group.position.set(
         s.x, Math.abs(Math.sin(beat)) * 0.08, s.z);
       sup.group.rotation.y =
-        Math.atan2(-(this.pos.x - s.x), -(this.pos.z - s.z)) + Math.PI;
+        Math.atan2(-(this.playerSpot().x - s.x), -(this.playerSpot().z - s.z)) + Math.PI;
       sup.group.rotation.z = Math.sin(beat) * 0.07;
       sup.armL.rotation.x = 2.4 + Math.sin(beat) * 0.5;
       sup.armR.rotation.x = 2.7 - Math.sin(beat) * 0.6;
@@ -6668,8 +6746,8 @@ export class Game {
       if (s.danceCd <= 0 && s.pointT <= 0) {
         s.mode = "dance";
         s.t = 0;
-        const px2 = this.mode === "foot" ? this.footPos.x : this.pos.x;
-        const pz2 = this.mode === "foot" ? this.footPos.z : this.pos.z;
+        const px2 = this.playerSpot().x;
+        const pz2 = this.playerSpot().z;
         if (Math.hypot(px2 - s.x, pz2 - s.z) < 30) {
           this.showToast(
             this.supIsDamien
@@ -6686,8 +6764,8 @@ export class Game {
       // smaller arm — it still counts)
       sup.armR.rotation.x = 1.5;
       sup.armL.rotation.x = 0.5;
-      const dx = this.pos.x - s.x;
-      const dz = this.pos.z - s.z;
+      const dx = this.playerSpot().x - s.x;
+      const dz = this.playerSpot().z - s.z;
       sup.group.position.set(s.x, 0, s.z);
       sup.group.rotation.y = Math.atan2(-dx, -dz) + Math.PI;
       sup.head.rotation.x = Math.sin(this.elapsed * 9) * 0.07;
@@ -9541,8 +9619,8 @@ export class Game {
       this.shutterT.set(door.def.num, next);
       this.applyShutter(door, next);
       if (next === target) {
-        const px = this.mode === "foot" ? this.footPos.x : this.pos.x;
-        const pz = this.mode === "foot" ? this.footPos.z : this.pos.z;
+        const px = this.playerSpot().x;
+        const pz = this.playerSpot().z;
         if (Math.hypot(px - door.def.x, pz) < 26) this.audio.clank();
       }
     }
