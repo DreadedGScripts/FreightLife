@@ -175,8 +175,8 @@ input:focus, select:focus {
 }
 .panel-in { animation: panel-in 0.18s ease-out both; }
 @keyframes rise-in {
-  from { transform: translateY(14px); opacity: 0; }
-  to { transform: translateY(0); opacity: 1; }
+  from { transform: translateY(14px); }
+  to { transform: translateY(0); }
 }
 .rise-in { animation: rise-in 0.45s cubic-bezier(0.2, 0.9, 0.25, 1) both; }
 @media (prefers-reduced-motion: reduce) {

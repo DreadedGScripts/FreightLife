@@ -121,7 +121,9 @@ function ControlsList({ binds, compact, fancy }: {
       <ControlItem keys={[up(binds.mount)]} label="Get off / on lift" />
       <ControlItem keys={["SPACE"]} label="Interact: dock lock / deck bars / board / strap hazmat" />
       <ControlItem keys={["H"]} label="Horn" />
-      <ControlItem keys={["N"]} label="Deploy / recall drone or RC heli" />
+      <ControlItem keys={["N"]} label="Deploy / recall drone or Little Bird (works in co-op too)" />
+      <ControlItem keys={["M"]} label="Swap drone ↔ Little Bird" />
+      <ControlItem keys={["Y"]} label="Acro flips (full manual) ↔ stable" />
       <ControlItem keys={["Q", "E"]} label="Aircraft yaw (pedals)" />
       <ControlItem keys={["R", "F"]} label="Aircraft climb / descend" />
       <ControlItem keys={["C"]} label="Camera (incl. Terminal overhead)" />
@@ -519,6 +521,28 @@ export function App() {
   };
   // bind-by-input: tap Bind, then move that stick/throttle axis or
   // press that button — whichever input moves most gets assigned
+  // engine X-key aircraft swap reports through the HUD; persist it
+  // so the menu/settings choice matches what he's actually flying
+  const hudAircraft = hud?.drone.aircraft;
+  useEffect(() => {
+    if (!hudAircraft || hudAircraft === hotasRef.current.aircraft) return;
+    const next = { ...hotasRef.current, aircraft: hudAircraft };
+    hotasRef.current = next;
+    setHotas(next);
+    try {
+      localStorage.setItem("forklift-hotas", JSON.stringify(next));
+    } catch { /* noop */ }
+  }, [hudAircraft]);
+  const hudAcro = hud?.drone.acro;
+  useEffect(() => {
+    if (hudAcro === undefined || hudAcro === hotasRef.current.acro) return;
+    const next = { ...hotasRef.current, acro: hudAcro };
+    hotasRef.current = next;
+    setHotas(next);
+    try {
+      localStorage.setItem("forklift-hotas", JSON.stringify(next));
+    } catch { /* noop */ }
+  }, [hudAcro]);
   const [hotasBind, setHotasBind] = useState<{
     label: string; kind: "axis" | "button";
     devKey: keyof HotasSettings; valKey: keyof HotasSettings;
@@ -776,6 +800,8 @@ export function App() {
     mutationFn: (args: {
       clientId: string; name: string; x: number; z: number;
       heading: number; forkH: number; carrying: boolean; loads: number;
+      mode: string; tilt: number; sideShift: number;
+      carryingKind: string;
     }) => api.syncPlayer(args),
     onError: () => {},
   });
@@ -1195,6 +1221,8 @@ export function App() {
         name: nameRef.current.slice(0, 24),
         x: s.x, z: s.z, heading: s.heading,
         forkH: s.forkH, carrying: s.carrying, loads: s.loads,
+        mode: s.mode, tilt: s.tilt, sideShift: s.sideShift,
+        carryingKind: s.carryingKind,
       });
     }, 300);
     return () => window.clearInterval(id);
@@ -1715,6 +1743,7 @@ export function App() {
           <div className="pointer-events-auto mx-2 mt-1.5 flex flex-wrap items-center gap-1.5 sm:mx-3">
             <span className="plate-sm bg-black/75 px-2.5 py-1 text-[12px] font-bold text-white backdrop-blur-sm">
               {hud.drone.aircraft === "heli" ? "🚁 LITTLE BIRD" : "🛸 DRONE"}
+              {" · "}{hud.drone.acro ? "🤸 ACRO" : "🧭 STABLE"}
               {" · "}{hud.drone.altFt} ft
               {" · "}{hud.drone.fpv ? "FPV" : "CHASE"}
               {" · "}{hud.drone.padName
@@ -1728,6 +1757,17 @@ export function App() {
               className="plate-sm bg-[#ff6200] px-2.5 py-1 text-[12px] font-extrabold text-white"
             >
               RECALL [N]
+            </button>
+            <button
+              type="button"
+              aria-label={hotas.acro
+                ? "Turn acro flips off, back to stable flight"
+                : "Turn acro flips on for full manual control"}
+              aria-pressed={hotas.acro}
+              onClick={() => changeHotas({ acro: !hotas.acro })}
+              className={`plate-sm px-2.5 py-1 text-[12px] font-extrabold backdrop-blur-sm ${hotas.acro ? "bg-[#ff2fd6] text-white" : "bg-black/75 text-orange-300"}`}
+            >
+              {hotas.acro ? "🤸 ACRO ON" : "🤸 ACRO [Y]"}
             </button>
             <button
               type="button"
@@ -2641,16 +2681,42 @@ export function App() {
                         SOLO HOSTLER — DAY-CAB SEMI
                       </span>
                     </button>
-                    <button
-                      type="button"
-                      aria-label="Start RC mode on a clear dock"
-                      onClick={startRc}
-                      className="plate-sm mt-2 w-full bg-[#0e7490] px-5 py-3"
-                    >
-                      <span className="font-cond text-[clamp(1rem,4.6vw,1.45rem)] font-extrabold tracking-wide whitespace-nowrap text-white">
-                        🛸 RC MODE — CLEAR DOCK
-                      </span>
-                    </button>
+                    <div className="mt-2 grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        aria-label="Start RC mode flying the drone on a clear dock"
+                        onClick={() => {
+                          changeHotas({ aircraft: "quad" });
+                          startRc();
+                        }}
+                        className="plate-sm bg-[#0e7490] px-3 py-3"
+                      >
+                        <span className="font-cond text-[clamp(0.95rem,4.2vw,1.3rem)] font-extrabold tracking-wide whitespace-nowrap text-white">
+                          🛸 RC DRONE
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Start RC mode flying the Little Bird helicopter on a clear dock"
+                        onClick={() => {
+                          changeHotas({ aircraft: "heli" });
+                          startRc();
+                        }}
+                        className="plate-sm bg-[#9a3412] px-3 py-3"
+                      >
+                        <span className="font-cond text-[clamp(0.95rem,4.2vw,1.3rem)] font-extrabold tracking-wide whitespace-nowrap text-white">
+                          🚁 RC LITTLE BIRD
+                        </span>
+                      </button>
+                    </div>
+                    <p className="mt-1.5 text-[12px] leading-snug text-[var(--dim)]">
+                      RC mode: clear dock, nobody home — fly the whole
+                      terminal. M swaps drone ↔ Little Bird mid-flight,
+                      Y flips on ACRO: full manual loops, rolls and
+                      inverted flight on both aircraft.
+                      In co-op, press N during the shift to deploy
+                      either aircraft; the crew sees you fly.
+                    </p>
                     <HotasChip onOpen={() => setMenuTab("settings")} />
                     <p className="mt-2 text-[12px] leading-snug text-[var(--dim)]">
                       Dock: break inbound, dimension every skid, load
@@ -2699,7 +2765,10 @@ export function App() {
                       Create a room, share the code, friends join from
                       their own phone or browser. Host starts; joining
                       mid-shift keeps the team's progress. AI crew fills
-                      empty roles and drops out as people join. You're{" "}
+                      empty roles and drops out as people join. Press
+                      N mid-shift to deploy the drone or Little Bird
+                      (M swaps) — teammates see you fly the terminal.
+                      You're{" "}
                       <b className="text-white">{characterLabel}</b> — change
                       character on the Play tab.
                     </p>
@@ -3190,6 +3259,7 @@ export function App() {
                           ["invertRoll", "Invert roll"],
                           ["invertYaw", "Invert yaw"],
                           ["invertThrottle", "Invert throttle"],
+                          ["acro", "🤸 Acro flips (full manual)"],
                         ] as Array<[keyof HotasSettings, string]>).map(([key, label]) => (
                           <button
                             key={key}
@@ -3211,7 +3281,7 @@ export function App() {
                         <button
                           type="button"
                           aria-label="Reset HOTAS settings"
-                          onClick={() => changeHotas({ ...DEFAULT_HOTAS, aircraft: hotas.aircraft })}
+                          onClick={() => changeHotas({ ...DEFAULT_HOTAS, aircraft: hotas.aircraft, acro: hotas.acro })}
                           className="plate-sm bg-white/10 px-2 py-1.5 text-[11px] font-extrabold text-white/70"
                         >
                           Reset tuning

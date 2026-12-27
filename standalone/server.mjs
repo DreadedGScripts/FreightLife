@@ -54,7 +54,7 @@ const now = () => Date.now();
 // server-issued admin token (code verified in adminUnlock below —
 // the hash lives server-side, never in the client bundle)
 const ADMIN_CODE_HASH =
-  "04ff1651b5c75f84068ccb0b3b72d6bd8ebd3a5efd1ee66975ebef60151e3970";
+  "29b8b2a6bbddfa90ef7939a74f6837a2192356f8184d9ab197bcdb0e66b78cc0";
 const adminTokens = new Set();
 const liftFor = (a) => {
   const n = Math.round(Number(a?.lift) || 0);
@@ -106,6 +106,9 @@ const actions = {
     players.set(a.clientId, {
       id: a.clientId, name: a.name, x: a.x, z: a.z, heading: a.heading,
       forkH: a.forkH, carrying: a.carrying, loads: a.loads,
+      mode: a.mode ?? "drive", tilt: a.tilt ?? 0,
+      sideShift: a.sideShift ?? 0,
+      carryingKind: a.carryingKind ?? "",
       updatedAt: now(),
     });
     return { id: a.clientId };
