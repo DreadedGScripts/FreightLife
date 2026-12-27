@@ -1098,7 +1098,7 @@ export function App() {
       const el = new Audio(menuSongUrl);
       el.loop = true;
       el.preload = "auto";
-      el.volume = 0.55;
+      el.volume = 0.15; // 15% — David: full song was a bit too loud
       el.addEventListener("playing", () => setMusicPlaying(true));
       el.addEventListener("pause", () => setMusicPlaying(false));
       menuSongRef.current = el;
