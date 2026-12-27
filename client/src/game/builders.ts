@@ -1676,10 +1676,12 @@ export function buildDrone(): DroneRig {
   const carbon = new THREE.MeshStandardMaterial({
     color: 0x171a20, roughness: 0.35, metalness: 0.6,
   });
+  carbon.name = "custom-body";
   const accent = new THREE.MeshStandardMaterial({
     color: 0xff6200, roughness: 0.4, metalness: 0.3,
     emissive: 0x431a00, emissiveIntensity: 0.5,
   });
+  accent.name = "custom-accent";
   // body: rounded shell + top battery hump + nose sensor bar
   group.add(rbox(0.34, 0.13, 0.46, carbon, 0, 0, 0, 0.05));
   group.add(rbox(0.24, 0.07, 0.3, carbon, 0, 0.09, 0.03, 0.03));
@@ -1806,12 +1808,14 @@ export function buildHeli(): HeliRig {
     color: 0xc0272d, roughness: 0.22, metalness: 0.35,
     emissive: 0x2a0505, emissiveIntensity: 0.4,
   });
+  shell.name = "custom-body";
   const carbon = new THREE.MeshStandardMaterial({
     color: 0x171a20, roughness: 0.35, metalness: 0.6,
   });
   const white = new THREE.MeshStandardMaterial({
     color: 0xf2f0ea, roughness: 0.3, metalness: 0.2,
   });
+  white.name = "custom-accent";
   // canopy pod sits aft of the cockpit now: the bubble IS the
   // windshield (real glass you can see the panel/pilot through,
   // and sit behind in first person), shell chin under the panel
@@ -1819,7 +1823,7 @@ export function buildHeli(): HeliRig {
   group.add(body);
   const bubble = ball(0.27, new THREE.MeshStandardMaterial({
     color: 0x9fd4e8, roughness: 0.05, metalness: 0.1,
-    transparent: true, opacity: 0.22, depthWrite: false,
+    transparent: true, opacity: 0.08, depthWrite: false,
     side: THREE.DoubleSide,
     emissive: 0x1a3a4a, emissiveIntensity: 0.35,
   }), 0, 0.08, -0.28, 0.8, 0.95, 1.05);
@@ -1909,7 +1913,7 @@ export function buildHeli(): HeliRig {
   const skin = mat(0xd9a678, 0.8);
   // windshield frame over the glass: centre post, pillars, roof
   // bar, sills — the frame you look through from the seat
-  const frameRod = (a: number[], b: number[], r = 0.02) =>
+  const frameRod = (a: number[], b: number[], r = 0.011) =>
     cockpit.add(rodBetween(
       new THREE.Vector3(a[0] ?? 0, a[1] ?? 0, a[2] ?? 0),
       new THREE.Vector3(b[0] ?? 0, b[1] ?? 0, b[2] ?? 0), r, carbon));
@@ -1950,11 +1954,11 @@ export function buildHeli(): HeliRig {
   const panel = new THREE.Mesh(
     new THREE.PlaneGeometry(0.4, 0.2),
     new THREE.MeshStandardMaterial({ map: gaugeTex, roughness: 0.7 }));
-  panel.position.set(0, 0.02, -0.48);
+  panel.position.set(0, -0.05, -0.5);
   panel.rotation.x = -0.16;
   cockpit.add(panel);
-  cockpit.add(rbox(0.44, 0.24, 0.05, darkTrim, 0, 0.01, -0.505, 0.02));
-  cockpit.add(rbox(0.46, 0.035, 0.15, darkTrim, 0, 0.145, -0.46, 0.015));
+  cockpit.add(rbox(0.44, 0.24, 0.05, darkTrim, 0, -0.06, -0.525, 0.02));
+  cockpit.add(rbox(0.46, 0.035, 0.15, darkTrim, 0, 0.075, -0.48, 0.015));
   // gauge needle pivots in panel space (u,v -> panel local)
   const needleAt = (col: number, row: number) => {
     const pivot = new THREE.Group();
@@ -1962,7 +1966,7 @@ export function buildHeli(): HeliRig {
     const py = (0.5 - (row === 0 ? 0.28 : 0.72)) * 0.2;
     // ride the panel's tilt: offset along its normal (+z local)
     pivot.position.set(
-      px, 0.02 + py * Math.cos(0.16) + 0.012, -0.48 + py * Math.sin(0.16));
+      px, -0.05 + py * Math.cos(0.16) + 0.012, -0.5 + py * Math.sin(0.16));
     pivot.rotation.x = -0.16;
     const n = box(0.006, 0.042, 0.003,
       new THREE.MeshBasicMaterial({ color: 0xffcc33 }), 0, 0.016, 0);
@@ -1990,7 +1994,7 @@ export function buildHeli(): HeliRig {
     const px = (0.18 + 2 * 0.32 - 0.5) * 0.4;
     const py = (0.5 - 0.28) * 0.2;
     attitude.position.set(
-      px, 0.02 + py * Math.cos(0.16) + 0.01, -0.48 + py * Math.sin(0.16));
+      px, -0.05 + py * Math.cos(0.16) + 0.01, -0.5 + py * Math.sin(0.16));
     attitude.rotation.x = -0.16;
   }
   cockpit.add(attitude);
@@ -2301,17 +2305,17 @@ function cockpitKit(
   const panel = new THREE.Mesh(
     new THREE.PlaneGeometry(w, w / 2),
     new THREE.MeshStandardMaterial({ map: gaugeTex, roughness: 0.7 }));
-  panel.position.set(0, 0.02, -0.48);
+  panel.position.set(0, -0.05, -0.5);
   panel.rotation.x = -0.16;
   cockpit.add(panel);
-  cockpit.add(rbox(w + 0.04, w / 2 + 0.04, 0.05, darkTrim, 0, 0.01, -0.505, 0.02));
-  cockpit.add(rbox(w + 0.06, 0.035, 0.15, darkTrim, 0, 0.145, -0.46, 0.015));
+  cockpit.add(rbox(w + 0.04, w / 2 + 0.04, 0.05, darkTrim, 0, -0.06, -0.525, 0.02));
+  cockpit.add(rbox(w + 0.06, 0.035, 0.15, darkTrim, 0, 0.075, -0.48, 0.015));
   const needleAt = (col: number, row: number) => {
     const pivot = new THREE.Group();
     const px = (0.18 + col * 0.32 - 0.5) * w;
     const py = (0.5 - (row === 0 ? 0.28 : 0.72)) * (w / 2);
     pivot.position.set(
-      px, 0.02 + py * Math.cos(0.16) + 0.012, -0.48 + py * Math.sin(0.16));
+      px, -0.05 + py * Math.cos(0.16) + 0.012, -0.5 + py * Math.sin(0.16));
     pivot.rotation.x = -0.16;
     const n = box(0.006, 0.042, 0.003,
       new THREE.MeshBasicMaterial({ color: 0xffcc33 }), 0, 0.016, 0);
@@ -2336,7 +2340,7 @@ function cockpitKit(
     const px = (0.18 + 2 * 0.32 - 0.5) * w;
     const py = (0.5 - 0.28) * (w / 2);
     attitude.position.set(
-      px, 0.02 + py * Math.cos(0.16) + 0.01, -0.48 + py * Math.sin(0.16));
+      px, -0.05 + py * Math.cos(0.16) + 0.01, -0.5 + py * Math.sin(0.16));
     attitude.rotation.x = -0.16;
   }
   cockpit.add(attitude);
@@ -2450,9 +2454,11 @@ export function buildBubbleHeli(): HeliRig {
     color: 0xc0272d, roughness: 0.24, metalness: 0.3,
     emissive: 0x2a0505, emissiveIntensity: 0.35,
   });
+  red.name = "custom-body";
   const white = new THREE.MeshStandardMaterial({
     color: 0xf2f0ea, roughness: 0.3, metalness: 0.18,
   });
+  white.name = "custom-accent";
   const steel = mat(0x9aa2ae, 0.35, 0.75);
   const dark = mat(0x23262b, 0.6, 0.4);
   // lower body shell red/white with panel stripe
@@ -2462,7 +2468,7 @@ export function buildBubbleHeli(): HeliRig {
   // the BUBBLE: big glass sphere, frame hoops + centre post
   const bubble = ball(0.37, new THREE.MeshStandardMaterial({
     color: 0xbfe0ee, roughness: 0.04, metalness: 0.08,
-    transparent: true, opacity: 0.2, depthWrite: false,
+    transparent: true, opacity: 0.07, depthWrite: false,
     side: THREE.DoubleSide,
     emissive: 0x1a3a4a, emissiveIntensity: 0.3,
   }), 0, 0.14, -0.22, 0.88, 0.95, 1.12);
@@ -2663,11 +2669,13 @@ export function buildHuey(): HeliRig {
   const olive = new THREE.MeshStandardMaterial({
     color: 0x4c5548, roughness: 0.42, metalness: 0.3,
   });
+  olive.name = "custom-body";
   const oliveDark = mat(0x39413a, 0.5, 0.3);
+  oliveDark.name = "custom-accent";
   const dark = mat(0x1e2126, 0.55, 0.45);
   const glass = new THREE.MeshStandardMaterial({
     color: 0x8fc4dc, roughness: 0.06, metalness: 0.15,
-    transparent: true, opacity: 0.32, depthWrite: false,
+    transparent: true, opacity: 0.1, depthWrite: false,
     side: THREE.DoubleSide,
     emissive: 0x14303e, emissiveIntensity: 0.35,
   });
@@ -2854,9 +2862,11 @@ export function buildPlane(): PlaneRig {
   const paint = new THREE.MeshStandardMaterial({
     color: 0xf2f0ea, roughness: 0.28, metalness: 0.18,
   });
+  paint.name = "custom-body";
   const purple = new THREE.MeshStandardMaterial({
     color: 0x4d148c, roughness: 0.3, metalness: 0.25,
   });
+  purple.name = "custom-accent";
   const orange = new THREE.MeshStandardMaterial({
     color: 0xff6200, roughness: 0.32, metalness: 0.2,
   });
@@ -3996,4 +4006,395 @@ export function buildCarTrailer(color: number): CustomerRig {
     bed: { cz: 1.95, halfW: 0.82, halfD: 1.28, floorY: 0.56 },
     wheels,
   };
+}
+
+/** Garage accessories (David: pimp it out) — same kit fits the
+ *  lift and every aircraft, anchored per vehicle in rig-local
+ *  space. Accent-coloured parts use a material named
+ *  "custom-accent" so the garage repaints them live. */
+export const ACCESSORIES: Array<{ id: string; label: string }> = [
+  { id: "lightbar", label: "💡 LED light bar" },
+  { id: "underglow", label: "🌈 Neon underglow" },
+  { id: "flag", label: "🚩 Pennant flag" },
+  { id: "streamers", label: "🎀 Streamers" },
+  { id: "spoiler", label: "🏎 Rear spoiler" },
+  { id: "stack", label: "✨ Chrome stack" },
+];
+
+export function buildAccessories(
+  vehicle: string,
+): Map<string, THREE.Group> {
+  const aircraftKit = buildAircraftAccessories(vehicle);
+  if (aircraftKit) return aircraftKit;
+  const accent = new THREE.MeshStandardMaterial({
+    color: 0xff6200, roughness: 0.35, metalness: 0.25,
+    emissive: 0xff6200, emissiveIntensity: 0.35,
+  });
+  accent.name = "custom-accent";
+  const glow = new THREE.MeshBasicMaterial({
+    color: 0xff6200, transparent: true, opacity: 0.5,
+    side: THREE.DoubleSide, depthWrite: false,
+  });
+  glow.name = "custom-accent";
+  const chrome = MAT.chrome;
+  const dark = mat(0x1c1f24, 0.5, 0.5);
+  // anchors: [lightbar, underglow, flag, streamerL, spoiler, stack]
+  const A: Record<string, Array<[number, number, number]>> = {
+    lift: [[0, 2.2, -0.52], [0, 0.04, 0.2], [0.48, 1.45, 1.42],
+      [0.52, 2.05, -0.55], [0, 1.34, 1.58], [0.62, 1.1, 0.95]],
+    quad: [[0, 0.24, -0.3], [0, -0.24, 0], [0, 0.28, 0.36],
+      [0.46, 0, 0.3], [0, 0.26, 0.44], [0.32, 0.08, 0.26]],
+    heli: [[0, 0.52, -0.42], [0, -0.78, 0.05], [0, 0.72, 1.56],
+      [0.42, -0.55, 0.5], [0, 0.34, 1.42], [0.44, 0.22, 0.42]],
+    bubble: [[0, 0.58, -0.3], [0, -0.78, 0], [0, 0.82, 2.42],
+      [0.4, -0.58, 0.45], [0, 0.42, 2.2], [0.4, 0.3, 0.5]],
+    huey: [[0, 0.62, -0.55], [0, -0.84, 0.05], [0, 0.95, 2.55],
+      [0.5, -0.6, 0.55], [0, 0.5, 2.3], [0.52, 0.3, 0.55]],
+    plane: [[0, 0.36, -0.08], [0, -0.32, 0.1], [0, 0.48, 0.98],
+      [1.08, 0.26, 0.06], [0, 0.34, 0.98], [0.24, 0.02, -0.38]],
+  };
+  const at = A[vehicle] ?? A.lift as Array<[number, number, number]>;
+  const S = vehicle === "lift" ? 1 : 0.62; // accessory scale
+  const parts = new Map<string, THREE.Group>();
+  const mk = (id: string, i: number) => {
+    const g = new THREE.Group();
+    const p = at[i] ?? [0, 0, 0];
+    g.position.set(p[0], p[1], p[2]);
+    g.visible = false;
+    parts.set(id, g);
+    return g;
+  };
+  // LED light bar
+  {
+    const g = mk("lightbar", 0);
+    g.add(rbox(1.05 * S, 0.09 * S, 0.12 * S, dark, 0, 0, 0, 0.02));
+    for (let i = -2; i <= 2; i++) {
+      const led = ball(0.045 * S, new THREE.MeshStandardMaterial({
+        color: 0xffffff, emissive: 0xcfe8ff, emissiveIntensity: 3,
+      }), i * 0.2 * S, 0, -0.07 * S);
+      g.add(led);
+      const halo = glowSprite(0.34 * S, 0xbfdcff, 0.5);
+      halo.position.set(i * 0.2 * S, 0, -0.1 * S);
+      g.add(halo);
+    }
+    for (const sx of [-1, 1]) {
+      g.add(box(0.05 * S, 0.16 * S, 0.05 * S, dark,
+        sx * 0.42 * S, -0.1 * S, 0));
+    }
+  }
+  // neon underglow: glowing pool under the vehicle
+  {
+    const g = mk("underglow", 1);
+    const pool = new THREE.Mesh(
+      new THREE.CircleGeometry(1.05 * S, 28), glow);
+    pool.rotation.x = -Math.PI / 2;
+    pool.scale.set(1, 1.7, 1);
+    g.add(pool);
+    const stripGlow = box(0.7 * S, 0.04 * S, 1.4 * S, accent, 0, 0.05, 0);
+    g.add(stripGlow);
+  }
+  // pennant flag on a whip pole
+  {
+    const g = mk("flag", 2);
+    g.add(cyl(0.016 * S, 0.016 * S, 1.15 * S, chrome, 0, 0.5 * S, 0, 8));
+    g.add(ball(0.04 * S, accent, 0, 1.1 * S, 0));
+    const flagShape = new THREE.Shape();
+    flagShape.moveTo(0, 0);
+    flagShape.lineTo(0.62 * S, -0.11 * S);
+    flagShape.lineTo(0, -0.24 * S);
+    flagShape.closePath();
+    const flag = new THREE.Mesh(
+      new THREE.ShapeGeometry(flagShape),
+      new THREE.MeshStandardMaterial({
+        color: 0xff6200, roughness: 0.7, side: THREE.DoubleSide,
+      }));
+    (flag.material as THREE.MeshStandardMaterial).name = "custom-accent";
+    flag.position.set(0.02, 1.06 * S, 0);
+    g.add(flag);
+  }
+  // streamers: ribbon tails both sides
+  {
+    const g = mk("streamers", 3);
+    const p = at[3] ?? [0.5, 0, 0];
+    for (const sx of [-1, 1]) {
+      const base = new THREE.Group();
+      base.position.set(sx * Math.abs(p[0]) - p[0], 0, 0);
+      for (let i = 0; i < 3; i++) {
+        const rib = box(0.05 * S, 0.02, 0.85 * S, accent,
+          (i - 1) * 0.07 * S, -0.05 * i * S, 0.42 * S);
+        rib.rotation.y = (i - 1) * 0.16;
+        rib.rotation.x = 0.12;
+        base.add(rib);
+      }
+      g.add(base);
+    }
+  }
+  // rear spoiler on two uprights
+  {
+    const g = mk("spoiler", 4);
+    const wing = rbox(1.15 * S, 0.05 * S, 0.3 * S, accent, 0, 0.16 * S, 0, 0.02);
+    wing.rotation.x = -0.18;
+    g.add(wing);
+    for (const sx of [-1, 1]) {
+      g.add(box(0.05 * S, 0.2 * S, 0.16 * S, dark,
+        sx * 0.42 * S, 0.02, 0));
+      g.add(box(0.03 * S, 0.16 * S, 0.32 * S, accent,
+        sx * 0.58 * S, 0.16 * S, 0));
+    }
+  }
+  // chrome exhaust stack with rain cap
+  {
+    const g = mk("stack", 5);
+    g.add(cyl(0.055 * S, 0.065 * S, 1.25 * S, chrome, 0, 0.45 * S, 0, 14));
+    g.add(cyl(0.075 * S, 0.075 * S, 0.12 * S, accent, 0, 0.1 * S, 0, 14));
+    const cap = cyl(0.001, 0.09 * S, 0.12 * S, chrome, 0.05 * S, 1.12 * S, 0, 14);
+    cap.rotation.z = -0.5;
+    g.add(cap);
+  }
+  return parts;
+}
+
+/** Aircraft accessory kits (David: different from the forklift's).
+ *  Drone / heli / plane each get their own pimp parts. */
+export const ACCESSORY_SETS: Record<
+  string, Array<{ id: string; label: string }>
+> = {
+  lift: ACCESSORIES,
+  quad: [
+    { id: "propguards", label: "⭕ Prop guards" },
+    { id: "antennas", label: "📡 FPV antenna array" },
+    { id: "armleds", label: "💡 LED arm strips" },
+    { id: "gimbal", label: "🎥 Cinema gimbal" },
+    { id: "bigbattery", label: "🔋 Extended battery" },
+    { id: "legs", label: "🦵 Tall landing legs" },
+  ],
+  heli: [
+    { id: "searchlight", label: "🔦 Searchlight" },
+    { id: "flir", label: "🎯 FLIR turret" },
+    { id: "pods", label: "🚀 Rocket pods" },
+    { id: "bench", label: "🪑 External benches" },
+    { id: "floats", label: "🛟 Float pontoons" },
+    { id: "hoist", label: "🪝 Rescue hoist" },
+  ],
+  bubble: [
+    { id: "searchlight", label: "🔦 Searchlight" },
+    { id: "flir", label: "🎯 FLIR turret" },
+    { id: "pods", label: "🚀 Rocket pods" },
+    { id: "bench", label: "🪑 External benches" },
+    { id: "floats", label: "🛟 Float pontoons" },
+    { id: "hoist", label: "🪝 Rescue hoist" },
+  ],
+  huey: [
+    { id: "searchlight", label: "🔦 Searchlight" },
+    { id: "flir", label: "🎯 FLIR turret" },
+    { id: "pods", label: "🚀 Rocket pods" },
+    { id: "bench", label: "🪑 External benches" },
+    { id: "floats", label: "🛟 Float pontoons" },
+    { id: "hoist", label: "🪝 Rescue hoist" },
+  ],
+  plane: [
+    { id: "tiptanks", label: "⛽ Wing tip tanks" },
+    { id: "droptank", label: "💣 Belly drop tank" },
+    { id: "smoke", label: "💨 Smoke system" },
+    { id: "spinner", label: "✨ Chrome spinner" },
+    { id: "wheelpants", label: "🎨 Accent wheel pants" },
+    { id: "exhausts", label: "🔥 Side exhausts" },
+  ],
+};
+
+function buildAircraftAccessories(
+  vehicle: string,
+): Map<string, THREE.Group> | null {
+  if (vehicle === "lift") return null;
+  const accent = new THREE.MeshStandardMaterial({
+    color: 0xff6200, roughness: 0.35, metalness: 0.25,
+    emissive: 0xff6200, emissiveIntensity: 0.35,
+  });
+  accent.name = "custom-accent";
+  const dark = mat(0x1c1f24, 0.5, 0.5);
+  const olive = mat(0x4c5548, 0.5, 0.3);
+  const parts = new Map<string, THREE.Group>();
+  const mk = (id: string, x: number, y: number, z: number) => {
+    const g = new THREE.Group();
+    g.position.set(x, y, z);
+    g.visible = false;
+    parts.set(id, g);
+    return g;
+  };
+  if (vehicle === "quad") {
+    const guards = mk("propguards", 0, 0.06, 0);
+    for (const sx of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        const ring = new THREE.Mesh(
+          new THREE.TorusGeometry(0.24, 0.025, 8, 28), accent);
+        ring.rotation.x = Math.PI / 2;
+        ring.position.set(sx * 0.34, 0.02, sz * 0.34);
+        guards.add(ring);
+        guards.add(rodBetween(
+          new THREE.Vector3(sx * 0.12, 0, sz * 0.12),
+          new THREE.Vector3(sx * 0.34, 0.02, sz * 0.34), 0.014, dark));
+      }
+    }
+    const ants = mk("antennas", 0, 0.16, 0.18);
+    for (const sx of [-1, 1]) {
+      ants.add(rodBetween(
+        new THREE.Vector3(sx * 0.06, 0, 0),
+        new THREE.Vector3(sx * 0.2, 0.34, 0.14), 0.012, dark));
+      ants.add(ball(0.045, accent, sx * 0.2, 0.36, 0.15));
+    }
+    ants.add(cyl(0.05, 0.07, 0.12, dark, 0, 0.08, 0.05, 12));
+    const leds = mk("armleds", 0, -0.02, 0);
+    for (const sx of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        const strip = box(0.3, 0.025, 0.05, accent,
+          sx * 0.24, -0.03, sz * 0.24);
+        strip.rotation.y = sx * sz * Math.PI / 4;
+        leds.add(strip);
+        const halo = glowSprite(0.4, 0xff6200, 0.45);
+        halo.position.set(sx * 0.36, -0.04, sz * 0.36);
+        leds.add(halo);
+      }
+    }
+    const gim = mk("gimbal", 0, -0.16, -0.3);
+    gim.add(rbox(0.16, 0.1, 0.12, dark, 0, 0.06, 0, 0.02));
+    gim.add(ball(0.085, dark, 0, -0.04, -0.02));
+    gim.add(ball(0.04, new THREE.MeshStandardMaterial({
+      color: 0x0e2a3a, roughness: 0.08, metalness: 0.7,
+      emissive: 0x1a5a7a, emissiveIntensity: 1.2,
+    }), 0, -0.04, -0.1));
+    gim.add(box(0.17, 0.03, 0.13, accent, 0, 0.12, 0));
+    const batt = mk("bigbattery", 0, 0.2, 0.02);
+    batt.add(rbox(0.3, 0.14, 0.44, accent, 0, 0, 0, 0.03));
+    batt.add(box(0.31, 0.04, 0.1, dark, 0, 0.02, -0.1));
+    batt.add(box(0.31, 0.04, 0.1, dark, 0, 0.02, 0.12));
+    const legs = mk("legs", 0, -0.1, 0);
+    for (const sx of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        legs.add(rodBetween(
+          new THREE.Vector3(sx * 0.2, 0, sz * 0.2),
+          new THREE.Vector3(sx * 0.34, -0.42, sz * 0.34), 0.018, dark));
+        legs.add(ball(0.045, accent, sx * 0.34, -0.44, sz * 0.34));
+      }
+    }
+    return parts;
+  }
+  if (vehicle === "plane") {
+    const tips = mk("tiptanks", 0, 0.26, 0.02);
+    for (const sx of [-1, 1]) {
+      const tank = ball(0.09, accent, sx * 1.12, 0, 0, 0.8, 0.8, 2.6);
+      tips.add(tank);
+      tips.add(cyl(0.035, 0.035, 0.1, dark, sx * 1.12, 0.07, 0.1, 10));
+    }
+    const drop = mk("droptank", 0, -0.3, 0.02);
+    drop.add(ball(0.13, accent, 0, 0, 0, 0.85, 0.85, 3.1));
+    drop.add(box(0.04, 0.14, 0.3, dark, 0, 0.14, 0));
+    drop.add(box(0.02, 0.16, 0.2, accent, 0, 0.02, 0.38));
+    const smoke = mk("smoke", 0, -0.05, 0.55);
+    for (const sx of [-1, 1]) {
+      for (let i = 0; i < 4; i++) {
+        const puff = ball(0.07 + i * 0.045,
+          new THREE.MeshBasicMaterial({
+            color: 0xf2f0ea, transparent: true,
+            opacity: 0.5 - i * 0.1, depthWrite: false,
+          }), sx * 0.16, -0.02 - i * 0.015, 0.18 + i * 0.24);
+        puff.castShadow = false;
+        smoke.add(puff);
+      }
+      const pipe = cyl(0.025, 0.025, 0.3, MAT.chrome,
+        sx * 0.16, 0, -0.05, 10);
+      pipe.rotation.x = Math.PI / 2;
+      smoke.add(pipe);
+    }
+    const spin = mk("spinner", 0, 0.01, -0.66);
+    const cone = new THREE.Mesh(
+      new THREE.ConeGeometry(0.085, 0.24, 20), MAT.chrome);
+    cone.rotation.x = -Math.PI / 2;
+    spin.add(cone);
+    const spinRing = cyl(0.09, 0.09, 0.04, accent, 0, 0, 0.12, 18);
+    spinRing.rotation.x = Math.PI / 2;
+    spin.add(spinRing);
+    const pants = mk("wheelpants", 0, -0.42, -0.05);
+    for (const sx of [-1, 1]) {
+      pants.add(ball(0.11, accent, sx * 0.34, 0, 0, 0.55, 0.95, 1.7));
+    }
+    pants.add(ball(0.08, accent, 0, 0.02, -0.42, 0.55, 0.9, 1.6));
+    const exh = mk("exhausts", 0, -0.06, -0.4);
+    for (const sx of [-1, 1]) {
+      for (let i = 0; i < 3; i++) {
+        const pipe = cyl(0.028, 0.034, 0.34, MAT.chrome,
+          sx * 0.2, -i * 0.045, 0.05 + i * 0.03, 10);
+        pipe.rotation.x = Math.PI / 2.25;
+        pipe.rotation.z = sx * 0.25;
+        exh.add(pipe);
+      }
+    }
+    return parts;
+  }
+  // helicopters: searchlight / FLIR / pods / benches / floats / hoist
+  const big = vehicle === "huey" ? 1.25 : 1;
+  const tailZ = vehicle === "bubble" ? 2.4 : vehicle === "huey" ? 2.55 : 1.56;
+  const light = mk("searchlight", 0.3 * big, -0.42 * big, -0.45);
+  light.add(cyl(0.13, 0.16, 0.2, dark, 0, 0, 0, 16));
+  const lens = ball(0.11, new THREE.MeshStandardMaterial({
+    color: 0xffffff, emissive: 0xfff2cc, emissiveIntensity: 3.2,
+  }), 0, -0.06, -0.06);
+  light.add(lens);
+  const halo = glowSprite(0.85, 0xfff2cc, 0.55);
+  halo.position.set(0, -0.08, -0.14);
+  light.add(halo);
+  light.add(box(0.3, 0.05, 0.08, accent, 0, 0.13, 0));
+  const flir = mk("flir", -0.24 * big, -0.4 * big, -0.5);
+  flir.add(ball(0.14, dark, 0, 0, 0));
+  flir.add(ball(0.06, new THREE.MeshStandardMaterial({
+    color: 0x0e2a3a, roughness: 0.08, metalness: 0.7,
+    emissive: 0x1a5a7a, emissiveIntensity: 1.4,
+  }), 0, -0.03, -0.12));
+  flir.add(cyl(0.05, 0.05, 0.14, accent, 0, 0.15, 0, 10));
+  const pods = mk("pods", 0, -0.18 * big, 0.05);
+  for (const sx of [-1, 1]) {
+    pods.add(rodBetween(
+      new THREE.Vector3(sx * 0.3 * big, 0.08, 0),
+      new THREE.Vector3(sx * 0.62 * big, 0, 0), 0.03, dark));
+    const pod = cyl(0.13, 0.13, 0.72, olive, sx * 0.68 * big, -0.04, 0, 16);
+    pod.rotation.x = Math.PI / 2;
+    pods.add(pod);
+    for (let i = 0; i < 7; i++) {
+      const a = i / 7 * Math.PI * 2;
+      const tube = cyl(0.03, 0.03, 0.04, dark,
+        sx * 0.68 * big + Math.cos(a) * 0.07,
+        -0.04 + Math.sin(a) * 0.07, -0.37, 8);
+      tube.rotation.x = Math.PI / 2;
+      pods.add(tube);
+    }
+    pods.add(box(0.05, 0.16, 0.3, accent, sx * 0.68 * big, 0.12, 0.18));
+  }
+  const bench = mk("bench", 0, -0.34 * big, 0.1);
+  for (const sx of [-1, 1]) {
+    bench.add(rbox(0.34, 0.05, 0.95, accent, sx * 0.52 * big, 0, 0, 0.02));
+    for (const zz of [-0.38, 0.38]) {
+      bench.add(rodBetween(
+        new THREE.Vector3(sx * 0.28 * big, 0.22, zz),
+        new THREE.Vector3(sx * 0.62 * big, 0, zz), 0.018, dark));
+    }
+  }
+  const floats = mk("floats", 0, -0.78 * big, 0.02);
+  for (const sx of [-1, 1]) {
+    floats.add(ball(0.16, accent, sx * 0.44 * big, 0, 0, 0.75, 0.75, 4.4));
+    for (const zz of [-0.45, 0.45]) {
+      floats.add(rodBetween(
+        new THREE.Vector3(sx * 0.2 * big, 0.42, zz),
+        new THREE.Vector3(sx * 0.44 * big, 0.08, zz), 0.02, dark));
+    }
+  }
+  const hoist = mk("hoist", 0.48 * big, 0.3 * big, 0.15);
+  hoist.add(rbox(0.16, 0.2, 0.3, accent, 0, 0, 0, 0.03));
+  hoist.add(rodBetween(
+    new THREE.Vector3(0, 0.05, 0),
+    new THREE.Vector3(0.34, 0.12, 0), 0.025, dark));
+  hoist.add(rodBetween(
+    new THREE.Vector3(0.34, 0.12, 0),
+    new THREE.Vector3(0.34, -0.75, 0), 0.008, MAT.chrome));
+  hoist.add(ball(0.05, dark, 0.34, -0.8, 0));
+  void tailZ;
+  return parts;
 }

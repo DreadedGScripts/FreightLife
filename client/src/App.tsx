@@ -5,9 +5,11 @@ import { api } from "./api";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import {
-  Game, AIRCRAFT_INFO, AIRCRAFT_ORDER, DEFAULT_BINDS, DEFAULT_HOTAS,
+  Game, ACCESSORY_SETS, AIRCRAFT_INFO, AIRCRAFT_ORDER, CUSTOM_COLORS,
+  DEFAULT_BINDS, DEFAULT_CUSTOMIZATION, DEFAULT_HOTAS,
   FANCY_LIFT, LIFT_COLORS, RADIO_STATIONS,
-  type AircraftKind, type HotasSettings, type HudState, type Keybinds,
+  type AircraftKind, type CustomVehicle, type Customization,
+  type HotasSettings, type HudState, type Keybinds,
 } from "./game/engine";
 
 const AIRCRAFT_BUTTONS: Array<{
@@ -526,7 +528,9 @@ function HotasPanel({
       <div className="mt-2.5 text-[11px] font-bold text-white/80">
         BIND BY INPUT — TAP BIND, THEN MOVE THE STICK /
         THROTTLE OR PRESS THE BUTTON. AUTO IS FINE FOR
-        MOST RIGS.
+        MOST RIGS. Bind Camera look left/right + up/down
+        to a hat switch or spare stick for HOTAS head-look
+        in the cockpit (orbit in chase).
       </div>
       <div className="mt-1 space-y-1">
         {([
@@ -536,6 +540,8 @@ function HotasPanel({
           ["Throttle / collective", "axis", "throttleDev", "throttleAxis"],
           ["Boost button", "button", "boostDev", "boostBtn"],
           ["Camera (FPV/chase) button", "button", "camDev", "camBtn"],
+          ["Camera look left/right (hat/stick)", "axis", "lookYawDev", "lookYawAxis"],
+          ["Camera look up/down (hat/stick)", "axis", "lookPitchDev", "lookPitchAxis"],
         ] as Array<[
           string, "axis" | "button",
           keyof HotasSettings, keyof HotasSettings,
@@ -617,7 +623,45 @@ export function App() {
     return () => clearInterval(iv);
   }, [boot]);
   const [name, setName] = useState("");
-  const [menuTab, setMenuTab] = useState<"play" | "coop" | "log" | "settings">("play");
+  const [menuTab, setMenuTab] = useState<
+    "play" | "garage" | "coop" | "log" | "settings">("play");
+  // garage customization (David): lift + every aircraft, saved
+  const [customization, setCustomization] = useState<Customization>(() => {
+    try {
+      const raw = localStorage.getItem("forklift-customization");
+      if (raw) {
+        return {
+          ...structuredClone(DEFAULT_CUSTOMIZATION),
+          ...(JSON.parse(raw) as Partial<Customization>),
+        };
+      }
+    } catch { /* stock */ }
+    return structuredClone(DEFAULT_CUSTOMIZATION);
+  });
+  const customizationRef = useRef(customization);
+  customizationRef.current = customization;
+  const [garageVehicle, setGarageVehicle] =
+    useState<CustomVehicle>("lift");
+  const changeCustom = (
+    vehicle: CustomVehicle,
+    patch: Partial<Customization[CustomVehicle]>,
+  ) => {
+    const next = {
+      ...customizationRef.current,
+      [vehicle]: { ...customizationRef.current[vehicle], ...patch },
+    };
+    customizationRef.current = next;
+    setCustomization(next);
+    try {
+      localStorage.setItem("forklift-customization", JSON.stringify(next));
+    } catch { /* noop */ }
+    gameRef.current?.setCustomization(next);
+  };
+  // garage preview spins the selected vehicle in the menu scene
+  useEffect(() => {
+    gameRef.current?.setGaragePreview(
+      menuTab === "garage" ? garageVehicle : null);
+  }, [menuTab, garageVehicle]);
   const [muted, setMuted] = useState(false);
   // menu song (David's Freight Life track): loops behind the menu,
   // dock radio stays muted until the shift starts
@@ -902,6 +946,7 @@ export function App() {
   const collectSettings = () => ({
     v: 1,
     hotas: hotasRef.current,
+    customization: customizationRef.current,
     binds, name, character, vest, lift, role,
     goalSel, minsSel, coopMode, weather,
     osha, autoFp, ghostLift, forkHl, reverseLook,
@@ -940,6 +985,19 @@ export function App() {
         localStorage.setItem("forklift-hotas", JSON.stringify(next));
       } catch { /* noop */ }
       game?.setHotasSettings(next);
+    }
+    if (p.customization && typeof p.customization === "object") {
+      const next = {
+        ...structuredClone(DEFAULT_CUSTOMIZATION),
+        ...(p.customization as Partial<Customization>),
+      };
+      customizationRef.current = next;
+      setCustomization(next);
+      try {
+        localStorage.setItem(
+          "forklift-customization", JSON.stringify(next));
+      } catch { /* noop */ }
+      game?.setCustomization(next);
     }
     if (p.binds && typeof p.binds === "object") {
       setBinds({ ...DEFAULT_BINDS, ...(p.binds as Partial<Keybinds>) });
@@ -1489,6 +1547,7 @@ export function App() {
     game.setCharacter(characterRef.current, vestRef.current);
     game.setLiftStyle(liftRef.current, isAdminRef.current);
     game.setHotasSettings(hotasRef.current);
+    game.setCustomization(customizationRef.current);
     game.setRadioVolume(radioVol);
     // initial saved station, stamped 0 so a crew station overrides it
     game.setRadioStation(radioStation, 0, true);
@@ -1924,6 +1983,8 @@ export function App() {
     liftRef.current = idx;
     try { localStorage.setItem("forklift-lift", String(idx)); } catch { /* noop */ }
     gameRef.current?.setLiftStyle(idx, isAdminRef.current);
+    const def = LIFT_COLORS[idx];
+    if (def) changeCustom("lift", { body: def.hex });
     pushLobby(character, role, vest, ready);
   };
   // owner identity arrives async in Muse — if the admin lift was
@@ -3106,7 +3167,7 @@ export function App() {
       {phase === "menu" && boot === "done" && (
         <div className="pt-safe pb-safe absolute inset-0 z-30">
           <div className="flex h-full items-end justify-center p-2 sm:items-center sm:p-4 lg:justify-start lg:p-6">
-            <div className="plate fl-door-glow rise-in flex max-h-full w-full max-w-[36rem] flex-col bg-[#14161c]/97 shadow-[0_18px_50px_rgba(0,0,0,0.65)] lg:max-w-[31rem]">
+            <div className={`plate fl-door-glow rise-in flex w-full max-w-[36rem] flex-col bg-[#14161c]/97 shadow-[0_18px_50px_rgba(0,0,0,0.65)] lg:max-w-[31rem] ${menuTab === "garage" ? "max-h-[64dvh] sm:max-h-full" : "max-h-full"}`}>
               <div className="hazard h-2 shrink-0" />
               <div className="shrink-0 px-4 pt-3 sm:px-5">
                 <div className="flex items-baseline justify-between gap-3">
@@ -3116,6 +3177,13 @@ export function App() {
                   <div className="flex items-center gap-2">
                     <span className="text-[11px] font-semibold text-[var(--dim)]">
                       Drag the scene to spin {characterLabel}
+                    </span>
+                    <span
+                      aria-label={`${playerLog.data?.onlineCount ?? 0} players online`}
+                      className="plate-sm flex shrink-0 items-center gap-1.5 bg-white/10 px-2 py-1 text-[12px] font-extrabold text-white"
+                    >
+                      <span className={`inline-block h-2 w-2 rounded-full ${(playerLog.data?.onlineCount ?? 0) > 0 ? "bg-emerald-400" : "bg-zinc-500"}`} />
+                      {playerLog.data?.onlineCount ?? 0} ONLINE
                     </span>
                     <button
                       type="button"
@@ -3179,12 +3247,11 @@ export function App() {
                 >
                   {([
                     ["play", "PLAY"],
+                    ["garage", "GARAGE"],
                     ["coop", roomCode
                       ? `${coopUiMode === "rc" ? "🛸 RC" : "CO-OP"} · ${roomCode}`
                       : "CO-OP"],
-                    ["log", (playerLog.data?.onlineCount ?? 0) > 0
-                      ? `LOG · ${playerLog.data?.onlineCount} on`
-                      : "LOG"],
+                    ["log", "LOG"],
                     ["settings", "SETTINGS"],
                   ] as const).map(([id, label]) => (
                     <button
@@ -3203,7 +3270,7 @@ export function App() {
                           }, 350);
                         }
                       }}
-                      className={`font-cond min-w-0 flex-1 truncate px-1 py-2 text-[clamp(0.85rem,3.6vw,1.15rem)] font-extrabold tracking-wide whitespace-nowrap ${
+                      className={`font-cond min-w-0 flex-1 truncate px-1 py-2 text-[clamp(0.68rem,3vw,1.05rem)] font-extrabold tracking-wide whitespace-nowrap ${
                         menuTab === id
                           ? "bg-[#ff6200] text-white"
                           : "bg-white/8 text-white/75"
@@ -3435,6 +3502,121 @@ export function App() {
                         </div>
                       </div>
                     )}
+                  </div>
+                )}
+
+
+                {menuTab === "garage" && (
+                  <div>
+                    <div className="font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
+                      🔧 GARAGE — PIMP YOUR RIDE
+                    </div>
+                    <p className="mt-1 text-[12px] leading-snug text-[var(--dim)]">
+                      Pick a vehicle — she spins in the scene so
+                      you can see every change. Paint, accent and
+                      accessories save automatically and ride
+                      with you into shifts, Flying Fun and co-op.
+                    </p>
+                    <div className="mt-2 grid grid-cols-3 gap-1.5"
+                      role="group" aria-label="Garage vehicle">
+                      {([
+                        ["lift", "🏭 Forklift"],
+                        ["quad", "🛸 Drone"],
+                        ["heli", "🚁 Little Bird"],
+                        ["bubble", "🫧 DG Bubble"],
+                        ["huey", "🚁 UH-1Y"],
+                        ["plane", "✈ Tiny Plane"],
+                      ] as Array<[CustomVehicle, string]>).map(([id, label]) => (
+                        <button
+                          key={id}
+                          type="button"
+                          aria-pressed={garageVehicle === id}
+                          aria-label={`Customize the ${label.replace(/^\S+\s/, "")}`}
+                          onClick={() => setGarageVehicle(id)}
+                          className={`plate-sm px-2 py-2 text-[12px] font-extrabold ${
+                            garageVehicle === id
+                              ? "bg-[#ff6200] text-white"
+                              : "bg-white/10 text-white/75"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    {(["body", "accent"] as const).map((slot) => (
+                      <div key={slot} className="mt-3">
+                        <div className="text-[11px] font-bold tracking-[0.14em] text-white/80">
+                          {slot === "body" ? "BODY PAINT" : "ACCENT / TRIM"}
+                          {" — "}
+                          {CUSTOM_COLORS.find(
+                            (c) => c.hex ===
+                              customization[garageVehicle][slot],
+                          )?.name ?? "Custom"}
+                        </div>
+                        <div className="mt-1.5 flex flex-wrap gap-1.5">
+                          {CUSTOM_COLORS.map((c) => (
+                            <button
+                              key={c.name}
+                              type="button"
+                              aria-label={`${slot === "body" ? "Body" : "Accent"} colour: ${c.name}`}
+                              aria-pressed={
+                                customization[garageVehicle][slot] === c.hex}
+                              onClick={() => changeCustom(
+                                garageVehicle, { [slot]: c.hex })}
+                              className={`h-8 w-8 rounded-full border-2 ${
+                                customization[garageVehicle][slot] === c.hex
+                                  ? "border-white" : "border-white/25"
+                              }`}
+                              style={{ background: c.css }}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                    <div className="mt-3">
+                      <div className="text-[11px] font-bold tracking-[0.14em] text-white/80">
+                        ACCESSORIES
+                      </div>
+                      <div className="mt-1.5 grid grid-cols-2 gap-1.5">
+                        {(ACCESSORY_SETS[garageVehicle] ?? []).map(({ id, label }) => {
+                          const on = customization[garageVehicle]
+                            .accessories.includes(id);
+                          return (
+                            <button
+                              key={id}
+                              type="button"
+                              aria-pressed={on}
+                              aria-label={`${label}: ${on ? "fitted" : "not fitted"}`}
+                              onClick={() => changeCustom(garageVehicle, {
+                                accessories: on
+                                  ? customization[garageVehicle]
+                                      .accessories.filter((a) => a !== id)
+                                  : [...customization[garageVehicle]
+                                      .accessories, id],
+                              })}
+                              className={`plate-sm px-2.5 py-2 text-left text-[12px] font-extrabold ${
+                                on
+                                  ? "bg-[#4d148c] text-white"
+                                  : "bg-white/10 text-white/75"
+                              }`}
+                            >
+                              {label}{on ? " ✓" : ""}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label="Reset this vehicle to stock"
+                      onClick={() => changeCustom(garageVehicle, {
+                        ...structuredClone(
+                          DEFAULT_CUSTOMIZATION[garageVehicle]),
+                      })}
+                      className="plate-sm mt-3 bg-white/10 px-3 py-2 text-[12px] font-extrabold text-white/80"
+                    >
+                      ↺ BACK TO STOCK
+                    </button>
                   </div>
                 )}
 
