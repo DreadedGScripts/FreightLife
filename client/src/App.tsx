@@ -32,6 +32,54 @@ function loadBinds(): Keybinds {
 
 const GOAL_FALLBACK = 14;
 
+// ---- player log (who plays / played recently) ----
+type LogActivity =
+  | "menu" | "dock" | "hostler"
+  | "coop-lobby" | "coop-dock" | "coop-hostler" | "finished";
+
+const ACTIVITY_LABEL: Record<string, string> = {
+  menu: "in the menu",
+  dock: "on a dock shift",
+  hostler: "hostling the yard",
+  "coop-lobby": "in a co-op lobby",
+  "coop-dock": "co-op dock shift",
+  "coop-hostler": "co-op hostler",
+  finished: "just finished a shift",
+};
+
+function characterName(id: string): string {
+  if (!id) return "";
+  if (id === "brock") return "Driver Brock";
+  if (id === "jeremy") return "Driver Jeremy";
+  return id[0]?.toUpperCase() + id.slice(1);
+}
+
+/** Stable per-device id for the player log, so the same person is one
+ *  row across visits (the session clientId changes every page load). */
+function loadLogId(): string {
+  try {
+    const saved = localStorage.getItem("forklift-player-id");
+    if (saved) return saved;
+    const fresh =
+      `op-${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
+    localStorage.setItem("forklift-player-id", fresh);
+    return fresh;
+  } catch {
+    return `op-${Math.random().toString(36).slice(2, 10)}`;
+  }
+}
+
+function agoLabel(thenMs: number, nowMs: number): string {
+  const s = Math.max(0, Math.floor((nowMs - thenMs) / 1000));
+  if (s < 45) return "now";
+  if (s < 3600) return `${Math.max(1, Math.floor(s / 60))}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  if (s < 7 * 86400) return `${Math.floor(s / 86400)}d ago`;
+  return new Date(thenMs).toLocaleDateString(undefined, {
+    month: "short", day: "numeric",
+  });
+}
+
 /** A keyboard key shown as a keycap, e.g. [R] Lift forks. */
 function Keycap({ k }: { k: string }) {
   return (
@@ -154,7 +202,7 @@ export function App() {
     return () => clearInterval(iv);
   }, [boot]);
   const [name, setName] = useState("");
-  const [menuTab, setMenuTab] = useState<"play" | "coop" | "settings">("play");
+  const [menuTab, setMenuTab] = useState<"play" | "coop" | "log" | "settings">("play");
   const [muted, setMuted] = useState(false);
   // v2 keys: the old voice's saved off/low settings must not silently
   // carry over — Brendon's new AI voice defaults ON at full volume.
@@ -265,6 +313,8 @@ export function App() {
   const clientIdRef = useRef(
     `op-${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`,
   );
+  const logIdRef = useRef(loadLogId());
+  const activityRef = useRef<LogActivity>("menu");
   const nameRef = useRef("");
   const mutedRef = useRef(false);
   const voiceOnRef = useRef(true);
@@ -366,6 +416,38 @@ export function App() {
     refetchInterval: () => (roomCode ? false : 500), // room poll covers it in a room
   });
   const invalidate = () => queryClient.invalidateQueries({ queryKey: ["shift"] });
+  // player log: poll slowly for the tab badge, faster while it's open
+  const playerLog = useQuery({
+    queryKey: ["playerLog"],
+    queryFn: () => api.getPlayerLog({ logId: logIdRef.current }),
+    refetchInterval: menuTab === "log" ? 8000 : 20000,
+  });
+  const sendPresence = (
+    activity: LogActivity,
+    opts?: { clockIn?: boolean; shiftStarted?: boolean },
+  ) => {
+    activityRef.current = activity;
+    void api.logPresence({
+      logId: logIdRef.current,
+      name: (nameRef.current || characterRef.current).slice(0, 24),
+      character: characterRef.current,
+      activity,
+      clockIn: opts?.clockIn,
+      shiftStarted: opts?.shiftStarted,
+    }).catch(() => {});
+  };
+  const sendPresenceRef = useRef(sendPresence);
+  sendPresenceRef.current = sendPresence;
+  // clock in on open, then heartbeat so "playing now" stays true and
+  // the log's last-seen time is honest when they leave
+  useEffect(() => {
+    sendPresenceRef.current(activityRef.current, { clockIn: true });
+    const id = window.setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      sendPresenceRef.current(activityRef.current);
+    }, 15000);
+    return () => window.clearInterval(id);
+  }, []);
   const completeLoad = useMutation({
     mutationFn: () => api.completeLoad({ clientId: clientIdRef.current }),
     onSettled: invalidate,
@@ -377,8 +459,10 @@ export function App() {
     onError: () => {},
   });
   const saveScore = useMutation({
-    mutationFn: (args: { name: string; loads: number; safety: number; grade: string }) =>
-      api.saveScore(args),
+    mutationFn: (args: {
+      name: string; loads: number; safety: number; grade: string;
+      logId: string; character: string;
+    }) => api.saveScore(args),
     onSettled: invalidate,
     onError: () => {},
   });
@@ -411,6 +495,7 @@ export function App() {
       const r = await api.createRoom({
         clientId: clientIdRef.current, name: roomName(),
         character, role, vest, goal: goalSel, shiftMins: minsSel,
+        logId: logIdRef.current,
       });
       setMyPlayerId(r.playerId);
       setRoomCode(r.code);
@@ -426,7 +511,7 @@ export function App() {
     try {
       const r = await api.joinRoom({
         code, clientId: clientIdRef.current, name: roomName(),
-        character, role, vest,
+        character, role, vest, logId: logIdRef.current,
       });
       if (!r.ok) { setRoomError(r.error); return; }
       setMyPlayerId(r.playerId);
@@ -743,6 +828,10 @@ export function App() {
         spawnSlot: mySlot,
         countdownSecs: Math.max(0, 3.2 - elapsed),
       });
+      sendPresenceRef.current(
+        roleRef.current === "hostler" ? "coop-hostler" : "coop-dock",
+        { shiftStarted: true },
+      );
       if (authorityRef.current) {
         // publish initial freight + doors exactly as spawned
         window.setTimeout(() => gameRef.current?.broadcastWorld(), 350);
@@ -820,6 +909,8 @@ export function App() {
       loads: hud.myLoads,
       safety: hud.safety,
       grade: gradeFor(hud, goalMet),
+      logId: logIdRef.current,
+      character: characterRef.current,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ended]);
@@ -872,6 +963,10 @@ export function App() {
     game.setAiHostler(mode !== "hostler");
     if (!roomCode) game.setPartyDoors(false, []);
     game.startShift({ mode });
+    sendPresence(
+      roomCode ? (`coop-${mode}` as LogActivity) : mode,
+      { shiftStarted: true },
+    );
   };
 
   const toggleVoice = () => {
@@ -948,6 +1043,15 @@ export function App() {
     : running
       ? "playing"
       : "ended";
+  // what the player log says I'm doing right now
+  activityRef.current = ended
+    ? "finished"
+    : running
+      ? ((roomCode ? "coop-" : "") +
+          (hud?.gameMode ?? "dock")) as LogActivity
+      : roomCode
+        ? "coop-lobby"
+        : "menu";
 
   return (
     <div className="font-body relative h-[100dvh] w-full overflow-hidden bg-black text-[var(--text)] select-none">
@@ -1776,6 +1880,9 @@ export function App() {
                   {([
                     ["play", "PLAY"],
                     ["coop", roomCode ? `CO-OP · ${roomCode}` : "CO-OP"],
+                    ["log", (playerLog.data?.onlineCount ?? 0) > 0
+                      ? `LOG · ${playerLog.data?.onlineCount} on`
+                      : "LOG"],
                     ["settings", "SETTINGS"],
                   ] as const).map(([id, label]) => (
                     <button
@@ -1784,8 +1891,17 @@ export function App() {
                       role="tab"
                       aria-selected={menuTab === id}
                       aria-label={`Menu: ${label}`}
-                      onClick={() => setMenuTab(id)}
-                      className={`font-cond flex-1 px-2 py-2 text-[clamp(1rem,4vw,1.2rem)] font-extrabold tracking-wide ${
+                      onClick={() => {
+                        setMenuTab(id);
+                        if (id === "log") {
+                          sendPresence(activityRef.current);
+                          window.setTimeout(() => {
+                            void queryClient.invalidateQueries(
+                              { queryKey: ["playerLog"] });
+                          }, 350);
+                        }
+                      }}
+                      className={`font-cond min-w-0 flex-1 truncate px-1 py-2 text-[clamp(0.85rem,3.6vw,1.15rem)] font-extrabold tracking-wide whitespace-nowrap ${
                         menuTab === id
                           ? "bg-[#ff6200] text-white"
                           : "bg-white/8 text-white/75"
@@ -2085,6 +2201,104 @@ export function App() {
                         {roomError}
                       </p>
                     )}
+                  </div>
+                )}
+
+                {menuTab === "log" && (
+                  <div>
+                    <div className="flex items-baseline justify-between gap-2">
+                      <div className="font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
+                        CREW LOG — WHO'S PLAYING
+                      </div>
+                      <button
+                        type="button"
+                        aria-label="Refresh player log"
+                        onClick={() => {
+                          sendPresence(activityRef.current);
+                          window.setTimeout(() => {
+                            void queryClient.invalidateQueries(
+                              { queryKey: ["playerLog"] });
+                          }, 350);
+                        }}
+                        className="shrink-0 bg-white/8 px-2.5 py-1 text-[11px] font-bold text-white"
+                      >
+                        ⟲ REFRESH
+                      </button>
+                    </div>
+                    <p className="mt-1 text-[12px] leading-snug text-[var(--dim)]">
+                      {playerLog.data
+                        ? `${playerLog.data.onlineCount} on the dock now · ${playerLog.data.totalPlayers} ${playerLog.data.totalPlayers === 1 ? "person has" : "people have"} played.`
+                        : "Checking the dock…"}
+                    </p>
+                    {playerLog.isError && (
+                      <p role="alert" className="mt-2 text-[12px] font-semibold text-red-300">
+                        Couldn't load the log — tap Refresh.
+                      </p>
+                    )}
+                    {playerLog.data && playerLog.data.players.length === 0 && (
+                      <p className="mt-3 bg-white/5 px-3 py-3 text-[13px] text-[var(--dim)]">
+                        Nobody in the log yet. You're clocked in as{" "}
+                        <b className="text-white">{displayName}</b> — hit
+                        Refresh and you'll be the first name on the board.
+                      </p>
+                    )}
+                    <div className="mt-2 flex flex-col gap-1">
+                      {(playerLog.data?.players ?? []).map((p, i) => (
+                        <div
+                          key={`${p.name}-${p.firstSeenMs}-${i}`}
+                          className={`flex items-center gap-2.5 px-2.5 py-2 ${
+                            p.online ? "bg-white/10" : "bg-white/5"
+                          }`}
+                        >
+                          <span
+                            aria-hidden="true"
+                            className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                              p.online
+                                ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]"
+                                : "bg-white/25"
+                            }`}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-[14px] font-bold text-white">
+                              {p.name}
+                              {p.isYou && (
+                                <span className="text-amber-300"> (you)</span>
+                              )}
+                              {p.character && (
+                                <span className="font-semibold text-[var(--dim)]">
+                                  {" "}· as {characterName(p.character)}
+                                </span>
+                              )}
+                            </div>
+                            <div className="truncate text-[11.5px] text-[var(--dim)]">
+                              {p.online
+                                ? ACTIVITY_LABEL[p.activity] ?? p.activity
+                                : `last seen ${agoLabel(p.lastSeenMs, playerLog.data?.serverNowMs ?? Date.now())} · ${ACTIVITY_LABEL[p.activity] ?? p.activity}`}
+                              {p.shifts > 0 &&
+                                ` · ${p.shifts} ${p.shifts === 1 ? "shift" : "shifts"}`}
+                              {p.visits > 1 && ` · ${p.visits} visits`}
+                              {p.lastLoads >= 0 &&
+                                ` · last shift ${p.lastLoads} loads`}
+                              {p.bestGrade && ` · best grade ${p.bestGrade}`}
+                            </div>
+                          </div>
+                          <span
+                            className={`font-cond shrink-0 text-[13px] font-bold ${
+                              p.online ? "text-emerald-300" : "text-[var(--dim)]"
+                            }`}
+                          >
+                            {p.online
+                              ? "ON NOW"
+                              : agoLabel(p.lastSeenMs, playerLog.data?.serverNowMs ?? Date.now())}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                    <p className="mt-2 text-[11.5px] leading-snug text-[var(--dim)]">
+                      Everyone who opens FreightLife clocks in here under
+                      the name on their dock badge. Green dot = playing
+                      right now.
+                    </p>
                   </div>
                 )}
 
