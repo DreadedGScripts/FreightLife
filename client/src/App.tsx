@@ -310,6 +310,7 @@ export function App() {
   const [binds, setBinds] = useState<Keybinds>(loadBinds);
   const [bindingKey, setBindingKey] = useState<keyof Keybinds | null>(null);
   const barkAudioRef = useRef<HTMLAudioElement | null>(null);
+  const voiceRoutedRef = useRef(false); // engine graph owns the level
   const clientIdRef = useRef(
     `op-${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`,
   );
@@ -358,7 +359,16 @@ export function App() {
     (el as HTMLAudioElement & { preservesPitch?: boolean })
       .preservesPitch = true;
     el.src = clip;
-    el.volume = Math.max(0.05, voiceVolRef.current);
+    // Brendon's supervisor voice comes from his character, loud
+    // (David): the engine routes this element through a boosted
+    // HRTF panner pinned to Brendon's head. Jon stays direct.
+    // When routed, the engine gain is the volume, so the element
+    // itself sits at full; unrouted (no audio context yet) the
+    // element volume carries it like before.
+    const routed = gameRef.current?.attachVoice(
+      el, who === "Brendon", voiceVolRef.current) ?? false;
+    voiceRoutedRef.current = routed;
+    el.volume = routed ? 1 : Math.max(0.05, voiceVolRef.current);
     el.currentTime = 0;
     void el.play().then(
       () => setVoiceStatus(`${who}'s voice playing ✓`),
@@ -978,7 +988,13 @@ export function App() {
   const changeVoiceVol = (v: number) => {
     setVoiceVol(v);
     try { localStorage.setItem("forklift-voice-vol-v2", String(v)); } catch { /* noop */ }
-    if (barkAudioRef.current) barkAudioRef.current.volume = v;
+    // routed Brendon/Jon playback takes its level from the engine
+    // gain (element stays at full); plain playback uses the element
+    if (barkAudioRef.current) {
+      barkAudioRef.current.volume = voiceRoutedRef.current ? 1 : v;
+    }
+    gameRef.current?.setVoiceVolume(v);
+    voiceVolRef.current = v;
   };
 
   // one path for every persisted ON/OFF menu setting
@@ -2310,7 +2326,7 @@ export function App() {
                           <div className="text-[13px] font-bold text-white">Brendon's voice</div>
                           <div className="text-[11.5px] leading-snug text-[var(--dim)]">
                             {voiceOn
-                              ? "AI voiceover barking orders. Banner shows either way."
+                              ? "Loud, and it comes from Brendon himself on the dock — turn toward him and you'll hear where he's standing. Banner shows either way."
                               : "Silent. His banner still shows."}
                           </div>
                         </div>

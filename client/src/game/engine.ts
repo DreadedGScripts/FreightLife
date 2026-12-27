@@ -956,6 +956,20 @@ export class Game {
   private radioPanner: PannerNode | null = null;
   private radioSpatial = false;
   private radioPlain = false;
+  // Supervisor voice graph (David): Brendon's barks come FROM his
+  // character — the App's one voice element routes through a loud
+  // boost + compressor into an HRTF panner pinned to Brendon's head,
+  // listener on the camera, so he pans/fades as you move but stays
+  // LOUD across the whole dock. Jon's clips take the direct path.
+  private voiceEl: HTMLAudioElement | null = null;
+  private voiceGain: GainNode | null = null;
+  private voiceSpatialGain: GainNode | null = null;
+  private voiceDirectGain: GainNode | null = null;
+  private voicePanner: PannerNode | null = null;
+  private voiceSpatial = false;
+  private voiceRouted = false;
+  private voiceVol = 1;
+  private voiceTmp = new THREE.Vector3();
   private previewPhase = 0;
   private claimCheck: ((key: string) => boolean) | null = null;
   // Co-op authority: one client (host / first dock player) simulates
@@ -1352,8 +1366,12 @@ export class Game {
     this.supCloud.visible = false;
     this.supervisor.group.add(this.supCloud);
     const clipboard = makeClipboard();
-    clipboard.position.set(-0.02, -0.72, -0.07);
-    clipboard.rotation.x = -0.35;
+    // Paper UP toward his face, clip at the far/top edge (David:
+    // it was facing downwards). His patrol arm rides at rotation.x
+    // 0.85, so the board counter-rotates -1.15 to sit at a reading
+    // tilt in his left hand instead of tipping its face at the floor.
+    clipboard.position.set(-0.03, -0.68, -0.09);
+    clipboard.rotation.x = -1.15;
     this.supervisor.armL.add(clipboard);
     const supRadio = rbox(0.08, 0.17, 0.05, MAT.blackPlastic, 0.12, 0.5, -0.155, 0.015);
     this.supervisor.torso.add(supRadio);
@@ -1612,6 +1630,8 @@ export class Game {
     this.disposed = true;
     this.radioEl?.pause();
     try { this.radioGain?.disconnect(); } catch { /* already gone */ }
+    try { this.voiceGain?.disconnect(); } catch { /* already gone */ }
+    try { this.voicePanner?.disconnect(); } catch { /* already gone */ }
     if (this.radioEl) this.radioEl.removeAttribute("src");
     cancelAnimationFrame(this.raf);
     window.removeEventListener("resize", this.resize);
@@ -1666,6 +1686,132 @@ export class Game {
   setMuted(m: boolean) {
     this.audio.muted = m;
     if (this.radioEl) this.radioEl.muted = m;
+  }
+
+  /** Route the App's voice element through the dock's audio graph.
+   *  Brendon (spatial=true): loud boost + compressor into an HRTF
+   *  panner at his head, so his barking comes from his character
+   *  and pans as you turn/move — but with a big refDistance and
+   *  gentle rolloff he stays LOUD clear across the dock (David).
+   *  Jon (spatial=false) takes the direct path at normal level.
+   *  Returns false when there's no AudioContext yet, so the App
+   *  falls back to plain element playback and nobody goes silent. */
+  attachVoice(el: HTMLAudioElement, spatial: boolean, volume: number): boolean {
+    this.voiceVol = THREE.MathUtils.clamp(volume, 0, 1);
+    this.voiceSpatial = spatial;
+    if (this.voiceRouted && this.voiceEl === el) {
+      this.applyVoiceGains();
+      this.updateVoiceSpatial();
+      return true;
+    }
+    if (this.voiceEl && this.voiceEl !== el) return false;
+    const ctx = this.audio.context;
+    if (!ctx) return false;
+    try {
+      const boost = ctx.createGain();
+      const comp = ctx.createDynamicsCompressor();
+      comp.threshold.value = -18;
+      comp.knee.value = 18;
+      comp.ratio.value = 8;
+      comp.attack.value = 0.003;
+      comp.release.value = 0.25;
+      const spatialGain = ctx.createGain();
+      const directGain = ctx.createGain();
+      const panner = ctx.createPanner();
+      panner.panningModel = "HRTF";
+      panner.distanceModel = "inverse";
+      // supervisor lungs: full blast inside 7m, still carrying
+      // hard at the far doors instead of fading to a whisper
+      panner.refDistance = 7;
+      panner.rolloffFactor = 0.5;
+      panner.maxDistance = 220;
+      panner.coneInnerAngle = 120;
+      panner.coneOuterAngle = 260;
+      panner.coneOuterGain = 0.55; // behind him is muffled, not gone
+      const source = ctx.createMediaElementSource(el);
+      source.connect(boost);
+      boost.connect(comp);
+      comp.connect(spatialGain);
+      spatialGain.connect(panner);
+      panner.connect(ctx.destination);
+      comp.connect(directGain);
+      directGain.connect(ctx.destination);
+      this.voiceEl = el;
+      this.voiceGain = boost;
+      this.voiceSpatialGain = spatialGain;
+      this.voiceDirectGain = directGain;
+      this.voicePanner = panner;
+      this.voiceRouted = true;
+      this.applyVoiceGains();
+      this.updateVoiceSpatial();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  setVoiceVolume(v: number) {
+    this.voiceVol = THREE.MathUtils.clamp(v, 0, 1);
+    this.applyVoiceGains();
+  }
+  private applyVoiceGains() {
+    const ctx = this.audio.context;
+    if (!ctx || !this.voiceGain || !this.voiceSpatialGain ||
+        !this.voiceDirectGain) return;
+    const t = ctx.currentTime;
+    // Brendon gets the supervisor boost; Jon stays at plain level.
+    // The compressor keeps the boost loud without clipping.
+    this.voiceGain.gain.setTargetAtTime(
+      this.voiceVol * (this.voiceSpatial ? 2.8 : 1), t, 0.02);
+    this.voiceSpatialGain.gain.setTargetAtTime(
+      this.voiceSpatial ? 1 : 0, t, 0.02);
+    this.voiceDirectGain.gain.setTargetAtTime(
+      this.voiceSpatial ? 0 : 1, t, 0.02);
+  }
+  /** Listener rides the camera. In the menu the radio pretends
+   *  you're standing by the boombox — unless Brendon is mid-bark,
+   *  when your ears are where the camera is so his voice really
+   *  comes from his character across the dock. */
+  private updateListener() {
+    const ctx = this.audio.context;
+    if (!ctx) return;
+    const brendonTalking = this.voiceSpatial && this.voiceEl &&
+      !this.voiceEl.paused;
+    const cam = this.running || brendonTalking ? this.camera.position : {
+      x: BOOMBOX_POS.x + 2.6, y: BOOMBOX_POS.y + 0.6,
+      z: BOOMBOX_POS.z + 2.6,
+    };
+    const t = ctx.currentTime;
+    const listener = ctx.listener;
+    if (listener.positionX) {
+      listener.positionX.setTargetAtTime(cam.x, t, 0.03);
+      listener.positionY.setTargetAtTime(cam.y, t, 0.03);
+      listener.positionZ.setTargetAtTime(cam.z, t, 0.03);
+      const m = this.camera.matrixWorld.elements;
+      listener.forwardX.setTargetAtTime(-(m[8] ?? 0), t, 0.03);
+      listener.forwardY.setTargetAtTime(-(m[9] ?? 0), t, 0.03);
+      listener.forwardZ.setTargetAtTime(-(m[10] ?? 1), t, 0.03);
+      listener.upX.setTargetAtTime(m[4] ?? 0, t, 0.03);
+      listener.upY.setTargetAtTime(m[5] ?? 1, t, 0.03);
+      listener.upZ.setTargetAtTime(m[6] ?? 0, t, 0.03);
+    }
+  }
+  /** Pin Brendon's voice to his head every frame — patrol, point,
+   *  dance, stagger, wherever he is, that's where the bark is. */
+  private updateVoiceSpatial() {
+    const ctx = this.audio.context;
+    if (!ctx || !this.voicePanner || !this.supervisor) return;
+    this.updateListener();
+    const t = ctx.currentTime;
+    this.supervisor.head.getWorldPosition(this.voiceTmp);
+    const p = this.voicePanner;
+    p.positionX.setTargetAtTime(this.voiceTmp.x, t, 0.03);
+    p.positionY.setTargetAtTime(this.voiceTmp.y, t, 0.03);
+    p.positionZ.setTargetAtTime(this.voiceTmp.z, t, 0.03);
+    // people face -Z; his voice projects the way he's looking
+    const yaw = this.supervisor.group.rotation.y;
+    p.orientationX.setTargetAtTime(-Math.sin(yaw), t, 0.03);
+    p.orientationY.setTargetAtTime(0, t, 0.03);
+    p.orientationZ.setTargetAtTime(-Math.cos(yaw), t, 0.03);
   }
 
   // ------------------------------------------------------ live dock radio
@@ -1925,19 +2071,7 @@ export class Game {
     const ctx = this.audio.context;
     if (this.radioSpatial && ctx && this.radioGain && this.radioFilter) {
       const t = ctx.currentTime;
-      const listener = ctx.listener;
-      if (listener.positionX) {
-        listener.positionX.setTargetAtTime(cam.x, t, 0.03);
-        listener.positionY.setTargetAtTime(cam.y, t, 0.03);
-        listener.positionZ.setTargetAtTime(cam.z, t, 0.03);
-        const m = this.camera.matrixWorld.elements;
-        listener.forwardX.setTargetAtTime(-(m[8] ?? 0), t, 0.03);
-        listener.forwardY.setTargetAtTime(-(m[9] ?? 0), t, 0.03);
-        listener.forwardZ.setTargetAtTime(-(m[10] ?? 1), t, 0.03);
-        listener.upX.setTargetAtTime(m[4] ?? 0, t, 0.03);
-        listener.upY.setTargetAtTime(m[5] ?? 1, t, 0.03);
-        listener.upZ.setTargetAtTime(m[6] ?? 0, t, 0.03);
-      }
+      this.updateListener();
       // cab: fixed 3% dash radio; dock: user volume (15% start)
       this.radioGain.gain.setTargetAtTime(
         this.audio.muted ? 0 : inCab ? 0.03 : this.radioVol, t, 0.05);
@@ -3528,6 +3662,7 @@ export class Game {
   private update(dt: number) {
     this.elapsed += dt;
     this.updateRadioVolume();
+    this.updateVoiceSpatial(); // Brendon's voice rides his character
     this.updateForkHighlights(); // skid glow only on the lift
     for (const fan of this.warehouse.fans) fan.rotation.y += dt * 0.7;
     this.updateShutters(dt);
