@@ -38,6 +38,19 @@ const GRAPHICS_OPTIONS: Array<{
   { id: "medium", label: "Medium", blurb: "bloom, 900p" },
   { id: "low", label: "Low", blurb: "weak GPUs" },
 ];
+// Brendon's voice, your choice (David): same recorded lines,
+// re-pitched per style. Original is exactly as recorded.
+const VOICE_OPTIONS: Array<{
+  id: string; label: string; blurb: string; rate: number;
+}> = [
+  { id: "original", label: "Original", blurb: "as recorded", rate: 1 },
+  { id: "deep", label: "Deep Supervisor", blurb: "lower, slower, scarier", rate: 0.84 },
+  { id: "boss", label: "Big Boss", blurb: "full dock-boss rumble", rate: 0.72 },
+  { id: "wiry", label: "Young & Wiry", blurb: "higher, faster, more energy", rate: 1.14 },
+  { id: "calm", label: "Calm Lead", blurb: "a touch lower and steadier", rate: 0.93 },
+];
+const isVoiceStyle = (v: unknown): v is string =>
+  VOICE_OPTIONS.some((o) => o.id === v);
 const isGraphicsMode = (v: unknown): v is GraphicsMode =>
   v === "auto" || v === "ultra" || v === "high" ||
   v === "medium" || v === "low";
@@ -836,6 +849,12 @@ export function App() {
       return Number.isFinite(v) && v > 0 ? Math.min(1, v) : 1;
     } catch { return 1; }
   });
+  const [voiceStyle, setVoiceStyle] = useState<string>(() => {
+    try {
+      const v = localStorage.getItem("forklift-voice-style");
+      return isVoiceStyle(v) ? v : "original";
+    } catch { return "original"; }
+  });
   const [voiceStatus, setVoiceStatus] = useState(
     "Tap Test Brendon's voice to hear the new AI voiceover.",
   );
@@ -1084,8 +1103,8 @@ export function App() {
   roleRef.current = role;
   const [started, setStarted] = useState(false);
   const [paused, setPaused] = useState(false);
-  const [pauseSettings, setPauseSettings] = useState(false);
-  const [pauseHotas, setPauseHotas] = useState(false);
+  const [pauseTab, setPauseTab] = useState<
+    "game" | "graphics" | "audio" | "hotas">("game");
   const lastModeRef = useRef<"dock" | "hostler">("dock");
   const [binds, setBinds] = useState<Keybinds>(loadBinds);
   const [bindingKey, setBindingKey] = useState<keyof Keybinds | null>(null);
@@ -1110,7 +1129,7 @@ export function App() {
     binds, name, character, vest, lift, role,
     goalSel, minsSel, coopMode, weather, graphics,
     osha, autoFp, ghostLift, forkHl, reverseLook,
-    voiceOn, voiceVol, radioStation, radioVol,
+    voiceOn, voiceVol, voiceStyle, radioStation, radioVol,
     musicMuted,
     // muted is deliberately NOT saved: a one-off mute must never
     // come back as a permanently silent game (radio included)
@@ -1220,6 +1239,12 @@ export function App() {
     }
     const vOn = bool(p.voiceOn, true);
     setVoiceOn(vOn);
+    const vStyle = isVoiceStyle(p.voiceStyle)
+      ? p.voiceStyle : "original";
+    setVoiceStyle(vStyle);
+    voiceStyleRef.current = vStyle;
+    try { localStorage.setItem("forklift-voice-style", vStyle); }
+    catch { /* noop */ }
     const vVol = Math.min(1, Math.max(0, num(p.voiceVol, 1)));
     setVoiceVol(vVol);
     voiceVolRef.current = vVol;
@@ -1296,7 +1321,8 @@ export function App() {
   }, [
     hotas, binds, name, character, vest, lift, role, goalSel,
     minsSel, coopMode, weather, graphics, osha, autoFp, ghostLift,
-    forkHl, reverseLook, voiceOn, voiceVol, radioStation, radioVol,
+    forkHl, reverseLook, voiceOn, voiceVol, voiceStyle,
+    radioStation, radioVol,
     musicMuted,
   ]);
   const activityRef = useRef<LogActivity>("menu");
@@ -1304,6 +1330,7 @@ export function App() {
   const mutedRef = useRef(false);
   const voiceOnRef = useRef(true);
   const voiceVolRef = useRef(1);
+  const voiceStyleRef = useRef("original");
   const savedForShiftRef = useRef(false);
   const barkSeenRef = useRef(0);
   const playVoiceRef = useRef<(clipId: string, who: string, force?: boolean) => void>(
@@ -1336,12 +1363,15 @@ export function App() {
     }
     const el = ensureVoiceEl();
     el.pause();
-    // natural speed/pitch for everyone (David: Brendon's voices
-    // were all messed up — the slowed pitch-dropped playback was
-    // the culprit; clips play exactly as recorded now)
-    el.playbackRate = 1;
+    // Brendon's voice style (David's pick in Settings/Esc): the
+    // recorded lines re-pitched. Jon always sings natural.
+    const rate = who === "Brendon"
+      ? VOICE_OPTIONS.find((o) => o.id === voiceStyleRef.current)
+          ?.rate ?? 1
+      : 1;
+    el.playbackRate = rate;
     (el as HTMLAudioElement & { preservesPitch?: boolean })
-      .preservesPitch = true;
+      .preservesPitch = rate === 1;
     el.src = clip;
     // Brendon's supervisor voice comes from his character, loud
     // (David): the engine routes this element through a boosted
@@ -1600,7 +1630,7 @@ export function App() {
         if (!s) return s;
         setPaused((p) => {
           gameRef.current?.setPaused(!p);
-          if (!p) { setPauseSettings(false); setPauseHotas(false); }
+          if (!p) setPauseTab("game");
           return !p;
         });
         return s;
@@ -1615,6 +1645,7 @@ export function App() {
   mutedRef.current = muted;
   voiceOnRef.current = voiceOn;
   voiceVolRef.current = voiceVol;
+  voiceStyleRef.current = voiceStyle;
 
   const inRoom = roomCode.length >= 4 && (room.data?.found ?? false);
   const goal = inRoom ? (room.data?.goal ?? goalSel) : (shift.data?.goal ?? GOAL_FALLBACK);
@@ -2199,6 +2230,14 @@ export function App() {
     try { localStorage.setItem("forklift-voice-on-v2", next ? "on" : "off"); } catch { /* noop */ }
     if (!next) barkAudioRef.current?.pause();
   };
+  const changeVoiceStyle = (id: string) => {
+    setVoiceStyle(id);
+    voiceStyleRef.current = id;
+    try { localStorage.setItem("forklift-voice-style", id); }
+    catch { /* noop */ }
+    // hear it right away
+    testVoice("voiceTest-0", "Brendon");
+  };
   const changeVoiceVol = (v: number) => {
     setVoiceVol(v);
     try { localStorage.setItem("forklift-voice-vol-v2", String(v)); } catch { /* noop */ }
@@ -2437,124 +2476,256 @@ export function App() {
       <canvas ref={canvasRef} className="absolute inset-0 h-full w-full" aria-label="3D cross-dock warehouse" />
 
       {paused && phase !== "menu" && (
-        <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-          <div className={`plate hud-panel panel-in max-h-[94dvh] w-full overflow-y-auto p-5 ${pauseHotas ? "max-w-lg" : "max-w-sm"}`}>
-            <div className="font-cond text-3xl font-extrabold tracking-wide text-white">
-              PAUSED
-            </div>
-            <div className="mt-1 text-[13px] text-[var(--dim)]">
-              Shift clock held. Freight isn't going anywhere.
-            </div>
-            <div className="mt-4 flex flex-col gap-2">
+        <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/70 p-3 backdrop-blur-sm sm:p-4">
+          <div className="plate hud-panel panel-in flex max-h-[94dvh] w-full max-w-md flex-col overflow-hidden">
+            <div className="hazard h-2 shrink-0" />
+            <div className="flex items-start justify-between gap-3 px-5 pt-4">
+              <div>
+                <div className="font-cond text-3xl leading-none font-extrabold tracking-wide text-white">
+                  PAUSED
+                </div>
+                <div className="mt-1 text-[13px] text-[var(--dim)]">
+                  Shift clock held. Freight isn't going anywhere.
+                  {hud ? ` ${hud.perf.fps} FPS · ${hud.perf.quality}` : ""}
+                </div>
+              </div>
               <button
                 type="button"
-                className="plate-sm bg-[#ff6200] px-4 py-3 text-left font-cond text-xl font-bold text-white"
+                aria-label="Resume"
+                className="plate-sm shrink-0 bg-[#ff6200] px-4 py-2.5 font-cond text-lg font-bold text-white"
                 onClick={() => { setPaused(false); gameRef.current?.setPaused(false); }}
               >
-                ▶ RESUME [ESC]
+                ▶ RESUME
               </button>
-              <button
-                type="button"
-                aria-expanded={pauseSettings}
-                className="plate-sm bg-white/10 px-4 py-3 text-left font-cond text-xl font-bold text-white"
-                onClick={() => setPauseSettings((v) => !v)}
-              >
-                ⚙ SETTINGS {pauseSettings ? "▾" : "▸"}
-              </button>
-              {pauseSettings && (
-                <div className="flex flex-col gap-1.5 px-1 py-1 text-[13px] text-white">
+            </div>
+            <div className="mt-4 flex shrink-0 gap-1 px-5" role="tablist" aria-label="Pause menu sections">
+              {([
+                ["game", "⚙ GAME"],
+                ["graphics", "✨ GRAPHICS"],
+                ["audio", "🔊 AUDIO"],
+                ["hotas", "🎮 HOTAS"],
+              ] as const).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  aria-selected={pauseTab === id}
+                  aria-label={`${label} settings`}
+                  onClick={() => setPauseTab(id)}
+                  className={`plate-sm min-w-0 flex-1 px-0.5 py-2 font-cond text-[13px] font-bold whitespace-nowrap sm:text-[15px] ${
+                    pauseTab === id
+                      ? "bg-[#ff6200] text-white"
+                      : "bg-white/10 text-white/75"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto px-5 py-3">
+              {pauseTab === "game" && (
+                <div className="flex flex-col gap-1.5 text-[13px] text-white">
                   {([
-                    ["OSHA warnings", osha, () => {
+                    ["OSHA warnings", "Brendon barks violations, safety counts", osha, () => {
                       const next = !osha; setOsha(next);
                       try { localStorage.setItem("forklift-osha", next ? "on" : "off"); } catch { /* noop */ }
                       gameRef.current?.setOsha(next);
                     }],
-                    ["Auto first-person", autoFp, () => {
+                    ["Auto first-person", "Operator view when lining up on freight", autoFp, () => {
                       const next = !autoFp; setAutoFp(next);
                       try { localStorage.setItem("forklift-auto-fp", next ? "on" : "off"); } catch { /* noop */ }
                       gameRef.current?.setAutoFirstPerson(next);
                     }],
-                    ["Ghost lift", ghostLift, () => {
+                    ["Ghost lift", "Mast near-invisible in operator view", ghostLift, () => {
                       const next = !ghostLift; setGhostLift(next);
                       try { localStorage.setItem("forklift-mast-ghost", next ? "on" : "off"); } catch { /* noop */ }
                       gameRef.current?.setGhostLift(next);
                     }],
-                    ["Sound", !muted, toggleMute],
-                  ] as Array<[string, boolean, () => void]>).map(([label, on, fn]) => (
-                    <button
-                      key={label}
-                      type="button"
-                      aria-label={`Toggle ${label}`}
-                      onClick={fn}
-                      className="flex items-center justify-between bg-white/5 px-3 py-2 font-semibold"
-                    >
-                      <span>{label}</span>
-                      <span className={on ? "text-emerald-300" : "text-red-300"}>{on ? "✓ ON" : "OFF"}</span>
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    aria-label={`Yard weather: ${weather}. Tap to change`}
-                    onClick={() => changeWeather(
-                      weather === "clear" ? "rain"
-                        : weather === "rain" ? "snow" : "clear")}
-                    className="flex items-center justify-between bg-white/5 px-3 py-2 font-semibold"
-                  >
-                    <span>Yard weather</span>
-                    <span className="text-amber-300">
-                      {weather === "clear" ? "🌆 CLEAR DUSK"
-                        : weather === "rain" ? "🌧 RAIN" : "🌨 SNOW"}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`Graphics quality: ${graphics}. Tap to change`}
-                    onClick={() => {
-                      const idx = GRAPHICS_OPTIONS.findIndex(
-                        (o) => o.id === graphics);
-                      const next = GRAPHICS_OPTIONS[
-                        (idx + 1) % GRAPHICS_OPTIONS.length];
-                      if (next) changeGraphics(next.id);
-                    }}
-                    className="flex items-center justify-between bg-white/5 px-3 py-2 font-semibold"
-                  >
-                    <span>Graphics</span>
-                    <span className="text-amber-300">
-                      ✨ {graphics.toUpperCase()}
-                      {graphics === "auto" && hud
-                        ? ` · ${hud.perf.quality.toUpperCase()}`
-                        : ""}
-                    </span>
-                  </button>
+                    ["Fork-entry highlights", "Skid glow — only while driving the forklift", forkHl, () =>
+                      flipSetting(forkHl, setForkHl, "forklift-fork-highlights",
+                        (v) => gameRef.current?.setForkHighlights(v))],
+                    ["Reverse look-back", "Camera swings behind you in reverse", reverseLook, () =>
+                      flipSetting(reverseLook, setReverseLook, "forklift-reverse-look",
+                        (v) => gameRef.current?.setReverseLook(v))],
+                  ] as Array<[string, string, boolean, () => void]>).map(
+                    ([label, desc, on, fn]) => (
+                      <button
+                        key={label}
+                        type="button"
+                        aria-label={`Toggle ${label}`}
+                        aria-pressed={on}
+                        onClick={fn}
+                        className="flex items-center justify-between gap-3 bg-white/5 px-3 py-2.5 text-left"
+                      >
+                        <span>
+                          <span className="block font-semibold">{label}</span>
+                          <span className="block text-[11.5px] text-[var(--dim)]">{desc}</span>
+                        </span>
+                        <span className={`shrink-0 font-extrabold ${on ? "text-emerald-300" : "text-red-300"}`}>
+                          {on ? "✓ ON" : "OFF"}
+                        </span>
+                      </button>
+                    ))}
+                  <div className="mt-1 text-[12px] font-semibold text-[var(--dim)]">
+                    Yard weather
+                  </div>
+                  <div className="flex gap-1.5" role="group" aria-label="Yard weather">
+                    {([
+                      ["clear", "🌆 Clear dusk"],
+                      ["rain", "🌧 Rain"],
+                      ["snow", "🌨 Snow"],
+                    ] as const).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        aria-pressed={weather === id}
+                        aria-label={`Weather: ${label}`}
+                        onClick={() => changeWeather(id)}
+                        className={`plate-sm flex-1 px-2 py-2 font-semibold ${
+                          weather === id
+                            ? "bg-[#ff6200] text-white"
+                            : "bg-white/10 text-white/80"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               )}
-              <button
-                type="button"
-                aria-expanded={pauseHotas}
-                aria-label="HOTAS settings"
-                className="plate-sm bg-white/10 px-4 py-3 text-left font-cond text-xl font-bold text-white"
-                onClick={() => setPauseHotas((v) => !v)}
-              >
-                🎮 HOTAS SETTINGS {pauseHotas ? "▾" : "▸"}
-              </button>
-              {pauseHotas && (
+              {pauseTab === "graphics" && (
+                <div className="flex flex-col gap-1.5 text-[13px] text-white">
+                  <div className="bg-white/5 px-3 py-2 text-[12px] text-[var(--dim)]">
+                    {hud
+                      ? `Running ${hud.perf.fps} FPS at ${hud.perf.quality} · ${hud.perf.drawCalls} draw calls · ${(hud.perf.tris / 1000).toFixed(0)}k triangles. Auto steps quality up/down to hold smooth frames; pick a fixed level to lock it.`
+                      : "Auto steps quality up/down to hold smooth frames; pick a fixed level to lock it."}
+                  </div>
+                  {GRAPHICS_OPTIONS.map((o) => (
+                    <button
+                      key={o.id}
+                      type="button"
+                      aria-pressed={graphics === o.id}
+                      aria-label={`Graphics: ${o.label} — ${o.blurb}`}
+                      onClick={() => changeGraphics(o.id)}
+                      className={`flex items-center justify-between gap-3 px-3 py-2.5 text-left ${
+                        graphics === o.id
+                          ? "bg-[#ff6200] text-white"
+                          : "bg-white/5 text-white"
+                      }`}
+                    >
+                      <span className="font-cond text-lg font-bold">
+                        {o.id === "auto" ? "✨ " : ""}{o.label.toUpperCase()}
+                        {o.id === "auto" && hud && graphics === "auto"
+                          ? ` · now ${hud.perf.quality.toUpperCase()}`
+                          : ""}
+                      </span>
+                      <span className={graphics === o.id ? "text-white/85" : "text-[var(--dim)]"}>
+                        {o.blurb}
+                      </span>
+                    </button>
+                  ))}
+                  <div className="bg-white/5 px-3 py-2 text-[12px] leading-snug text-[var(--dim)]">
+                    Ultra/High add GTAO occlusion, bloom and sharper
+                    rendering — best on a real GPU. Low keeps weak
+                    laptops and phones smooth. Changes apply live
+                    and save to your profile.
+                  </div>
+                </div>
+              )}
+              {pauseTab === "audio" && (
+                <div className="flex flex-col gap-1.5 text-[13px] text-white">
+                  <button
+                    type="button"
+                    aria-label="Toggle sound"
+                    aria-pressed={!muted}
+                    onClick={toggleMute}
+                    className="flex items-center justify-between bg-white/5 px-3 py-2.5 font-semibold"
+                  >
+                    <span>Sound</span>
+                    <span className={!muted ? "text-emerald-300" : "text-red-300"}>
+                      {!muted ? "✓ ON" : "OFF"}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Toggle Brendon's voice"
+                    aria-pressed={voiceOn}
+                    onClick={toggleVoice}
+                    className="flex items-center justify-between bg-white/5 px-3 py-2.5 font-semibold"
+                  >
+                    <span>Brendon's voice</span>
+                    <span className={voiceOn ? "text-emerald-300" : "text-red-300"}>
+                      {voiceOn ? "✓ ON" : "OFF"}
+                    </span>
+                  </button>
+                  <label className="flex items-center justify-between gap-3 bg-white/5 px-3 py-2.5 font-semibold">
+                    Voice volume
+                    <input
+                      type="range"
+                      aria-label="Brendon's voice volume"
+                      min={0}
+                      max={100}
+                      value={Math.round(voiceVol * 100)}
+                      disabled={!voiceOn}
+                      onChange={(e) => changeVoiceVol(Number(e.target.value) / 100)}
+                      className="w-36 accent-[#ff6200] disabled:opacity-40"
+                    />
+                  </label>
+                  <div className="mt-1 text-[12px] font-semibold text-[var(--dim)]">
+                    Brendon's voice style — tap to hear it
+                  </div>
+                  <div className="flex flex-wrap gap-1.5" role="group" aria-label="Brendon's voice style">
+                    {VOICE_OPTIONS.map((o) => (
+                      <button
+                        key={o.id}
+                        type="button"
+                        aria-pressed={voiceStyle === o.id}
+                        aria-label={`Brendon voice: ${o.label} — ${o.blurb}`}
+                        onClick={() => changeVoiceStyle(o.id)}
+                        className={`plate-sm px-2.5 py-1.5 text-[12px] font-bold ${
+                          voiceStyle === o.id
+                            ? "bg-[#ff6200] text-white"
+                            : "bg-white/10 text-white/80"
+                        }`}
+                      >
+                        {o.label}
+                      </button>
+                    ))}
+                  </div>
+                  <label className="mt-1 flex items-center justify-between gap-3 bg-white/5 px-3 py-2.5 font-semibold">
+                    Dock radio volume
+                    <input
+                      type="range"
+                      aria-label="Dock radio volume"
+                      min={0}
+                      max={100}
+                      value={Math.round(radioVol * 100)}
+                      onChange={(e) => changeRadioVol(Number(e.target.value) / 100)}
+                      className="w-36 accent-[#ff6200]"
+                    />
+                  </label>
+                </div>
+              )}
+              {pauseTab === "hotas" && (
                 <HotasPanel
                   hotas={hotas} changeHotas={changeHotas}
                   hotasBind={hotasBind} setHotasBind={setHotasBind}
                 />
               )}
+            </div>
+            <div className="flex shrink-0 gap-2 px-5 pb-5">
               <button
                 type="button"
-                className="plate-sm bg-white/10 px-4 py-3 text-left font-cond text-xl font-bold text-white"
+                className="plate-sm flex-1 bg-white/10 px-3 py-3 font-cond text-lg font-bold text-white"
                 onClick={() => (hud?.rcMode ? startRc() : startShift(lastModeRef.current))}
               >
                 {hud?.rcMode
-                  ? (roomCode ? "⟲ RESPAWN MY AIRCRAFT" : "⟲ RESET RC MODE")
+                  ? (roomCode ? "⟲ RESPAWN AIRCRAFT" : "⟲ RESET RC")
                   : "⟲ RESET SHIFT"}
               </button>
               <button
                 type="button"
-                className="plate-sm bg-[#4d148c] px-4 py-3 text-left font-cond text-xl font-bold text-white"
+                className="plate-sm flex-1 bg-[#4d148c] px-3 py-3 font-cond text-lg font-bold text-white"
                 onClick={() => {
                   setPaused(false);
                   leaveRoom();
@@ -2641,7 +2812,7 @@ export function App() {
             <button
               type="button"
               aria-label="Pause menu"
-              onClick={() => { setPaused(true); setPauseSettings(false); setPauseHotas(false); gameRef.current?.setPaused(true); }}
+              onClick={() => { setPaused(true); setPauseTab("game"); gameRef.current?.setPaused(true); }}
               className="plate-sm pointer-events-auto bg-black/70 px-2.5 py-1.5 text-base text-white backdrop-blur-sm"
             >
               ⏸
@@ -3619,6 +3790,7 @@ export function App() {
                           }, 350);
                         }
                       }}
+                      style={{ flexGrow: id === "settings" ? 1.45 : id === "garage" ? 1.15 : id === "log" ? 0.65 : id === "play" ? 0.8 : 1 }}
                       className={`font-cond min-w-0 flex-1 truncate px-1 py-2 text-[clamp(0.68rem,3vw,1.05rem)] font-extrabold tracking-wide whitespace-nowrap ${
                         menuTab === id
                           ? "bg-[#ff6200] text-white"
@@ -4378,6 +4550,27 @@ export function App() {
                         >
                           ▶ TEST VOICE
                         </button>
+                      </div>
+                      <div className="mt-2 text-[12px] font-semibold text-[var(--dim)]">
+                        Voice style — tap to hear it
+                      </div>
+                      <div className="mt-1 flex flex-wrap gap-1.5" role="group" aria-label="Brendon's voice style">
+                        {VOICE_OPTIONS.map((o) => (
+                          <button
+                            key={o.id}
+                            type="button"
+                            aria-pressed={voiceStyle === o.id}
+                            aria-label={`Brendon voice: ${o.label} — ${o.blurb}`}
+                            onClick={() => changeVoiceStyle(o.id)}
+                            className={`plate-sm px-2.5 py-1.5 text-[12px] font-bold ${
+                              voiceStyle === o.id
+                                ? "bg-[#ff6200] text-white"
+                                : "bg-white/10 text-white/80"
+                            }`}
+                          >
+                            {o.label}
+                          </button>
+                        ))}
                       </div>
                       <span role="status" className="mt-1 block text-[12px] font-semibold text-emerald-300">
                         {voiceStatus}

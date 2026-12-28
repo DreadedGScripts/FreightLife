@@ -369,6 +369,47 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
     g.add(pedal);
   }
 
+  // ---- finishing details: wipers, cab marker lights, tow hooks,
+  // quarter fenders, air bags + driveshaft, plate, reflective tape
+  for (const sx of [-1, 1]) {
+    const wiper = box(0.035, 0.62, 0.02, dark, sx * 0.52, 2.62, -1.16);
+    wiper.rotation.z = sx * 0.5;
+    g.add(wiper);
+    g.add(box(0.16, 0.1, 0.22, MAT.darkSteel, sx * 0.72, 0.42, -4.62));
+    const qf = box(0.72, 0.08, 1.15, white, sx * 0.98, 1.06, 4.05);
+    qf.rotation.x = 0.18;
+    g.add(qf);
+    for (const az of [1.7, 3.0]) {
+      g.add(cyl(0.17, 0.2, 0.34, MAT.rubber, sx * 0.72, 0.72, az, 14));
+    }
+    g.add(box(0.5, 0.09, 0.03, MAT.redLamp, sx * 0.85, 0.62, -4.66));
+  }
+  for (const mx of [-0.8, -0.4, 0, 0.4, 0.8]) {
+    g.add(ball(0.04, MAT.amberBeacon, mx, 3.5, -1.14));
+  }
+  const shaft = cyl(0.055, 0.055, 3.4, MAT.darkSteel, 0, 0.62, 0.9, 10);
+  shaft.rotation.x = Math.PI / 2;
+  g.add(shaft);
+  g.add(ball(0.24, MAT.darkSteel, 0, 0.55, 2.35, 1, 0.9, 1.15));
+  for (const cz of [-1.6, 0.2, 1.9]) {
+    g.add(box(0.95, 0.12, 0.16, dark, 0, 0.92, cz));
+  }
+  const frontPlate = new THREE.Mesh(
+    new THREE.PlaneGeometry(0.5, 0.16),
+    new THREE.MeshStandardMaterial({
+      map: canvasTex(256, 84, (gc, w, h) => {
+        gc.fillStyle = "#f2f0ea"; gc.fillRect(0, 0, w, h);
+        gc.fillStyle = "#23262b";
+        gc.font = "900 46px Arial"; gc.textAlign = "center";
+        gc.fillText("MI · JXN-114", w / 2, 58);
+      }),
+      roughness: 0.6,
+    }),
+  );
+  frontPlate.position.set(0, 0.62, -4.66);
+  frontPlate.rotation.y = Math.PI;
+  g.add(frontPlate);
+
   const tag = nameSprite(label, "#ffd27f");
   tag.position.y = 4.15;
   g.add(tag);
@@ -396,6 +437,12 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
 export interface YardTrailer {
   id: number;
   num: string;
+  /** 28' pup vs 53' long van (David: mix in the yard — pups react
+   *  quicker backing, longs swing wide; both take real skill). */
+  pup: boolean;
+  halfLen: number;
+  kingpin: number; // kingpin distance ahead of centre
+  axle: number; // axle centre behind centre
   group: THREE.Group;
   x: number;
   z: number;
@@ -411,10 +458,18 @@ export interface YardTrailer {
 }
 
 let vanSideMat: THREE.MeshStandardMaterial | null = null;
-export function buildYardTrailer(id: number, num: string): YardTrailer {
+let pupSideMat: THREE.MeshStandardMaterial | null = null;
+export function buildYardTrailer(
+  id: number, num: string, pup = false,
+): YardTrailer {
+  const hl = pup ? 4.27 : VAN.halfLen; // 28' pup / 53' long
+  const kp = pup ? 3.55 : VAN.kingpin;
+  const axle = pup ? 2.85 : VAN.axle;
+  const gearZ = pup ? -3.0 : -6.2;
   const g = new THREE.Group();
-  if (!vanSideMat) {
-    vanSideMat = new THREE.MeshStandardMaterial({
+  const sideMat = () => pup ? pupSideMat : vanSideMat;
+  if (!sideMat()) {
+    const made = new THREE.MeshStandardMaterial({
       map: canvasTex(1024, 190, (gc, w, h) => {
         gc.fillStyle = "#eceae6";
         gc.fillRect(0, 0, w, h);
@@ -456,7 +511,7 @@ export function buildYardTrailer(id: number, num: string): YardTrailer {
         gc.fillRect(50, 128, w - 100, 10);
         gc.fillStyle = "#555a61";
         gc.font = "700 30px Arial";
-        gc.fillText("53' DRY VAN · AIR RIDE", w / 2, 172);
+        gc.fillText(pup ? "28' PUP · AIR RIDE" : "53' DRY VAN · AIR RIDE", w / 2, 172);
         for (let px = 0; px < w; px += 64) {
           gc.fillStyle = (px / 64) % 2 ? "#c0272d" : "#f2f0ea";
           gc.fillRect(px, h - 14, 64, 9);
@@ -464,59 +519,60 @@ export function buildYardTrailer(id: number, num: string): YardTrailer {
       }),
       roughness: 0.55, metalness: 0.25,
     });
+    if (pup) pupSideMat = made; else vanSideMat = made;
   }
   const bodyMat = mat(0xeceae6, 0.55, 0.2);
   // 53' dry van: body, roof, side livery, rear doors, tandems, gear
-  g.add(rbox(2.6, 2.9, VAN.halfLen * 2, bodyMat, 0, 2.72, 0, 0.04));
-  g.add(box(2.66, 0.12, VAN.halfLen * 2 + 0.06, MAT.steel, 0, 4.2, 0));
+  g.add(rbox(2.6, 2.9, hl * 2, bodyMat, 0, 2.72, 0, 0.04));
+  g.add(box(2.66, 0.12, hl * 2 + 0.06, MAT.steel, 0, 4.2, 0));
   for (const s of [-1, 1]) {
     const side = new THREE.Mesh(
-      new THREE.PlaneGeometry(VAN.halfLen * 2 - 0.4, 2.7), vanSideMat,
+      new THREE.PlaneGeometry(hl * 2 - 0.4, 2.7), sideMat() as THREE.MeshStandardMaterial,
     );
     side.position.set(s * 1.315, 2.72, 0);
     side.rotation.y = s * Math.PI / 2;
     g.add(side);
     // aero skirt + reflective tape
-    g.add(box(0.04, 0.62, 6.5, mat(0xd8d5cd, 0.7), s * 1.24, 0.78, 0.6));
-    g.add(box(0.03, 0.09, VAN.halfLen * 2 - 0.6, MAT.redLamp, s * 1.32, 1.42, 0));
+    g.add(box(0.04, 0.62, pup ? 3.2 : 6.5, mat(0xd8d5cd, 0.7), s * 1.24, 0.78, pup ? 0.2 : 0.6));
+    g.add(box(0.03, 0.09, hl * 2 - 0.6, MAT.redLamp, s * 1.32, 1.42, 0));
     // side marker lamps + white conspicuity segments
     for (const [mz, lamp] of [
-      [-7.2, MAT.amberBeacon], [-2.5, MAT.amberBeacon],
-      [2.5, MAT.amberBeacon], [7.4, MAT.redLamp],
+      [-hl + 0.9, MAT.amberBeacon], [-hl * 0.3, MAT.amberBeacon],
+      [hl * 0.3, MAT.amberBeacon], [hl - 0.7, MAT.redLamp],
     ] as const) {
       g.add(box(0.03, 0.07, 0.18, lamp, s * 1.33, 1.62, mz));
     }
-    for (const mz of [-4.8, 0, 4.9]) {
+    for (const mz of [-hl * 0.6, 0, hl * 0.6]) {
       g.add(box(0.025, 0.09, 0.9, MAT.whitePaint, s * 1.325, 1.42, mz));
     }
     // roof edge rail
-    g.add(box(0.06, 0.1, VAN.halfLen * 2, MAT.steel, s * 1.3, 4.12, 0));
+    g.add(box(0.06, 0.1, hl * 2, MAT.steel, s * 1.3, 4.12, 0));
   }
   // rear open (David: no swing-door panels on the sides — removed),
   // dark interior + floor lip
   const vanInner = new THREE.MeshStandardMaterial({
     color: 0x24262a, roughness: 0.95, side: THREE.DoubleSide,
   });
-  g.add(box(2.44, 2.78, 0.06, vanInner, 0, 2.72, VAN.halfLen - 0.04));
-  g.add(box(2.44, 0.09, 0.55, MAT.woodDark, 0, 1.3, VAN.halfLen - 0.2));
+  g.add(box(2.44, 2.78, 0.06, vanInner, 0, 2.72, hl - 0.04));
+  g.add(box(2.44, 0.09, 0.55, MAT.woodDark, 0, 1.3, hl - 0.2));
   for (const rz of [0.5, 1.5, 2.5]) {
     g.add(box(2.44, 0.07, 0.04, MAT.steel, 0, 1.55 + rz * 0.72,
-      VAN.halfLen - 0.01));
+      hl - 0.01));
   }
   for (const sx of [-1, 1]) {
     // rear light cluster in a black housing
-    g.add(box(0.4, 0.22, 0.06, MAT.blackPlastic, sx * 1.04, 1.5, VAN.halfLen + 0.07));
-    g.add(ball(0.065, MAT.redLamp, sx * 1.16, 1.5, VAN.halfLen + 0.11));
-    g.add(ball(0.052, MAT.amberBeacon, sx * 1.02, 1.5, VAN.halfLen + 0.11));
-    g.add(ball(0.045, MAT.headlamp, sx * 0.9, 1.5, VAN.halfLen + 0.11));
-    g.add(ball(0.04, MAT.redLamp, sx * 1.18, 4.05, VAN.halfLen + 0.05));
-    g.add(box(0.62, 0.66, 0.05, MAT.rubber, sx * 0.98, 0.44, 7.05)); // mudflaps
+    g.add(box(0.4, 0.22, 0.06, MAT.blackPlastic, sx * 1.04, 1.5, hl + 0.07));
+    g.add(ball(0.065, MAT.redLamp, sx * 1.16, 1.5, hl + 0.11));
+    g.add(ball(0.052, MAT.amberBeacon, sx * 1.02, 1.5, hl + 0.11));
+    g.add(ball(0.045, MAT.headlamp, sx * 0.9, 1.5, hl + 0.11));
+    g.add(ball(0.04, MAT.redLamp, sx * 1.18, 4.05, hl + 0.05));
+    g.add(box(0.62, 0.66, 0.05, MAT.rubber, sx * 0.98, 0.44, axle + 1.45)); // mudflaps
     // hinge hardware on the rear frame edges
     for (const hy of [1.9, 2.9, 3.8]) {
-      g.add(box(0.1, 0.24, 0.08, MAT.darkSteel, sx * 1.3, hy, VAN.halfLen + 0.02));
+      g.add(box(0.1, 0.24, 0.08, MAT.darkSteel, sx * 1.3, hy, hl + 0.02));
     }
   }
-  g.add(box(2.3, 0.18, 0.1, MAT.darkSteel, 0, 0.62, VAN.halfLen + 0.12)); // ICC bumper
+  g.add(box(2.3, 0.18, 0.1, MAT.darkSteel, 0, 0.62, hl + 0.12)); // ICC bumper
   // license plate + registration sticker
   const vanPlate = new THREE.Mesh(
     new THREE.PlaneGeometry(0.56, 0.18),
@@ -534,31 +590,31 @@ export function buildYardTrailer(id: number, num: string): YardTrailer {
       roughness: 0.6,
     }),
   );
-  vanPlate.position.set(-0.72, 0.95, VAN.halfLen + 0.1);
+  vanPlate.position.set(-0.72, 0.95, hl + 0.1);
   g.add(vanPlate);
   // landing gear (crank on the right side): static outer housing,
   // telescoping inner leg + foot named so they crank up/down
   const gearParts: THREE.Mesh[] = [];
   for (const sx of [-1, 1]) {
-    g.add(box(0.21, 0.9, 0.21, MAT.darkSteel, sx * 1.0, 0.95, -6.2));
-    g.add(box(0.26, 0.14, 0.26, MAT.steel, sx * 1.0, 1.42, -6.2));
-    const gear = box(0.13, 1.1, 0.13, MAT.steel, sx * 1.0, 0.55, -6.2);
+    g.add(box(0.21, 0.9, 0.21, MAT.darkSteel, sx * 1.0, 0.95, gearZ));
+    g.add(box(0.26, 0.14, 0.26, MAT.steel, sx * 1.0, 1.42, gearZ));
+    const gear = box(0.13, 1.1, 0.13, MAT.steel, sx * 1.0, 0.55, gearZ);
     gear.name = sx < 0 ? "gearL" : "gearR";
     gearParts.push(gear);
     g.add(gear);
-    const foot = box(0.4, 0.07, 0.4, MAT.darkSteel, sx * 1.0, 0.035, -6.2);
+    const foot = box(0.4, 0.07, 0.4, MAT.darkSteel, sx * 1.0, 0.035, gearZ);
     foot.name = sx < 0 ? "gearFootL" : "gearFootR";
     gearParts.push(foot);
     g.add(foot);
-    const brace = box(0.07, 0.85, 0.07, MAT.steel, sx * 0.68, 0.85, -6.2);
+    const brace = box(0.07, 0.85, 0.07, MAT.steel, sx * 0.68, 0.85, gearZ);
     brace.rotation.z = sx * 0.5;
     g.add(brace);
   }
-  const crossShaft = cyl(0.03, 0.03, 2.0, MAT.steel, 0, 1.12, -6.2, 10);
+  const crossShaft = cyl(0.03, 0.03, 2.0, MAT.steel, 0, 1.12, gearZ, 10);
   crossShaft.rotation.z = Math.PI / 2;
   g.add(crossShaft);
   const crank = new THREE.Mesh(new THREE.TorusGeometry(0.17, 0.022, 8, 20), MAT.darkSteel);
-  crank.position.set(1.32, 0.95, -6.2);
+  crank.position.set(1.32, 0.95, gearZ);
   crank.rotation.y = Math.PI / 2;
   crank.name = "gearCrank";
   gearParts.push(crank);
@@ -566,7 +622,7 @@ export function buildYardTrailer(id: number, num: string): YardTrailer {
   // tandem axles + wheels + chocks. Wheels stay unmerged with live
   // references so they actually roll when the van is pulled/backed.
   const wheels: THREE.Group[] = [];
-  for (const wz of [5.0, 6.3]) {
+  for (const wz of pup ? [axle] : [axle - 0.65, axle + 0.65]) {
     const axle = cyl(0.07, 0.07, 2.0, MAT.darkSteel, 0, 0.51, wz, 10);
     axle.rotation.z = Math.PI / 2;
     g.add(axle);
@@ -578,27 +634,27 @@ export function buildYardTrailer(id: number, num: string): YardTrailer {
     }
   }
   for (const sx of [-1, 1]) {
-    const chock = box(0.3, 0.22, 0.36, MAT.yellowPaint, sx * 0.98, 0.11, 7.0);
+    const chock = box(0.3, 0.22, 0.36, MAT.yellowPaint, sx * 0.98, 0.11, axle + 1.35);
     chock.name = sx < 0 ? "chockL" : "chockR";
     chock.rotation.x = -0.45;
     gearParts.push(chock);
     g.add(chock);
   }
   // kingpin plate + pin, glad hands + coiled lines on the nose
-  g.add(box(1.2, 0.07, 1.5, MAT.darkSteel, 0, 1.24, -VAN.kingpin));
-  g.add(cyl(0.045, 0.055, 0.24, MAT.chrome, 0, 1.1, -VAN.kingpin, 12));
-  g.add(ball(0.07, mat(0xc0272d, 0.5, 0.4), -0.35, 1.62, -VAN.halfLen - 0.04));
-  g.add(ball(0.07, mat(0x2456a6, 0.5, 0.4), 0.35, 1.62, -VAN.halfLen - 0.04));
+  g.add(box(1.2, 0.07, 1.5, MAT.darkSteel, 0, 1.24, -kp));
+  g.add(cyl(0.045, 0.055, 0.24, MAT.chrome, 0, 1.1, -kp, 12));
+  g.add(ball(0.07, mat(0xc0272d, 0.5, 0.4), -0.35, 1.62, -hl - 0.04));
+  g.add(ball(0.07, mat(0x2456a6, 0.5, 0.4), 0.35, 1.62, -hl - 0.04));
   for (const [hx, hc] of [[-0.35, 0xc0272d], [0.35, 0x2456a6], [0, 0x17181a]] as const) {
     const coil = new THREE.Mesh(
       new THREE.TorusGeometry(0.16, 0.028, 8, 20), mat(hc, 0.85),
     );
-    coil.position.set(hx, 1.34, -VAN.halfLen - 0.06);
+    coil.position.set(hx, 1.34, -hl - 0.06);
     g.add(coil);
   }
   // nose marker lights + unit number
   for (const sx of [-1.1, -0.55, 0, 0.55, 1.1]) {
-    g.add(ball(0.035, MAT.amberBeacon, sx, 4.02, -VAN.halfLen - 0.03));
+    g.add(ball(0.035, MAT.amberBeacon, sx, 4.02, -hl - 0.03));
   }
   // big unit number decals: both sides near the rear + rear doors,
   // readable from the cab when hunting a spot
@@ -614,12 +670,12 @@ export function buildYardTrailer(id: number, num: string): YardTrailer {
   });
   for (const sd of [-1, 1]) {
     const decal = new THREE.Mesh(new THREE.PlaneGeometry(4.2, 1.18), numMat);
-    decal.position.set(sd * 1.335, 3.62, 4.6);
+    decal.position.set(sd * 1.335, 3.62, hl - 3.5);
     decal.rotation.y = sd * Math.PI / 2;
     g.add(decal);
   }
   const rearNum = new THREE.Mesh(new THREE.PlaneGeometry(2.3, 0.65), numMat);
-  rearNum.position.set(0, 3.72, VAN.halfLen + 0.1);
+  rearNum.position.set(0, 3.72, hl + 0.1);
   g.add(rearNum);
   const tag = nameSprite(num, "#ffffff");
   tag.position.set(0, 4.75, 0);
@@ -627,10 +683,11 @@ export function buildYardTrailer(id: number, num: string): YardTrailer {
   g.add(tag);
   mergeStaticMeshes(g, new Set<THREE.Object3D>(
     [...gearParts, ...wheels]));
-  g.add(contactShadow(3.6, VAN.halfLen * 2 + 1.2, 0.32));
+  g.add(contactShadow(3.6, hl * 2 + 1.2, 0.32));
   g.position.y = RAMP.yardY;
   return {
-    id, num, group: g, x: 0, z: 0, heading: 0,
+    id, num, pup, halfLen: hl, kingpin: kp, axle,
+    group: g, x: 0, z: 0, heading: 0,
     coupled: false, tugTested: false, gearDown: true, gearT: 0,
     gladHands: false,
     chocked: true, wheels, spot: "yard",

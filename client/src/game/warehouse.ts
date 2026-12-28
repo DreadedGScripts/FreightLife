@@ -6,6 +6,7 @@ import {
   MAT, ball, box, buildHead, canvasTex, contactShadow, cyl, glowSprite,
   hash01, hose, isLowDetail, mat,
   mergeStaticMeshes, rbox, rodBetween, rr, rnd, pick, signTexture,
+  vestShell,
   woodMaterial, type CharacterLook,
 } from "./builders";
 
@@ -1135,15 +1136,80 @@ export function buildWarehouse(): WarehouseRig {
     group.add(cone);
     puddle(group, lx + 1.5, RAMP.yardY + 0.045, lz + 2, 2.6, 1.4, 0x35404e);
   }
-  // high windows south
+  // Clerestory windows all the way round the WHOLE building
+  // (David: full building with windows, parts were missing) —
+  // framed panes with mullions on both long walls and both end
+  // walls, inside and out, at the same rhythm. The old set only
+  // covered the south wall and a stub of the north-east.
   const winMat = new THREE.MeshStandardMaterial({
     color: 0x2c3e50, emissive: 0x8fb6d9, emissiveIntensity: 0.55, roughness: 0.2, metalness: 0.4,
   });
+  const winFrame = MAT.darkSteel;
+  const windowUnit = (
+    x: number, z: number, rotY: number,
+  ) => {
+    const u = new THREE.Group();
+    u.position.set(x, 7.2, z);
+    u.rotation.y = rotY;
+    const pane = box(5.4, 1.6, 0.06, winMat, 0, 0, 0);
+    pane.castShadow = false;
+    u.add(pane);
+    // frame + mullions, both faces read finished
+    for (const fy of [-0.83, 0.83]) {
+      u.add(box(5.56, 0.09, 0.12, winFrame, 0, fy, 0));
+    }
+    for (const fx of [-2.74, 2.74]) {
+      u.add(box(0.09, 1.74, 0.12, winFrame, fx, 0, 0));
+    }
+    for (const fx of [-1.8, -0.9, 0, 0.9, 1.8]) {
+      u.add(box(0.055, 1.6, 0.1, winFrame, fx, 0, 0));
+    }
+    u.add(box(5.4, 0.055, 0.1, winFrame, 0, 0, 0));
+    group.add(u);
+  };
   for (let i = 0; i < 13; i++) {
-    group.add(box(5.4, 1.6, 0.06, winMat, -37.8 + i * 8.4, 7.2, HALL.south - 0.18));
+    const x = -37.8 + i * 8.4;
+    windowUnit(x, HALL.south - 0.18, 0);
+    windowUnit(x, HALL.north + 0.18, 0);
   }
-  for (let i = 0; i < 4; i++) {
-    group.add(box(5.4, 1.6, 0.06, winMat, 46 + i * 8.4, 7.2, HALL.north + 0.18));
+  for (let i = 0; i < 6; i++) {
+    const z = -21 + i * 8.4;
+    windowUnit(BUILDING.east - 0.18, z, Math.PI / 2);
+    if (z < 2 || z > 16) windowUnit(-HALL.halfW + 0.18, z, Math.PI / 2);
+  }
+  // personnel doors + canopies on the long walls (east stretch
+  // had none — blank wall where people would come and go)
+  for (const [dx, dz, rotY] of [
+    [52, HALL.north + 0.2, 0], [64, HALL.south - 0.2, Math.PI],
+    [-34, HALL.north + 0.2, 0],
+  ] as const) {
+    const d = new THREE.Group();
+    d.position.set(dx, 0, dz);
+    d.rotation.y = rotY;
+    d.add(rbox(1.05, 2.2, 0.09, mat(0x37424e, 0.55, 0.4), 0, 1.1, 0, 0.02));
+    d.add(box(0.34, 0.5, 0.03, winMat, 0, 1.62, -0.055));
+    d.add(ball(0.035, MAT.chrome, 0.4, 1.05, -0.08));
+    d.add(box(1.7, 0.07, 0.85, MAT.darkSteel, 0, 2.42, -0.42));
+    const exit = sign(["EXIT"], "#c0272d", "#ffffff", 0.62, 0.3);
+    exit.position.set(0, 2.72, -0.1);
+    exit.rotation.y = Math.PI;
+    d.add(exit);
+    group.add(d);
+  }
+  // corner trim + downspouts so the shell reads finished outside
+  for (const [cx, cz] of [
+    [-42, -26], [-42, 26], [70, -26], [70, 26],
+  ] as const) {
+    group.add(box(0.34, HALL.height, 0.34, MAT.darkSteel,
+      cx, HALL.height / 2, cz));
+  }
+  for (const dx of [-30, -6, 18, 42, 66]) {
+    for (const dz of [HALL.north - 0.32, HALL.south + 0.32]) {
+      group.add(cyl(0.07, 0.07, HALL.height, MAT.steel,
+        dx, HALL.height / 2, dz, 10));
+      group.add(cyl(0.07, 0.07, 0.7, MAT.steel,
+        dx, 0.35, dz + (dz < 0 ? -0.3 : 0.3), 10));
+    }
   }
 
   // Wall girts + pilasters so the corrugated walls read as structure.
@@ -2064,6 +2130,11 @@ export function buildWarehouse(): WarehouseRig {
     animated.add(d.deckBoard);
     animated.add(d.chocks);
     animated.add(d.lockLight);
+    // trailer shell / chain / roll-up shutter toggle and move —
+    // merging them baked them always-visible and froze the shutter
+    animated.add(d.trailerGroup);
+    animated.add(d.chainGroup);
+    animated.add(d.shutter);
   }
   mergeStaticMeshes(group, animated, false, 24);
 
@@ -2139,11 +2210,15 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     // vest: hood lump, kangaroo pocket, drawstrings, frayed hem
     const hoodieMat = opts.supreme ? shirtMat : mat(0x4a4238, 0.98);
     torsoIn.add(ball(0.17, hoodieMat, 0, 1.42, 0.16, 1.15, 0.8, 0.75));
-    torsoIn.add(rbox(torsoW * 0.72, 0.2, 0.05, hoodieMat, 0, 0.94, -torsoD / 2 - 0.02, 0.02));
+    // kangaroo pocket + drawstrings are SHIRT layer: the vest goes
+    // over them (David), so they sit on the shirt surface, under
+    // the vest shell — only the hood lump and hem below the vest
+    // hem stay visible
+    torsoIn.add(rbox(torsoW * 0.72, 0.2, 0.05, hoodieMat, 0, 0.94, -torsoD / 2 + 0.012, 0.02));
     for (const s of [-1, 1]) {
       torsoIn.add(rodBetween(
-        new THREE.Vector3(s * 0.06, 1.4, -torsoD / 2 - 0.03),
-        new THREE.Vector3(s * 0.09, 1.16, -torsoD / 2 - 0.06),
+        new THREE.Vector3(s * 0.06, 1.4, -torsoD / 2 - 0.008),
+        new THREE.Vector3(s * 0.09, 1.16, -torsoD / 2 - 0.012),
         0.011, mat(0xc9c2b4, 0.95),
       ));
     }
@@ -2155,7 +2230,6 @@ export function buildPerson(opts: PersonOptions): PersonRig {
   // as the belly, a hair larger, so it wraps the curve instead of
   // floating a flat panel out in front of the whole torso.
   const vestFrontZ = -torsoD / 2 - 0.014;
-  const vestBackZ = torsoD / 2 + 0.03;
   if (heavy) {
     torsoIn.add(ball(0.262, vestMat, 0, 0.98, -0.14, 1.22, 1.08, 0.88));
   }
@@ -2170,81 +2244,42 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     torsoIn.add(rbox(torsoW * 0.86, 0.22, torsoD * 0.96, vestMat,
       0, 0.92, 0, 0.07));
   }
-  for (const s of [-1, 1]) {
-    torsoIn.add(rbox(torsoW * 0.47, 0.62, 0.035, vestMat,
-      s * torsoW * 0.255, 1.14, vestFrontZ, 0.015));
-    torsoIn.add(rbox(0.035, 0.6, torsoD * 0.98, vestMat,
-      s * (torsoW / 2 + 0.012), 1.14, 0.008, 0.012));
-    // pocket sits on the belly curve for heavy builds, flat otherwise
-    const pocket = box(torsoW * 0.3, 0.12, 0.02, vestMat,
-      s * torsoW * 0.26, 1.02, heavy ? -0.352 : vestFrontZ - 0.024);
-    if (heavy) pocket.rotation.x = -0.14;
-    torsoIn.add(pocket);
-    if (opts.worn) {
+  // fitted vest shell following this character's torso (David:
+  // not square) — belly/chest shells above form the front where
+  // the build needs it, the lathed shell wraps everything else
+  const vest = vestShell(torsoW, torsoD, 0.62, vestMat);
+  vest.position.set(0, 1.14, 0.008);
+  torsoIn.add(vest);
+  if (opts.worn) {
+    for (const s of [-1, 1]) {
       torsoIn.add(box(torsoW * 0.24, 0.14, 0.012, mat(0x6e5638, 0.98),
-        s * torsoW * 0.3, 1.28, vestFrontZ - 0.026));
+        s * torsoW * 0.3, 1.28, vestFrontZ - 0.008));
     }
   }
-  torsoIn.add(rbox(torsoW * 0.97, 0.62, 0.035, vestMat, 0, 1.14, vestBackZ, 0.015));
   if (heavy || opts.female) {
-    // reflective bands as elliptical rings following the body at
-    // that height: around the belly low, around the chest high
-    const bandRows: Array<[number, number, number, number]> = heavy
-      ? [[0.98, 0.322, 0.233, -0.14], [1.28, 0.33, 0.225, 0.005]]
-      // formed around the chest shell + waist panel
-      : [[0.98, 0.252, 0.185, -0.01], [1.28, 0.262, 0.2, -0.055]];
-    for (const [y, rx, rz, cz] of bandRows) {
-      const band = new THREE.Mesh(
-        new THREE.CylinderGeometry(1, 1, 0.055, 36, 1, true), MAT.chrome);
-      band.position.set(0, y, cz);
-      band.scale.set(rx, 1, rz);
-      band.receiveShadow = true;
-      torsoIn.add(band);
-    }
-    // zipper follows the front profile down over the belly
-    const zipPts: THREE.Vector3[] = [];
-    for (const y of [1.44, 1.32, 1.22, 1.12, 1.02, 0.92, 0.84]) {
-      // front profile: belly ellipsoid (heavy) or chest shell
-      // (female, centre 1.24) over the waist panel
-      const cy = heavy ? 0.98 : 1.24;
-      const ry = heavy ? 0.283 : 0.172;
-      const cz0 = heavy ? -0.14 : -0.1;
-      const rz0 = heavy ? 0.231 : 0.145;
-      const dy = (y - cy) / ry;
-      const z = Math.abs(dy) >= 0.95
-        ? vestFrontZ - 0.026
-        : cz0 - rz0 * Math.sqrt(Math.max(0, 1 - dy * dy)) - 0.008;
-      zipPts.push(new THREE.Vector3(0, y, z));
-    }
-    for (let i = 0; i + 1 < zipPts.length; i++) {
-      const a = zipPts[i];
-      const b = zipPts[i + 1];
-      if (a && b) torsoIn.add(rodBetween(a, b, 0.013, MAT.darkSteel));
-    }
-  } else {
-    for (const y of [0.98, 1.28]) {
-      // reflective band as four strips hugging the vest outline
-      torsoIn.add(box(torsoW + 0.04, 0.055, 0.02, MAT.chrome,
-        0, y, -torsoD / 2 - 0.03));
-      torsoIn.add(box(torsoW + 0.04, 0.055, 0.02, MAT.chrome, 0, y, vestBackZ + 0.012));
-      for (const s of [-1, 1]) {
-        torsoIn.add(box(0.02, 0.055, torsoD + 0.06, MAT.chrome,
-          s * (torsoW / 2 + 0.02), y, 0.008));
-      }
-    }
-    torsoIn.add(box(0.025, 0.6, 0.02, MAT.darkSteel, 0, 1.14, vestFrontZ - 0.026));
+    // extra reflective ring around the belly/chest form itself
+    const [ry, rrx, rrz, rcz] = heavy
+      ? [0.98, 0.345, 0.245, -0.14] as const
+      : [1.24, 0.275, 0.212, -0.055] as const;
+    const band = new THREE.Mesh(
+      new THREE.CylinderGeometry(1, 1, 0.055, 36, 1, true), MAT.chrome);
+    band.position.set(0, ry, rcz);
+    band.scale.set(rrx, 1, rrz);
+    band.receiveShadow = true;
+    torsoIn.add(band);
   }
   if (opts.badge) {
-    torsoIn.add(rbox(0.09, 0.13, 0.015, MAT.whitePaint, torsoW * 0.28, 1.3, vestFrontZ - 0.03, 0.008));
-    torsoIn.add(box(0.07, 0.035, 0.008, MAT.purplePaint, torsoW * 0.28, 1.345, vestFrontZ - 0.04));
+    // badge clipped ON the vest, flush with the shell front
+    torsoIn.add(rbox(0.09, 0.13, 0.015, MAT.whitePaint, torsoW * 0.28, 1.3, vestFrontZ - 0.012, 0.008));
+    torsoIn.add(box(0.07, 0.035, 0.008, MAT.purplePaint, torsoW * 0.28, 1.345, vestFrontZ - 0.02));
     torsoIn.add(rodBetween(
-      new THREE.Vector3(0.05, 1.46, -torsoD / 2 - 0.02),
-      new THREE.Vector3(torsoW * 0.28, 1.38, -torsoD / 2 - 0.04),
+      new THREE.Vector3(0.05, 1.46, -torsoD / 2 - 0.03),
+      new THREE.Vector3(torsoW * 0.28, 1.38, -torsoD / 2 - 0.03),
       0.008, mat(0x17181a, 0.9),
     ));
   }
   if (opts.supreme) {
-    // Supreme box logo across the chest, over the vest
+    // Supreme box logo on the sweatshirt, UNDER the vest (David)
     const logoTex = canvasTex(256, 64, (g, w, h) => {
       g.fillStyle = "#c8102e";
       g.fillRect(0, 0, w, h);
@@ -2257,7 +2292,7 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     const logo = new THREE.Mesh(
       new THREE.PlaneGeometry(0.34, 0.085),
       new THREE.MeshStandardMaterial({ map: logoTex, roughness: 0.85 }));
-    logo.position.set(0, 1.3, -torsoD / 2 - 0.085);
+    logo.position.set(0, 1.3, -torsoD / 2 - 0.006);
     logo.rotation.y = Math.PI;
     torsoIn.add(logo);
   }
@@ -2279,11 +2314,11 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     for (const s of [-1, 1]) {
       torsoIn.add(rbox(0.1, 0.3, 0.18, packMat, s * 0.25, 1.08, torsoD / 2 + 0.14, 0.035));
       torsoIn.add(rodBetween(
-        new THREE.Vector3(s * torsoW * 0.32, 1.44, -torsoD / 2 - 0.03),
-        new THREE.Vector3(s * torsoW * 0.36, 0.92, -torsoD / 2 - 0.04),
+        new THREE.Vector3(s * torsoW * 0.32, 1.44, -torsoD / 2 - 0.04),
+        new THREE.Vector3(s * torsoW * 0.36, 0.92, -torsoD / 2 - 0.05),
         0.028, mat(0x2e3628, 0.98),
       ));
-      torsoIn.add(box(0.07, 0.09, 0.03, MAT.darkSteel, s * torsoW * 0.35, 1.12, -torsoD / 2 - 0.055));
+      torsoIn.add(box(0.07, 0.09, 0.03, MAT.darkSteel, s * torsoW * 0.35, 1.12, -torsoD / 2 - 0.042));
     }
     const mug = cyl(0.04, 0.035, 0.09, mat(0xb03a2e, 0.6, 0.3), 0.29, 0.86, torsoD / 2 + 0.17, 14);
     torsoIn.add(rodBetween(
@@ -2366,7 +2401,7 @@ export function buildPerson(opts: PersonOptions): PersonRig {
       new THREE.MeshStandardMaterial({ map: tatTex, roughness: 0.8 }),
       0.04, -0.5, -0.02, 14);
     armR.add(sleeve);
-    // CHILL SO HARD tee graphic over the vest
+    // CHILL SO HARD tee graphic on the shirt, UNDER the vest (David)
     const teeTex = canvasTex(256, 256, (g, w, h) => {
       g.fillStyle = "#2b2e33";
       g.fillRect(0, 0, w, h);
@@ -2390,7 +2425,7 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     const tee = new THREE.Mesh(
       new THREE.PlaneGeometry(0.36, 0.36),
       new THREE.MeshStandardMaterial({ map: teeTex, roughness: 0.92 }));
-    tee.position.set(0, 1.16, -torsoD / 2 - 0.085);
+    tee.position.set(0, 1.16, -torsoD / 2 - 0.006);
     tee.rotation.y = Math.PI;
     torsoIn.add(tee);
   }
@@ -3428,6 +3463,10 @@ function buildTerminalSite(group: THREE.Group, airSolids: AirSolid[]) {
   SITE.eastRowZ.forEach((cz, i) => {
     pupTrailer(group, SITE.eastRowX, cz, Math.PI / 2, 0xffffff, `P-24${10 + i}`, airSolids);
   });
+  // tight back-in at the north row: pups parked either side of the
+  // empty N6 spot, so spotting there means threading between them
+  pupTrailer(group, 27.5, SITE.northRowZ, Math.PI, 0xffffff, "P-2461", airSolids);
+  pupTrailer(group, 42.5, SITE.northRowZ, Math.PI, 0xffffff, "P-2462", airSolids);
   // two road tractors parked clear of every apron and door swing
   yardTractor(group, 96, 68, -Math.PI / 2, 0x37424e, airSolids);
   yardTractor(group, -80, -70, Math.PI / 2, 0xe9e7e2, airSolids);

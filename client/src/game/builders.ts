@@ -33,6 +33,10 @@ export function mergeStaticMeshes(
   }>();
   const visit = (o: THREE.Object3D) => {
     if (o !== root && exclude.has(o)) return;
+    // Hidden subtrees stay intact: merging them bakes their meshes
+    // into an always-visible root mesh (that is how skid highlight
+    // frames and PRO labels showed everywhere, all the time).
+    if (o !== root && !o.visible) return;
     // A mesh with children is a container (the wheel builders return a
     // placeholder mesh wrapping the real parts). Never merge/remove it:
     // removing it takes every unmerged child (hub, rim rings) with it —
@@ -548,10 +552,15 @@ export function headlightCone(
 ): THREE.Mesh {
   const geo = new THREE.ConeGeometry(radius, len, 20, 1, true);
   geo.translate(0, -len / 2, 0); // apex at origin, opens along -Y
+  // FrontSide only: DoubleSide stacked two additive layers and,
+  // from behind the lamps (operator view), the cone's inner walls
+  // washed the whole frame and flickered mega as the truck bounced
+  // (David). Single layer reads the same from outside; from behind
+  // the apex the inner walls cull away entirely.
   const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
     color: 0xffe2ae, transparent: true, opacity,
     blending: THREE.AdditiveBlending, depthWrite: false,
-    side: THREE.DoubleSide, fog: false,
+    side: THREE.FrontSide, fog: false,
   }));
   // -Y (beam axis) -> -Z with a slight downward tip
   m.rotation.x = Math.PI / 2 - 0.13;
@@ -1116,6 +1125,7 @@ export interface ForkliftRig {
   loadBackrest: THREE.Group;
   forkGroups: THREE.Group[]; // [left, right] — slide on carriage for spread
   cupCan: THREE.Group; // Bryant's Bud Light in the cupholder
+  headlightFx: THREE.Object3D[]; // beam cones + halos (hidden in operator view)
 }
 
 function wheel(r: number, width: number): THREE.Mesh {
@@ -1178,6 +1188,82 @@ function wheel(r: number, width: number): THREE.Mesh {
   return wrap;
 }
 
+
+/** Fitted hi-vis vest shell (David: vests were too square — they
+ *  need to fit each character properly). A lathed profile — hem,
+ *  waist, chest, shoulder slope — scaled to the wearer's torso
+ *  width/depth, so slim/normal/heavy all get a vest that follows
+ *  their body instead of four flat panels forming a box. Includes
+ *  reflective bands that hug the profile, a front zipper following
+ *  the curve, and angled chest pockets. Origin at vest centre. */
+export function vestShell(
+  torsoW: number, torsoD: number, height: number,
+  vestMat: THREE.Material,
+): THREE.Group {
+  const g = new THREE.Group();
+  // The vest rides OVER the shirt (David): every profile point,
+  // scaled, must clear the shirt torso box (halfW = torsoW/2,
+  // halfD = torsoD/2) on all four sides. The old waist point
+  // (0.92 x (half + 0.016)) was narrower than the shirt, so the
+  // shirt poked through the vest at the waist, front and sides.
+  const sx = torsoW / 2 + 0.032;
+  const sz = torsoD / 2 + 0.032;
+  const profile: Array<[number, number]> = [
+    [0.99, 0], [0.97, 0.14], [0.97, 0.38], [1.01, 0.66],
+    [1.03, 0.82], [0.96, 0.94], [0.68, 1.0],
+  ];
+  const pts = profile.map(([r, y]) =>
+    new THREE.Vector2(r, (y - 0.5) * height));
+  const shell = new THREE.Mesh(
+    new THREE.LatheGeometry(pts, 36), vestMat);
+  shell.scale.set(sx, 1, sz);
+  shell.castShadow = true;
+  shell.receiveShadow = true;
+  g.add(shell);
+  const radiusAt = (y01: number) => {
+    for (let i = 0; i + 1 < profile.length; i++) {
+      const a = profile[i]; const b = profile[i + 1];
+      if (a && b && y01 >= a[1] && y01 <= b[1]) {
+        const t = (y01 - a[1]) / Math.max(0.001, b[1] - a[1]);
+        return a[0] + (b[0] - a[0]) * t;
+      }
+    }
+    return 0.95;
+  };
+  // reflective bands hugging the profile
+  for (const y01 of [0.22, 0.68]) {
+    const r = radiusAt(y01) + 0.012;
+    const band = new THREE.Mesh(
+      new THREE.CylinderGeometry(r, r, 0.055, 36, 1, true),
+      MAT.chrome);
+    band.position.y = (y01 - 0.5) * height;
+    band.scale.set(sx, 1, sz);
+    band.receiveShadow = true;
+    g.add(band);
+  }
+  // zipper down the front curve (front = -Z)
+  const zipPts: THREE.Vector3[] = [];
+  for (const y01 of [0.98, 0.85, 0.7, 0.55, 0.4, 0.25, 0.1, 0.02]) {
+    zipPts.push(new THREE.Vector3(
+      0, (y01 - 0.5) * height,
+      -(radiusAt(y01) * sz + 0.006)));
+  }
+  for (let i = 0; i + 1 < zipPts.length; i++) {
+    const a = zipPts[i]; const b = zipPts[i + 1];
+    if (a && b) g.add(rodBetween(a, b, 0.011, MAT.darkSteel));
+  }
+  // chest pockets angled to the curve
+  for (const sd of [-1, 1]) {
+    const pocket = rbox(torsoW * 0.3, 0.12, 0.02, vestMat,
+      sd * torsoW * 0.24, height * 0.08,
+      -(sz * 0.94 + 0.008), 0.008);
+    pocket.rotation.y = -sd * 0.38;
+    pocket.rotation.x = 0.06;
+    g.add(pocket);
+  }
+  return g;
+}
+
 /**
  * Seated operator, origin at the seat cushion centre. Hands land on the
  * steering wheel, boots on the pedals — aligned to the truck's controls.
@@ -1204,20 +1290,12 @@ export function buildOperator(look: CharacterLook = NOAH_LOOK): THREE.Group {
     // not a bigger flat panel floating in front of the chest
     op.add(ball(0.252, vest, 0, 0.2, -0.13, 1.18, 1.05, 0.85));
   }
-  for (const s of [-1, 1]) {
-    const panel = rbox(torsoW * 0.46, 0.58, 0.035, vest,
-      s * torsoW * 0.26, 0.34, -torsoD / 2 - 0.012, 0.015);
-    panel.rotation.x = 0.07;
-    op.add(panel);
-    op.add(rbox(0.035, 0.56, torsoD * 0.92, vest,
-      s * (torsoW / 2 + 0.008), 0.34, 0.02, 0.012));
-    // chest pocket + pen (on the belly curve's top edge when heavy)
-    const pocket = box(torsoW * 0.3, 0.11, 0.02, vest,
-      s * torsoW * 0.26, 0.44, heavy ? -0.232 : -torsoD / 2 - 0.035);
-    if (heavy) pocket.rotation.x = -0.35;
-    op.add(pocket);
-  }
-  op.add(rbox(torsoW * 0.96, 0.58, 0.035, vest, 0, 0.34, torsoD / 2 + 0.03, 0.015));
+  // fitted vest shell following this build's torso (belly ball
+  // above still forms the lower front on heavy builds)
+  const opVest = vestShell(torsoW, torsoD, 0.6, vest);
+  opVest.position.set(0, 0.34, 0.01);
+  opVest.rotation.x = 0.05;
+  op.add(opVest);
   if (look.supreme) {
     const logoTex = canvasTex(256, 64, (g, w, h) => {
       g.fillStyle = "#c8102e";
@@ -1231,43 +1309,20 @@ export function buildOperator(look: CharacterLook = NOAH_LOOK): THREE.Group {
     const logo = new THREE.Mesh(
       new THREE.PlaneGeometry(0.34, 0.085),
       new THREE.MeshStandardMaterial({ map: logoTex, roughness: 0.85 }));
-    logo.position.set(0, 0.5, -torsoD / 2 - 0.045);
+    // shirt graphic UNDER the vest (David: vest above the shirt) —
+    // it peeks only where the vest neckline opens, never over it
+    logo.position.set(0, 0.5, -torsoD / 2 - 0.006);
     logo.rotation.y = Math.PI;
     op.add(logo);
   }
   if (heavy) {
-    // reflective bands as elliptical rings: belly low, chest high
-    for (const [y, rx, rz, cz] of [
-      [0.18, 0.298, 0.215, -0.13],
-      [0.46, 0.32, 0.215, -0.01],
-    ] as const) {
-      const band = new THREE.Mesh(
-        new THREE.CylinderGeometry(1, 1, 0.055, 36, 1, true), MAT.chrome);
-      band.position.set(0, y, cz);
-      band.scale.set(rx, 1, rz);
-      band.receiveShadow = true;
-      op.add(band);
-    }
-    // zipper follows the front profile down over the belly
-    const zipPts: THREE.Vector3[] = [];
-    for (const y of [0.6, 0.52, 0.44, 0.36, 0.28, 0.2, 0.12, 0.05]) {
-      const dy = (y - 0.2) / 0.265;
-      const z = dy >= 0.95
-        ? -torsoD / 2 - 0.035
-        : -0.13 - 0.214 * Math.sqrt(Math.max(0, 1 - dy * dy)) - 0.008;
-      zipPts.push(new THREE.Vector3(0, y, z));
-    }
-    for (let i = 0; i + 1 < zipPts.length; i++) {
-      const a = zipPts[i];
-      const b = zipPts[i + 1];
-      if (a && b) op.add(rodBetween(a, b, 0.013, MAT.darkSteel));
-    }
-  } else {
-    // reflective bands wrapping the vest, zipper line
-    for (const y of [0.18, 0.46]) {
-      op.add(box(torsoW + 0.045, 0.055, torsoD + 0.075, MAT.chrome, 0, y, 0.02));
-    }
-    op.add(box(0.025, 0.56, 0.02, MAT.darkSteel, 0, 0.34, -torsoD / 2 - 0.035));
+    // extra reflective ring around the belly itself, low
+    const band = new THREE.Mesh(
+      new THREE.CylinderGeometry(1, 1, 0.055, 36, 1, true), MAT.chrome);
+    band.position.set(0, 0.18, -0.13);
+    band.scale.set(0.332, 1, 0.228);
+    band.receiveShadow = true;
+    op.add(band);
   }
   // hips on the cushion
   op.add(rbox(torsoW * 0.92, 0.24, torsoD * 0.95, pants, 0, 0.02, 0.03, 0.08));
@@ -1846,13 +1901,16 @@ export function buildForklift(
   // work-light beams from the guard-post lamps + a soft contact
   // shadow under the truck (added after merging so they stay
   // transparent and unmerged)
+  const headlightFx: THREE.Object3D[] = [];
   for (const s of [-1, 1]) {
     const beam = headlightCone(3.4, 0.6, 0.032);
     beam.position.set(s * 0.4, 2.06, -0.75);
     group.add(beam);
-    const halo = glowSprite(0.55, 0xffe2ae, 0.55);
+    headlightFx.push(beam);
+    const halo = glowSprite(0.42, 0xffe2ae, 0.4);
     halo.position.set(s * 0.4, 2.06, -0.78);
     group.add(halo);
+    headlightFx.push(halo);
   }
   const truckShadow = contactShadow(2.1, 3.6, 0.36);
   truckShadow.position.z = 0.15;
@@ -1861,6 +1919,7 @@ export function buildForklift(
   return {
     group, mast, carriage, frontWheels, rearWheels,
     steerWheel, beacon, beaconLight, operator, loadBackrest, forkGroups, cupCan,
+    headlightFx,
   };
 }
 
@@ -3642,12 +3701,16 @@ export function buildPallet(): THREE.Group {
 
 const cardboardCache: THREE.CanvasTexture[] = [];
 const cardboardTex = () => {
-  if (cardboardCache.length < 4) {
-    cardboardCache.push(makeCardboardTex());
+  if (cardboardCache.length < 6) {
+    cardboardCache.push(makeCardboardTex(cardboardCache.length));
   }
   return pick(cardboardCache);
 };
-const makeCardboardTex = () =>
+// variant 0-1: full shipping label + stamp; 2-3: stamp only;
+// 4-5: plain taped carton — a skid of identical labelled faces
+// read as duplicates (David); real freight mixes labelled and
+// plain cartons, and the PRO placard is the one label per side
+const makeCardboardTex = (variant: number) =>
   canvasTex(256, 256, (g, w, h) => {
     g.fillStyle = pick(["#b98a5a", "#a87c4f", "#c39a68", "#9c7448"]);
     g.fillRect(0, 0, w, h);
@@ -3658,17 +3721,22 @@ const makeCardboardTex = () =>
     g.strokeStyle = "rgba(60,40,20,0.55)";
     g.lineWidth = 5;
     g.strokeRect(3, 3, w - 6, h - 6);
-    // shipping label
-    g.fillStyle = "#f5f3ec";
-    g.fillRect(26, 150, 92, 72);
-    g.fillStyle = "#222";
-    for (let i = 0; i < 12; i++) g.fillRect(34 + i * 6.4, 192, rnd() > 0.5 ? 3.4 : 1.8, 22);
-    g.font = "800 17px Arial";
-    g.fillText("FREIGHT", 34, 172);
-    g.fillStyle = "#c0392b";
-    g.font = "900 30px Arial";
-    g.fillText("↑↑", 196, 52);
+    if (variant < 2) {
+      // shipping label (only some cartons carry one)
+      g.fillStyle = "#f5f3ec";
+      g.fillRect(26, 150, 92, 72);
+      g.fillStyle = "#222";
+      for (let i = 0; i < 12; i++) g.fillRect(34 + i * 6.4, 192, rnd() > 0.5 ? 3.4 : 1.8, 22);
+      g.font = "800 17px Arial";
+      g.fillText("FREIGHT", 34, 172);
+    }
+    if (variant < 4) {
+      g.fillStyle = "#c0392b";
+      g.font = "900 30px Arial";
+      g.fillText("↑↑", 196, 52);
+    }
     // handling stamps + scuffs: every carton has been somewhere
+    if (variant < 4) {
     g.save();
     g.translate(178, 196);
     g.rotate(-0.14);
@@ -3680,6 +3748,7 @@ const makeCardboardTex = () =>
     g.textAlign = "center";
     g.fillText(pick(["FRAGILE", "THIS SIDE UP", "DO NOT STACK", "HEAVY"]), 0, 8);
     g.restore();
+    }
     g.fillStyle = "rgba(52,38,22,0.75)";
     g.font = "800 19px Arial";
     g.textAlign = "left";
@@ -3696,8 +3765,10 @@ const makeCardboardTex = () =>
     g.fillRect(0, h - 60, 60, 60);
   });
 
+let placardSeq = 0;
 export function buildFreight(kind: FreightKind, height: number): THREE.Group {
   const g = new THREE.Group();
+  let longLen = 0; // long loads: actual length, for end placards
   if (kind !== "long") g.add(buildPallet()); // long loads: own side-entry skid
   const top = 0.15;
   const loadH = Math.max(0.45, height - top);
@@ -3815,17 +3886,6 @@ export function buildFreight(kind: FreightKind, height: number): THREE.Group {
     }
     // banding strap around all four drums
     g.add(box(1.0, 0.05, 1.0, mat(0x23262b, 0.6), 0, top + loadH * 0.42, 0));
-    const placard = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.3, 0.3),
-      new THREE.MeshStandardMaterial({
-        map: signTexture(["FLAMMABLE", "3"], "#c0272d", "#ffffff"),
-        roughness: 0.7,
-      }),
-    );
-    placard.position.set(0.245, top + loadH * 0.55, -0.492);
-    placard.rotation.y = Math.PI;
-    placard.rotation.z = Math.PI / 4;
-    g.add(placard);
   } else if (kind === "crate") {
     const crateMat = new THREE.MeshStandardMaterial({
       map: canvasTex(256, 256, (gg, w, h) => {
@@ -4023,6 +4083,7 @@ export function buildFreight(kind: FreightKind, height: number): THREE.Group {
     // pipe/lumber. Length capped so it fits across a trailer.
     const variant = pick(["pipes", "lumber", "crate"] as const);
     const len = rr(2.6, 2.95);
+    longLen = len;
     const skidWood = woodMaterial(0xbfae96);
     const deckWood = woodMaterial(0xd8c2a4);
     // long skid: bottom runners + blocks + deck boards, channels
@@ -4112,13 +4173,15 @@ export function buildFreight(kind: FreightKind, height: number): THREE.Group {
     for (const bx of [-len / 3, len / 3]) {
       g.add(box(0.05, loadH * 0.95, 0.68, MAT.darkSteel, bx, top + loadH * 0.45, 0));
     }
-    for (const ex of [-len / 2 - 0.02, len / 2 + 0.02]) {
+    for (const ex of [-len / 2 - 0.07, len / 2 + 0.07]) {
       const flag = box(0.015, 0.2, 0.3,
         new THREE.MeshStandardMaterial({
-          color: 0xc0272d, roughness: 0.8,
-          emissive: 0x5a0d10, emissiveIntensity: 0.5,
+          color: 0xd92b32, roughness: 0.8,
+          emissive: 0x8a1218, emissiveIntensity: 0.85,
         }), ex, top + loadH * 0.55, 0);
       g.add(flag);
+      g.add(box(0.017, 0.05, 0.3, MAT.whitePaint,
+        ex, top + loadH * 0.55, 0));
     }
   } else {
     // totes
@@ -4150,42 +4213,86 @@ export function buildFreight(kind: FreightKind, height: number): THREE.Group {
           roughness: 0.7,
         }),
       );
-      tLabel.position.set(0, top + lh * (l + 0.48), -0.468);
+      tLabel.position.set(-0.3, top + lh * (l + 0.48), -0.468);
       tLabel.rotation.y = Math.PI;
       g.add(tLabel);
     }
   }
-  // PRO label (appears after scanning; toggled by engine)
-  const label = new THREE.Mesh(
-    new THREE.PlaneGeometry(0.34, 0.24),
-    new THREE.MeshStandardMaterial({
-      map: canvasTex(256, 180, (gg, w, h) => {
-        gg.fillStyle = "#ffffff";
-        gg.fillRect(0, 0, w, h);
-        gg.fillStyle = "#4d148c";
-        gg.fillRect(0, 0, w, 44);
-        gg.fillStyle = "#fff";
-        gg.font = "900 30px Arial";
-        gg.fillText("FREIGHTLINE", 12, 33);
-        gg.fillStyle = "#111";
-        for (let i = 0; i < 26; i++) gg.fillRect(14 + i * 8.6, 96, rnd() > 0.5 ? 4.6 : 2.2, 62);
-        gg.font = "700 24px Arial";
-        gg.fillText("PRO 884-2210-7", 14, 82);
-      }),
-      roughness: 0.7,
+  // PRO placards on ALL FOUR sides (David), exactly one per side,
+  // visible from the moment the skid exists — real freight arrives
+  // labelled; scanning reads the placard, it doesn't create it.
+  // Every skid gets its OWN PRO number + barcode (no duplicates),
+  // derived from a build counter so the shared co-op RNG stream
+  // is untouched. The four planes share one material/geometry and
+  // are excluded from the merge below by name, so no second copy
+  // ever gets baked into the merged mesh.
+  const placards = new THREE.Group();
+  placards.name = "proLabels";
+  const seq = ++placardSeq;
+  const proNo = `884-${String(2200 + seq * 37 % 700).padStart(4, "0")}-${seq % 10}`;
+  const placardMat = new THREE.MeshStandardMaterial({
+    map: canvasTex(256, 180, (gg, w, h) => {
+      gg.fillStyle = "#ffffff";
+      gg.fillRect(0, 0, w, h);
+      gg.fillStyle = "#4d148c";
+      gg.fillRect(0, 0, w, 44);
+      gg.fillStyle = "#fff";
+      gg.font = "900 30px Arial";
+      gg.fillText("FREIGHTLINE", 12, 33);
+      gg.fillStyle = "#111";
+      for (let i = 0; i < 26; i++) {
+        gg.fillRect(14 + i * 8.6, 96,
+          hash01(seq * 131 + i * 7) > 0.5 ? 4.6 : 2.2, 62);
+      }
+      gg.font = "700 24px Arial";
+      gg.fillText(`PRO ${proNo}`, 14, 82);
+      gg.fillStyle = "#ff6200";
+      gg.fillRect(0, h - 14, w, 14);
     }),
-  );
-  label.name = "proLabel";
-  const labelZ = kind === "boxes" ? -0.494
-    : kind === "crate" ? -0.508
-    : kind === "drums" ? -0.489
-    : kind === "totes" ? -0.466
-    : kind === "tires" ? -0.484 : -0.504;
-  label.position.set(0.18, Math.min(height - 0.3, 0.85), labelZ);
-  label.rotation.y = Math.PI;
-  label.visible = false;
-  g.add(label);
-  mergeStaticMeshes(g);
+    roughness: 0.7,
+    polygonOffset: true, polygonOffsetFactor: -2,
+  });
+  // half-extents of the LOAD surface each kind actually presents,
+  // + ~12mm so the placard sits on the wrap/face, never buried in
+  // it and never floating off it (long ends use the real length;
+  // tires are round, so the placard tangents the stack)
+  const halfW = kind === "long" ? longLen / 2 + 0.012
+    : kind === "crate" ? 0.607
+    : kind === "totes" ? 0.582
+    : kind === "drums" || kind === "tires" ? 0.497
+    : kind === "machinery" ? 0.612 : 0.607;
+  const halfD = kind === "long" ? 0.432
+    : kind === "crate" ? 0.517
+    : kind === "totes" ? 0.482
+    : kind === "drums" || kind === "tires" ? 0.497
+    : kind === "machinery" ? 0.512 : 0.507;
+  // placard shrinks on low loads so it always fits ON the load,
+  // and its centre stays inside the load band
+  const placardH = Math.min(0.24, Math.max(0.13, loadH * 0.55));
+  const placardW = placardH * 1.42;
+  const placardY = Math.min(
+    Math.max(top + placardH / 2 + 0.03, Math.min(0.85, height - 0.3)),
+    top + loadH - placardH / 2 - 0.02);
+  const placardGeo = new THREE.PlaneGeometry(placardW, placardH);
+  // front/back placards sit right-of-centre, side placards
+  // rear-of-centre: the engine's hazmat diamond takes the other
+  // half of each face, so the two never overlap
+  const off = kind === "long" ? 0.45 : 0.18;
+  for (const [px, pz, ry] of [
+    [off, -halfD, Math.PI], [-off, halfD, 0],
+    [-halfW, -0.14, -Math.PI / 2],
+    [halfW, -0.14, Math.PI / 2],
+  ] as const) {
+    const p = new THREE.Mesh(placardGeo, placardMat);
+    p.position.set(px, placardY, pz);
+    p.rotation.y = ry;
+    placards.add(p);
+  }
+  g.add(placards);
+  // engine reads these to place hazmat diamonds on the same faces
+  g.userData.placardHalf = [halfW, halfD];
+  g.userData.placardY = placardY;
+  mergeStaticMeshes(g, new Set([placards]));
   g.add(contactShadow(kind === "long" ? 3.3 : 1.65,
     kind === "long" ? 1.35 : 1.45, 0.3));
   return g;

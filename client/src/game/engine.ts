@@ -1284,6 +1284,7 @@ export class Game {
     mat: THREE.Material & { opacity: number; transparent: boolean; depthWrite: boolean };
     baseOpacity: number;
     baseTransparent: boolean;
+    baseDepthWrite: boolean;
     mast: boolean;
     mesh: THREE.Mesh;
     castShadow: boolean;
@@ -1312,7 +1313,6 @@ export class Game {
   private carryingBarsFor: number | null = null; // door num
   private carryingStrapFor: number | null = null; // door num
   private hazmatSecured = 0;
-  private runWarnT = 0;
 
   // shift state
   private running = false;
@@ -1600,6 +1600,11 @@ export class Game {
   private precipVel: Float32Array | null = null;
   private hemiLight: THREE.HemisphereLight | null = null;
   private keyLight: THREE.DirectionalLight | null = null;
+  private skyUniforms: Record<string, { value: THREE.Color }> | null = null;
+  private starMat: THREE.PointsMaterial | null = null;
+  private weatherMode: "clear" | "rain" | "snow" = "clear";
+  private shiftTotalSecs = SHIFT_SECONDS;
+  private odo = 0; // distance travelled, drives suspension bounce
   private ambientT = 6;
   private prevForkH = 0;
   private reverseBeepT = 0;
@@ -1608,6 +1613,7 @@ export class Game {
     x: -8, z: -20.5, dir: 1, phase: 0, pointT: 0,
     mode: "patrol" as "patrol" | "stumble" | "vape" | "storm" | "dance",
     t: 0, vx: 0, vz: 0, hits: 0, hitCd: 0, danceCd: 42,
+    leg: 0, pauseT: 0, heading: -Math.PI / 2,
   };
   private bryant: PersonRig;
   // Driver Brock AI (David): moves ONE freight, parks his lift by
@@ -1641,9 +1647,12 @@ export class Game {
   };
   private jon: PersonRig | null = null;
   private jonState = {
-    x: 8, z: -8, phase: 0, celebrateT: 0, spinT: 0, outfit: "",
+    x: 6, z: -4, phase: 0, celebrateT: 0, spinT: 0, outfit: "",
     outfitIdx: 0, outfitT: 26, spinSwapped: false,
     banner: null as { text: string; id: number } | null, bumpCd: 0,
+    // random roam (David): walk to a random dock spot, clipboard
+    // pause, dance break, repeat — never parked in a door swing
+    tx: 6, tz: -4, pauseT: 3, heading: Math.PI, walkPhase: 0,
   };
   private supVape: THREE.Group;
   private supCloud: THREE.Group;
@@ -1791,6 +1800,8 @@ export class Game {
         }),
       );
       sky.renderOrder = -10;
+      this.skyUniforms = (sky.material as THREE.ShaderMaterial)
+        .uniforms as Record<string, { value: THREE.Color }>;
       this.scene.add(sky);
       const starN = 700;
       const starPos = new Float32Array(starN * 3);
@@ -1810,6 +1821,7 @@ export class Game {
         transparent: true, opacity: 0.65, depthWrite: false, fog: false,
       }));
       stars.renderOrder = -9;
+      this.starMat = stars.material as THREE.PointsMaterial;
       this.scene.add(stars);
       const moon = new THREE.Mesh(
         new THREE.CircleGeometry(13, 28),
@@ -1933,6 +1945,7 @@ export class Game {
           mat: c,
           baseOpacity: c.opacity,
           baseTransparent: c.transparent,
+          baseDepthWrite: c.depthWrite,
           mesh: o,
           mast: mastMeshes.has(o),
           castShadow: o.castShadow,
@@ -3083,17 +3096,13 @@ export class Game {
   private forkHighlights = true;
   setForkHighlights(on: boolean) {
     this.forkHighlights = on;
-    if (!on) {
-      for (const p of this.pallets) {
-        if (p.highlight) p.highlight.visible = false;
-      }
+    if (!on) this.clearForkHighlights();
+  }
+  private clearForkHighlights() {
+    for (const p of this.pallets) {
+      if (p.highlight) p.highlight.visible = false;
     }
   }
-  /** Glow the fork openings on the skid being lined up: amber while
-   *  off, green when both blades will go straight in. ONLY while
-   *  on the lift (David) — never on foot, in the semi, paused, or
-   *  in the menu; runs every frame so they clear the moment he
-   *  gets off. */
   /** Keep the strap indicators honest wherever strap state
    *  changes: spawn, strap/unstrap actions, remote sync. */
   private refreshStrapTags(p: Pallet) {
@@ -3103,13 +3112,22 @@ export class Game {
       p.needsStrapTag.visible = p.needsStrap && !p.strapped;
     }
   }
+  /** Glow the fork openings on the skid being lined up. ONLY
+   *  while actually driving the forklift (David: "i only want to
+   *  see them when im driving the forklift") — never on foot, in
+   *  the semi, paused, in the menu, flying an RC aircraft, in RC
+   *  mode, or spectating. Flying/spectating leave mode="drive"
+   *  and gameMode="dock" untouched (the lift just sits parked),
+   *  so those flags must be checked explicitly or the parked
+   *  lift keeps a skid lit — depthTest is off, so it showed
+   *  through walls from the air. Runs every frame (incl. paused
+   *  and menu) so they clear the moment he leaves the seat. */
   private updateForkHighlights() {
     if (!this.forkHighlights || this.carrying || !this.running ||
         this.paused || this.ended !== "" ||
-        this.mode !== "drive" || this.gameMode !== "dock") {
-      for (const p of this.pallets) {
-        if (p.highlight) p.highlight.visible = false;
-      }
+        this.mode !== "drive" || this.gameMode !== "dock" ||
+        this.droneMode || this.rcMode || this.spectateId) {
+      this.clearForkHighlights();
       return;
     }
     const eng = this.forkEngagement();
@@ -3146,6 +3164,7 @@ export class Game {
    *  Points cloud recycled around the camera, hidden while you're
    *  inside the hall; puddles deepen and fog closes in with it. */
   setWeather(mode: "clear" | "rain" | "snow") {
+    this.weatherMode = mode;
     this.weather = mode;
     if (this.precip) {
       this.scene.remove(this.precip);
@@ -3295,8 +3314,12 @@ export class Game {
     }
   }
   private updateGhostLift(dt: number, operatorView: boolean) {
+    // your own beams/halos hide in operator view: you're sitting
+    // behind the lamps and they only wash/flash the frame (David);
+    // the real spotlight stays on and still lights the freight
+    for (const fx of this.player.headlightFx) fx.visible = !operatorView;
     const flash = operatorView
-      ? 1.25 + Math.sin(this.elapsed * 7) * 0.95 : 0.35;
+      ? 0.95 + Math.sin(this.elapsed * 4) * 0.35 : 0.35;
     for (const m of this.forkMats) {
       m.emissiveIntensity = flash;
       // forks ALWAYS read in operator view (David): drawn through
@@ -3330,7 +3353,10 @@ export class Game {
       // ~4% opacity at full ghost: mast almost invisible, forks only
       const scale = 0.04 + 0.96 * blend;
       g.mat.transparent = ghosted || g.baseTransparent;
-      g.mat.depthWrite = !ghosted;
+      // restore the material's own depthWrite when solid — forcing
+      // it on made the additive headlight cones write depth, so
+      // halos/cones sorted against each other and flashed (David)
+      g.mat.depthWrite = ghosted ? false : g.baseDepthWrite;
       g.mat.opacity = g.baseOpacity * scale;
       // a ghost truck casts no shadow; forks keep theirs
       g.mesh.castShadow = ghosted ? false : g.castShadow;
@@ -3627,6 +3653,7 @@ export class Game {
     }
     if (opts?.seconds) this.timeLeft = opts.seconds;
     else if (opts?.shiftMins) this.timeLeft = opts.shiftMins * 60;
+    this.shiftTotalSecs = Math.max(60, this.timeLeft);
     this.running = true;
     this.ended = "";
     this.droneMode = false;
@@ -4166,6 +4193,7 @@ export class Game {
   spectatePlayer(id: string | null) {
     if (id && !this.remotes.has(id)) return;
     this.spectateId = id;
+    if (id) this.clearForkHighlights(); // not driving: no skid glow
     this.camYaw = 0;
     this.camPitch = 0.32;
     if (id) {
@@ -4450,7 +4478,7 @@ export class Game {
     this.supState = {
       x: 0, z: HALL.north + 1.9, dir: 1, phase: 0, pointT: 2.4,
       mode: "patrol", t: 0, vx: 0, vz: 0, hits: 0, hitCd: 0,
-      danceCd: 42,
+      danceCd: 42, leg: 0, pauseT: 0, heading: -Math.PI / 2,
     };
     this.activeSup().group.position.set(0, 0, HALL.north + 1.9);
     // AI teammates lined up at the wall too, on their lifts after a
@@ -4496,12 +4524,15 @@ export class Game {
       this.aiHostlerRig.group.position.set(44, RAMP.yardY, -61);
       this.aiHostlerRig.group.rotation.y = Math.PI / 2;
     }
-    this.jonState.x = 18.5;
-    this.jonState.z = HALL.north + 3.4;
+    this.jonState.x = 6;
+    this.jonState.z = -4;
+    this.jonState.tx = 6;
+    this.jonState.tz = -4;
+    this.jonState.pauseT = 3;
     this.jonState.celebrateT = 0;
     this.jonState.spinT = 0;
     this.jonState.banner = null;
-    if (this.jon) this.jon.group.position.set(18.5, 0, HALL.north + 3.4);
+    if (this.jon) this.jon.group.position.set(6, 0, -4);
     this.chantelleState = {
       mode: "stand", t: 14, leg: 0, x: CHANTELLE_HOME.x, z: CHANTELLE_HOME.z,
       danceCd: 20,
@@ -4666,10 +4697,30 @@ export class Game {
         }),
         roughness: 0.6,
       });
-      for (const sz of [-1, 1]) {
-        const pl = new THREE.Mesh(new THREE.PlaneGeometry(0.42, 0.42), placardMat);
-        pl.position.set(0, Math.min(height - 0.35, 0.8), sz * 0.5);
-        if (sz < 0) pl.rotation.y = Math.PI;
+      // diamond on ALL FOUR sides (David), on the half of each
+      // face the PRO placard doesn't use, a hair proud of it so
+      // the two never z-fight or overlap
+      const [phW, phD] = (group.userData.placardHalf as
+        [number, number] | undefined) ?? [0.607, 0.507];
+      const pY = (group.userData.placardY as number | undefined) ??
+        Math.min(height - 0.35, 0.8);
+      const dia = Math.min(0.34, Math.max(0.2, height * 0.3));
+      const diaGeo = new THREE.PlaneGeometry(dia, dia);
+      const longLoad = kind === "long";
+      // long-load end faces are narrow: smaller diamond beside
+      // the PRO placard instead of on top of it
+      const endDiaGeo = new THREE.PlaneGeometry(0.24, 0.24);
+      for (const [px, pz, ry, geo] of [
+        [longLoad ? -0.45 : -0.29, -(phD + 0.004), Math.PI, diaGeo],
+        [longLoad ? 0.45 : 0.29, phD + 0.004, 0, diaGeo],
+        [-(phW + 0.004), longLoad ? 0.16 : 0.26, -Math.PI / 2,
+          longLoad ? endDiaGeo : diaGeo],
+        [phW + 0.004, longLoad ? 0.16 : 0.26, Math.PI / 2,
+          longLoad ? endDiaGeo : diaGeo],
+      ] as const) {
+        const pl = new THREE.Mesh(geo, placardMat);
+        pl.position.set(px, pY, pz);
+        pl.rotation.y = ry;
         group.add(pl);
       }
       strapMesh = new THREE.Group();
@@ -4825,7 +4876,7 @@ export class Game {
       "forksHigh", "tiltFwd", "seatbelt", "noScan",
       "wrongDoor", "wrongLevel", "pedestrian", "collision",
       "forkHit", "flip", "tip", "overweight", "hazmat", "noLock",
-      "lock", "rework", "sketchy", "incident", "onFoot", "running",
+      "lock", "rework", "sketchy", "incident", "onFoot",
     ].includes(kind)) return;
     if (!force && this.elapsed < this.barkCd) return;
     this.barkCd = this.elapsed + 7;
@@ -5101,8 +5152,8 @@ export class Game {
       }
       const t = h.coupled;
       if (t) {
-        const a = this.trailerPoint(t, 0, -VAN.halfLen);
-        const b = this.trailerPoint(t, 0, VAN.halfLen);
+        const a = this.trailerPoint(t, 0, -t.halfLen);
+        const b = this.trailerPoint(t, 0, t.halfLen);
         const abx = b.x - a.x;
         const abz = b.z - a.z;
         const len2 = abx * abx + abz * abz;
@@ -5124,8 +5175,54 @@ export class Game {
     return Math.hypot(spot.x - x, spot.z - z);
   }
 
+  /** Sky through the shift (David): ember dusk at clock-in, deep
+   *  night mid-shift with the stars out, pale pre-dawn by cutoff.
+   *  Fog, key/hemi light and exposure ride along; weather keeps
+   *  its own fog/light when it is raining or snowing. */
+  private updateSky() {
+    const u = this.skyUniforms;
+    if (!u) return;
+    const p = this.running && !this.rcMode
+      ? THREE.MathUtils.clamp(
+          1 - this.timeLeft / this.shiftTotalSecs, 0, 1)
+      : 0.12;
+    // 0 dusk -> 0.55 deep night -> 1 pre-dawn
+    const night = p < 0.55 ? p / 0.55 : 1 - (p - 0.55) / 0.45;
+    const dawn = Math.max(0, (p - 0.72) / 0.28);
+    const mix = (a: number, b: number, t: number) =>
+      new THREE.Color(a).lerp(new THREE.Color(b), t);
+    const top = u.top; const mid = u.mid;
+    const horizon = u.horizon; const ground = u.ground;
+    if (top) top.value.copy(mix(0x1b2340, 0x0a1026, night)
+      .lerp(new THREE.Color(0x2c3a5e), dawn * 0.7));
+    if (mid) mid.value.copy(mix(0x4a3a5e, 0x1c1832, night)
+      .lerp(new THREE.Color(0x5e4a63), dawn * 0.7));
+    if (horizon) horizon.value.copy(mix(0xd96a35, 0x3a2440, night)
+      .lerp(new THREE.Color(0xe88a5a), dawn));
+    if (ground) ground.value.copy(mix(0x241e2e, 0x12101e, night));
+    if (this.starMat) {
+      this.starMat.opacity = 0.3 + night * 0.65 - dawn * 0.45;
+    }
+    if (this.weatherMode === "clear") {
+      const fog = this.scene.fog as THREE.Fog | null;
+      if (fog) fog.color.copy(mix(0x2e2742, 0x16142a, night)
+        .lerp(new THREE.Color(0x3d3350), dawn * 0.8));
+      if (this.keyLight) {
+        this.keyLight.intensity = 2.55 - night * 1.45 + dawn * 0.9;
+        this.keyLight.color.copy(mix(0xffb37a, 0x9db4dd, night * 0.75)
+          .lerp(new THREE.Color(0xffc49a), dawn));
+      }
+      if (this.hemiLight) {
+        this.hemiLight.intensity = 0.85 - night * 0.3 + dawn * 0.2;
+      }
+      this.renderer.toneMappingExposure =
+        1.08 - night * 0.08 + dawn * 0.04;
+    }
+  }
+
   private update(dt: number) {
     this.elapsed += dt;
+    this.updateSky();
     this.updateRadioVolume();
     this.radioWatchdog(dt); // dead stream reconnects itself
     this.updateVoiceSpatial(); // Brendon's voice rides his character
@@ -5508,16 +5605,8 @@ export class Game {
     this.footPos.y = groundY(this.footPos.x, this.footPos.z) +
       (this.trailerDoorAt(this.footPos.x, this.footPos.z) &&
        this.gameMode !== "hostler" ? 0.1 : 0);
-    // running on the dock gets a bark from Brendon
-    if (wantRun && Math.abs(this.footSpeed) > 2.1) {
-      this.runWarnT += dt;
-      if (this.runWarnT > 1.4) {
-        this.runWarnT = 0;
-        this.bark("running");
-      }
-    } else {
-      this.runWarnT = Math.max(0, this.runWarnT - dt);
-    }
+    // Running on the dock: allowed, no bark (David: the warning
+    // was annoying when just trying to move faster). Shift = run.
     // entering a trailer with no dock lock is a violation
     if (this.gameMode !== "hostler") {
       const door = this.trailerDoorAt(this.footPos.x, this.footPos.z);
@@ -5782,7 +5871,7 @@ export class Game {
       c.person.armR.rotation.x = 2.6 + Math.sin(this.elapsed * 5) * 0.45; // waving
       c.person.group.rotation.y = Math.atan2(
         -(this.pos.x - SAFE_ZONE.x), -(this.pos.z - SAFE_ZONE.z),
-      ) + Math.PI;
+      );
       if (this.syncAuthority && c.waitT > 260) {
         c.state = "leaving";
         c.person.group.visible = false;
@@ -5853,11 +5942,16 @@ export class Game {
 
     const prevSpeed = this.speed;
     if (input.drive > 0) {
+      // torque taper: strong off the line, easing as she nears
+      // governed speed — feathering the pedal actually means
+      // something, and a heavy load pulls noticeably slower
+      const taper = THREE.MathUtils.clamp(
+        1 - Math.max(0, this.speed) / (maxFwd * 1.25), 0.35, 1);
       const accel = (this.speed < -0.1 ? (this.fancy ? 7 : 4.2)
         : creeping ? 1.15
         : this.fancy
           ? (5.2 - loadFactor * 1.2) * (boostHeld ? 1.7 : 1)
-          : 2.5 - loadFactor * 0.9) * input.drive;
+          : (2.5 - loadFactor * 0.9) * taper) * input.drive;
       this.speed += accel * dt;
     } else if (input.drive < 0) {
       const accel = (this.speed > 0.1 ? (this.fancy ? 8 : 4.6)
@@ -5878,7 +5972,11 @@ export class Game {
     // speed builds so she doesn't swap ends at 8 mph
     const steerScale = (this.fancy ? 1.7 : 1.45) /
       (1 + Math.abs(this.speed) * (this.fancy ? 0.34 : 0.55));
-    const targetSteer = input.steer *
+    // soft centre: small inputs trim the line, full lock needs a
+    // deliberate crank — easy to drive straight, skill to place her
+    const steerExpo = Math.sign(input.steer) *
+      Math.pow(Math.abs(input.steer), 1.35);
+    const targetSteer = steerExpo *
       Math.max(this.fancy ? 0.55 : 0.38, steerScale);
     const steerRate = (this.fancy ? 10 : 7.5) * dt;
     this.steer += THREE.MathUtils.clamp(targetSteer - this.steer, -steerRate, steerRate);
@@ -6707,7 +6805,7 @@ export class Game {
           c.scanned = true;
           this.stats.scans += 1;
           this.emitPallet(c, "carried");
-          const label = c.group.getObjectByName("proLabel");
+          const label = c.group.getObjectByName("proLabels");
           if (label) label.visible = true;
           this.audio.scanDone();
           this.score += 15;
@@ -7287,10 +7385,42 @@ export class Game {
     const gLeft = groundY(this.pos.x - right.x * 0.55, this.pos.z - right.y * 0.55);
     const roll = Math.asin(THREE.MathUtils.clamp((gRight - gLeft) / 1.1, -0.3, 0.3));
     rig.group.rotation.order = "YXZ";
+    // suspension bounce over floor seams + joints, scaled by speed
+    this.odo += Math.abs(this.speed) * dt;
+    const bounce = Math.min(1, Math.abs(this.speed) / 3) *
+      (Math.sin(this.odo * 5.1) * 0.006 +
+        Math.sin(this.odo * 13.7) * 0.003);
     rig.group.rotation.set(pitch, this.heading, this.tipRoll + roll);
-    rig.group.position.y = gR + (gF - gR) * (0.92 / 1.46) + this.tipRoll * 0.35;
-    // mast tilt (+ back = top toward operator)
-    rig.mast.rotation.x = this.tilt;
+    rig.group.position.y = gR + (gF - gR) * (0.92 / 1.46) +
+      this.tipRoll * 0.35 + bounce;
+    // mast tilt (+ back = top toward operator) + sway under load:
+    // the mast flexes a touch in turns and over bumps with freight up
+    rig.mast.rotation.x = this.tilt +
+      Math.sin(this.odo * 9.3) * 0.0022 *
+        Math.min(1, Math.abs(this.speed) / 2);
+    const loadSway = this.carrying
+      ? THREE.MathUtils.clamp(
+          -this.speed * this.steer * 0.012 *
+            (0.5 + this.forkH * 0.5), -0.03, 0.03)
+      : 0;
+    rig.mast.rotation.z += (loadSway - rig.mast.rotation.z) *
+      Math.min(1, dt * 5);
+    // trailer interior lights + body rock while you drive in/out
+    for (const door of this.warehouse.doors) {
+      const inside = this.mode === "drive" &&
+        Math.abs(this.pos.x - door.def.x) < 2.2 &&
+        (this.pos.z - doorWallZ(door.def)) * doorDir(door.def) > -1.5;
+      const light = door.interiorLight;
+      light.visible = inside;
+      light.intensity += ((inside ? 26 : 0) - light.intensity) *
+        Math.min(1, dt * 6);
+      const rock = inside
+        ? Math.sin(this.elapsed * 8.5) * 0.0055 *
+            Math.min(1, Math.abs(this.speed) / 1.6)
+        : 0;
+      door.trailerGroup.rotation.z +=
+        (rock - door.trailerGroup.rotation.z) * Math.min(1, dt * 7);
+    }
     rig.carriage.position.y = CARRIAGE_BASE_Y + this.forkH;
     rig.carriage.position.x = this.sideShift; // side shifter
     const fgL = rig.forkGroups[0];
@@ -7309,11 +7439,13 @@ export class Game {
     // operator leans / looks into turns, checks behind in reverse
     rig.operator.rotation.y = this.speed < -0.3 ? 0.85 : -this.steer * 0.35;
     rig.operator.rotation.z = THREE.MathUtils.clamp(this.tipRisk, 0, 1) * 0.08;
-    // beacon strobe
-    const phase = (this.elapsed * 1.6) % 1;
-    const on = phase < 0.14;
-    rig.beaconLight.intensity = on ? 26 : 0;
-    (rig.beacon.material as THREE.MeshStandardMaterial).emissiveIntensity = on ? 3.2 : 0.5;
+    // beacon strobe: smooth pulse, not a hard on/off slam — the
+    // square-wave point light mega-flashed everything behind the
+    // headlights/guard posts every cycle (David)
+    const pulse = Math.pow(Math.max(0, Math.sin(this.elapsed * 10.05)), 6);
+    rig.beaconLight.intensity = pulse * 16;
+    (rig.beacon.material as THREE.MeshStandardMaterial).emissiveIntensity =
+      0.5 + pulse * 2.4;
     // admin troll lift dressing: rainbow paint, neon, crown,
     // boost flames, wheel light trails (menu preview included)
     if (this.fancy && this.fancyTrim) {
@@ -8001,7 +8133,7 @@ export class Game {
         : Math.sin(js.phase * 0.9) * 0.7;
       jon.group.rotation.set(
         Math.sin(beat) * 0.05,
-        (near ? Math.atan2(-(px - js.x), -(pz - js.z)) + Math.PI : 0) + spin,
+        (near ? Math.atan2(-(px - js.x), -(pz - js.z)) : js.heading) + spin,
         Math.sin(beat) * 0.09);
       // arms pump overhead, alternating; clipboard rides along
       jon.armL.rotation.x = 2.5 + Math.sin(beat) * 0.55;
@@ -8016,12 +8148,56 @@ export class Game {
       return;
     }
     jon.torso.rotation.z = 0;
-    // between dances: watches the sort, clipboard checks
+    // Random roam (David): Jon wanders the dock — picks a random
+    // spot, walks there facing his travel, clipboard pause, then
+    // somewhere else. Authority (or menu) drives the walking so
+    // co-op clients just glide him to the synced position.
     const sway = Math.sin(js.phase * 0.8) * 0.02;
+    const canRoam = this.syncAuthority || !this.running;
+    const dx = js.tx - js.x;
+    const dz = js.tz - js.z;
+    const dist = Math.hypot(dx, dz);
+    if (canRoam && js.pauseT <= 0 && dist > 0.5) {
+      const speed = 1.28;
+      js.x += (dx / dist) * speed * dt;
+      js.z += (dz / dist) * speed * dt;
+      js.heading = Math.atan2(-dx, -dz);
+      js.walkPhase += dt * speed * 4.6;
+      jon.group.position.set(
+        js.x, Math.abs(Math.sin(js.walkPhase)) * 0.035, js.z);
+      jon.group.rotation.set(0, js.heading, 0);
+      animateWalk(jon, js.walkPhase, 0.9);
+      jon.armL.rotation.x = 0.55; // clipboard carried
+      jon.head.rotation.x = 0;
+      jon.head.rotation.z = 0;
+      return;
+    }
+    if (canRoam) {
+      if (dist <= 0.5 && js.pauseT <= 0) {
+        js.pauseT = rr(3, 7);
+      } else if (js.pauseT > 0) {
+        js.pauseT -= dt;
+        if (js.pauseT <= 0) {
+          // next random spot, never the same corner twice
+          const spots: Array<[number, number]> = [
+            [6, -4], [24, -14], [30, 8], [12, 16], [-8, 14],
+            [-24, 10], [-32, 23], [4, -13], [18, 2], [-16, -14],
+            [34, -16], [-30, -6],
+          ];
+          let next = pick(spots);
+          if (Math.hypot(next[0] - js.x, next[1] - js.z) < 8) {
+            next = pick(spots);
+          }
+          js.tx = next[0] + rr(-1.5, 1.5);
+          js.tz = next[1] + rr(-1.5, 1.5);
+        }
+      }
+    }
+    // paused: watches the sort, clipboard checks, faces you if close
     jon.group.position.set(js.x, 0, js.z);
     jon.group.rotation.set(0, near
-      ? Math.atan2(-(px - js.x), -(pz - js.z)) + Math.PI
-      : Math.sin(js.phase * 0.25) * 0.6, sway);
+      ? Math.atan2(-(px - js.x), -(pz - js.z))
+      : js.heading, sway);
     const check = Math.max(0, Math.sin(js.phase * 0.45)) ** 3;
     jon.armL.rotation.x = 0.35 + check * 0.55; // clipboard up
     jon.armR.rotation.x = 0.08;
@@ -8117,7 +8293,7 @@ export class Game {
       const px = this.playerSpot().x;
       const pz = this.playerSpot().z;
       sup.group.position.set(s.x, 0, s.z);
-      sup.group.rotation.y = Math.atan2(-(px - s.x), -(pz - s.z)) + Math.PI;
+      sup.group.rotation.y = Math.atan2(-(px - s.x), -(pz - s.z));
       sup.armR.rotation.x = s.t < 1.1 ? 1.95 : 1.1; // vape to mouth, then down
       sup.armL.rotation.x = 0.5;
       sup.head.rotation.x = s.t < 1.1 ? 0.22 : -0.08;
@@ -8141,18 +8317,36 @@ export class Game {
       return;
     }
     if (s.mode === "storm") {
+      // storms back to his patrol route ON FOOT (David: no more
+      // sliding/teleporting back to what he was doing)
       s.t += dt;
-      s.x += s.dir * dt * 2.6;
-      s.z += (-20.5 - s.z) * Math.min(1, dt * 1.6);
-      if (s.x > 16) s.dir = -1;
-      if (s.x < -14) s.dir = 1;
-      s.phase += dt * 9;
-      sup.group.position.set(s.x, Math.abs(Math.sin(s.phase)) * 0.04, s.z);
-      sup.group.rotation.y = s.dir > 0 ? -Math.PI / 2 : Math.PI / 2;
-      animateWalk(sup, s.phase, 1);
-      sup.armL.rotation.x = 0.85;
-      sup.head.rotation.x = -0.1;
-      if (s.t > 3.2) s.mode = "patrol";
+      const route = Game.SUP_ROUTE;
+      let best = 0;
+      let bestD = Infinity;
+      route.forEach(([rx, rz], i) => {
+        const d = Math.hypot(rx - s.x, rz - s.z);
+        if (d < bestD) { bestD = d; best = i; }
+      });
+      const target = route[best] ?? [0, -20.5];
+      const dx = target[0] - s.x;
+      const dz = target[1] - s.z;
+      const dist = Math.hypot(dx, dz);
+      if (dist > 0.5) {
+        s.x += (dx / dist) * 2.4 * dt;
+        s.z += (dz / dist) * 2.4 * dt;
+        s.heading = Math.atan2(-dx, -dz);
+        s.phase += dt * 9;
+        sup.group.position.set(s.x, Math.abs(Math.sin(s.phase)) * 0.04, s.z);
+        sup.group.rotation.y = s.heading;
+        animateWalk(sup, s.phase, 1);
+        sup.armL.rotation.x = 0.85;
+        sup.head.rotation.x = -0.1;
+      }
+      if (dist <= 0.5 || s.t > 25) {
+        s.leg = best;
+        s.mode = "patrol";
+        s.t = 0;
+      }
       return;
     }
     if (this.supIsDamien && this.jonState.celebrateT > 0) {
@@ -8161,7 +8355,7 @@ export class Game {
       sup.group.position.set(
         s.x, Math.abs(Math.sin(beat)) * 0.08, s.z);
       sup.group.rotation.y =
-        Math.atan2(-(this.playerSpot().x - s.x), -(this.playerSpot().z - s.z)) + Math.PI;
+        Math.atan2(-(this.playerSpot().x - s.x), -(this.playerSpot().z - s.z));
       sup.group.rotation.z = Math.sin(beat) * 0.07;
       sup.armL.rotation.x = 2.4 + Math.sin(beat) * 0.5;
       sup.armR.rotation.x = 2.7 - Math.sin(beat) * 0.6;
@@ -8180,17 +8374,22 @@ export class Game {
       const dx = spotX - s.x;
       const dz = spotZ - s.z;
       const dist = Math.hypot(dx, dz);
-      if (dist > 0.45 && s.t < 14) {
-        s.x += (dx / dist) * 1.7 * dt;
-        s.z += (dz / dist) * 1.7 * dt;
+      if (dist > 0.45) {
+        // walks to the stand facing where he's going (the old
+        // +PI facing walked him there BACKWARDS — David)
+        s.x += (dx / dist) * 1.9 * dt;
+        s.z += (dz / dist) * 1.9 * dt;
+        s.heading = Math.atan2(-dx, -dz);
         s.phase += dt * 7;
         sup.group.position.set(s.x, Math.abs(Math.sin(s.phase)) * 0.035, s.z);
-        sup.group.rotation.y = Math.atan2(-dx, -dz) + Math.PI;
+        sup.group.rotation.y = s.heading;
         sup.group.rotation.z = 0;
         animateWalk(sup, s.phase, 0.95);
         sup.armL.rotation.x = 0.85;
+        s.pauseT = 0;
         return;
       }
+      s.pauseT += dt;
       const beat = this.elapsed * 7;
       sup.group.position.set(
         s.x, Math.abs(Math.sin(beat)) * 0.085, s.z);
@@ -8206,7 +8405,7 @@ export class Game {
       sup.legR.rotation.x = -Math.sin(beat) * 0.48;
       sup.head.rotation.z = Math.sin(beat) * 0.15;
       sup.head.rotation.x = -0.1;
-      if (s.t > 16) {
+      if (s.pauseT > 7.5) {
         s.mode = "storm";
         s.t = 0;
         s.danceCd = 75 + rnd() * 55;
@@ -8243,21 +8442,55 @@ export class Game {
       const dx = this.playerSpot().x - s.x;
       const dz = this.playerSpot().z - s.z;
       sup.group.position.set(s.x, 0, s.z);
-      sup.group.rotation.y = Math.atan2(-dx, -dz) + Math.PI;
+      sup.group.rotation.y = Math.atan2(-dx, -dz);
       sup.head.rotation.x = Math.sin(this.elapsed * 9) * 0.07;
       return;
     }
-    s.x += s.dir * dt * 1.05;
-    s.z += (-20.5 - s.z) * Math.min(1, dt * 1.2);
-    if (s.x > 16) s.dir = -1;
-    if (s.x < -14) s.dir = 1;
-    s.phase += dt * 5.2;
+    // Patrol loop (David): along the north doors, down the west
+    // aisle, across to the office on the other side, pause at the
+    // office door, then back through the middle — always walking,
+    // always facing where he's going.
+    const route = Game.SUP_ROUTE;
+    const target = route[s.leg % route.length] ?? [0, -20.5];
+    const dx = target[0] - s.x;
+    const dz = target[1] - s.z;
+    const dist = Math.hypot(dx, dz);
+    if (s.pauseT > 0) {
+      s.pauseT -= dt;
+      sup.group.position.set(s.x, 0, s.z);
+      // at the office door he looks in; elsewhere he scans the dock
+      sup.group.rotation.y = s.leg % route.length === 5
+        ? Math.PI : s.heading + Math.sin(this.elapsed * 0.5) * 0.5;
+      sup.armL.rotation.x = 0.85;
+      sup.armR.rotation.x = 0.1;
+      sup.head.rotation.x = 0.08;
+      return;
+    }
+    if (dist < 0.55) {
+      s.leg = (s.leg + 1) % route.length;
+      // linger at the office (leg 5) and the stand corner
+      s.pauseT = s.leg % route.length === 5 ? 4.5
+        : rnd() < 0.35 ? rr(1.2, 2.6) : 0;
+      return;
+    }
+    s.x += (dx / dist) * 1.18 * dt;
+    s.z += (dz / dist) * 1.18 * dt;
+    s.heading = Math.atan2(-dx, -dz);
+    s.phase += dt * 5.6;
     sup.group.position.set(s.x, Math.abs(Math.sin(s.phase)) * 0.03, s.z);
-    sup.group.rotation.y = s.dir > 0 ? -Math.PI / 2 : Math.PI / 2;
-    animateWalk(sup, s.phase, 0.75);
+    sup.group.rotation.y = s.heading;
+    animateWalk(sup, s.phase, 0.78);
     sup.armL.rotation.x = 0.85; // clipboard up
     sup.head.rotation.x = 0;
   }
+
+  /** Supervisor patrol: north doors -> west aisle -> office door
+   *  (other side of the building) -> back through the middle. */
+  private static SUP_ROUTE: Array<[number, number]> = [
+    [16, -20.5], [-14, -20.5], [-30, -16], [-34, -2],
+    [-34, 14], [-33, 24.2], [-26, 18], [-12, 13],
+    [0, 2], [8, -12],
+  ];
 
   private updatePedestrian(dt: number) {
     const p = this.pedState;
@@ -9133,7 +9366,7 @@ export class Game {
       this.coupleBlend += (wantCouple - this.coupleBlend) * ease;
       const bb = this.backingBlend;
       const cb = this.coupleBlend;
-      const rear = t ? this.trailerPoint(t, 0, VAN.halfLen) : { x: h.x, z: h.z };
+      const rear = t ? this.trailerPoint(t, 0, t.halfLen) : { x: h.x, z: h.z };
       const rigCx = t ? h.x * 0.32 + rear.x * 0.68 : h.x;
       const rigCz = t ? h.z * 0.32 + rear.z * 0.68 : h.z;
       const high = this.cameraMode === 1;
@@ -9197,7 +9430,7 @@ export class Game {
         const dz = desired.z - t.z;
         const lx = dx * Math.cos(t.heading) - dz * Math.sin(t.heading);
         const lz = dx * Math.sin(t.heading) + dz * Math.cos(t.heading);
-        if (Math.abs(lx) < 2.4 && Math.abs(lz) < VAN.halfLen + 1 &&
+        if (Math.abs(lx) < 2.4 && Math.abs(lz) < t.halfLen + 1 &&
             desired.y < RAMP.yardY + 5) {
           desired.y = RAMP.yardY + 6.5;
         }
@@ -9332,7 +9565,7 @@ export class Game {
         h.z + fz * 0.95 - rz * 0.38);
       const look = h.speed < -0.15 && h.coupled
         ? (() => {
-            const side = this.trailerPoint(h.coupled, -2.6, VAN.halfLen);
+            const side = this.trailerPoint(h.coupled, -2.6, h.coupled.halfLen);
             return new THREE.Vector3(side.x, RAMP.yardY + 1.5, side.z);
           })()
         : new THREE.Vector3(h.x + fx * 18, RAMP.yardY + 1.15, h.z + fz * 18);
@@ -10015,6 +10248,9 @@ export class Game {
     if (!this.running) return;
     this.ensureAircraft();
     this.droneMode = !this.droneMode;
+    // leaving the seat to fly: skid glow goes out right now, not
+    // whenever the next update frame happens to run
+    if (this.droneMode) this.clearForkHighlights();
     if (this.droneMode) {
       const spot = this.playerSpot();
       // your character stands still with goggles + transmitter:
@@ -12175,6 +12411,10 @@ export class Game {
     const prev = pallet.state;
     pallet.dest = p.dest;
     pallet.scanned = p.scanned;
+      // placards are on the skid from spawn (David: all 4 sides,
+      // always) — scanning reads them, it doesn't reveal them
+      const placards = pallet.group.getObjectByName("proLabels");
+      if (placards) placards.visible = true;
     if (p.strapped !== undefined) pallet.strapped = p.strapped;
     if (p.needsStrap !== undefined) pallet.needsStrap = p.needsStrap;
     this.refreshStrapTags(pallet);
@@ -12880,8 +13120,11 @@ export class Game {
     const spots: Array<[number, string]> = SITE.northRowX
       .slice(0, 5)
       .map((x, i) => [x, `N${i + 1}`] as [number, string]);
+    const yardKinds = [false, true, true, false, true];
     spots.forEach(([x, spot], i) => {
-      const t = buildYardTrailer(i, `FL-${4100 + i * 37}`);
+      const pup = yardKinds[i] ?? false;
+      const t = buildYardTrailer(
+        i, pup ? `P-${2210 + i * 17}` : `FL-${4100 + i * 37}`, pup);
       t.x = x;
       t.z = SITE.northRowZ;
       t.heading = Math.PI;
@@ -12960,7 +13203,8 @@ export class Game {
     // south-side doors (the closed 40s row — 49 is a playable
     // outbound door with a trailer already in it), which yard
     // spots, in what order
-    const doorZ = HALL.south + 0.34 + VAN.halfLen;
+    const doorZFor = (tid: number) => HALL.south + 0.34 +
+      (this.yardTrailers[tid]?.halfLen ?? VAN.halfLen);
     const doorX = (num: number) => 18 + (num - 48) * 6;
     const shuffledNums = (n: number) =>
       Array.from({ length: n }, (_, i) => i).sort(() => rnd() - 0.5);
@@ -12978,11 +13222,11 @@ export class Game {
     const s0 = 5;
     const s1 = t1;
     this.hostlerJobs = [
-      { trailer: t0, toLabel: `Door ${d0}`, x: doorX(d0), z: doorZ, heading: Math.PI, kind: "spot" },
-      { trailer: t1, toLabel: `Door ${d1}`, x: doorX(d1), z: doorZ, heading: Math.PI, kind: "spot" },
+      { trailer: t0, toLabel: `Door ${d0}`, x: doorX(d0), z: doorZFor(t0), heading: Math.PI, kind: "spot" },
+      { trailer: t1, toLabel: `Door ${d1}`, x: doorX(d1), z: doorZFor(t1), heading: Math.PI, kind: "spot" },
       { trailer: t0, toLabel: `Yard N${s0 + 1}`, x: SITE.northRowX[s0] ?? -10, z: SITE.northRowZ, heading: Math.PI, kind: "pull" },
-      { trailer: t2, toLabel: `Door ${d2}`, x: doorX(d2), z: doorZ, heading: Math.PI, kind: "spot" },
-      { trailer: t3, toLabel: `Door ${d3}`, x: doorX(d3), z: doorZ, heading: Math.PI, kind: "spot" },
+      { trailer: t2, toLabel: `Door ${d2}`, x: doorX(d2), z: doorZFor(t2), heading: Math.PI, kind: "spot" },
+      { trailer: t3, toLabel: `Door ${d3}`, x: doorX(d3), z: doorZFor(t3), heading: Math.PI, kind: "spot" },
       { trailer: t1, toLabel: `Yard N${s1 + 1}`, x: SITE.northRowX[s1] ?? 20, z: SITE.northRowZ, heading: Math.PI, kind: "pull" },
     ];
     if (this.partyHostler && this.partyHumanDoors.length > 0) {
@@ -12997,7 +13241,7 @@ export class Game {
         used.add(van.id);
         fillJobs.push({
           trailer: van.id, toLabel: `Door ${num}`, x: def.x,
-          z: doorZ, heading: Math.PI, kind: "spot",
+          z: doorZFor(van.id), heading: Math.PI, kind: "spot",
         });
       }
       const rest = this.hostlerJobs.filter(
@@ -13137,8 +13381,8 @@ export class Game {
         if (d < 2.7 && (!best || d < best.d)) best = { label, run, d };
       };
       for (const t of targets) {
-        const nose = this.trailerPoint(t, 0, -VAN.halfLen);
-        const crank = this.trailerPoint(t, 1.35, -6.2);
+        const nose = this.trailerPoint(t, 0, -t.halfLen);
+        const crank = this.trailerPoint(t, 1.35, t.pup ? -3.0 : -6.2);
         const dNose = Math.hypot(this.footPos.x - nose.x, this.footPos.z - nose.z);
         const dCrank = Math.hypot(this.footPos.x - crank.x, this.footPos.z - crank.z);
         if (h.coupled === t) {
@@ -13352,7 +13596,7 @@ export class Game {
     };
   }
   private trailerKingpin(t: YardTrailer) {
-    return this.trailerPoint(t, 0, -VAN.kingpin);
+    return this.trailerPoint(t, 0, -t.kingpin);
   }
   private hostlerCrash(what: string) {
     const h = this.hostler;
@@ -13379,7 +13623,21 @@ export class Game {
       // yard-fast (David): ~16 mph coupled, ~21 bobtail — the 8 mph
       // governor is for the forklifts, not the semi
       const maxF = t ? (ready ? 7.2 : 0.55) : 9.4;
-      const maxR = t ? (ready ? 2.7 : 0.55) : 3.6;
+      // backing skill: the more jackknifed she gets, the slower
+      // she'll reverse — catch it early or pull up and reset.
+      // Pups get twitchy sooner (short span), so they cap sooner.
+      let artic = 0;
+      if (t) {
+        artic = Math.abs(t.heading - h.heading);
+        while (artic > Math.PI) artic -= Math.PI * 2;
+        artic = Math.abs(artic);
+      }
+      const maxR = t
+        ? (ready
+            ? 2.7 * THREE.MathUtils.clamp(
+                1.15 - artic * (t.pup ? 0.85 : 0.6), 0.32, 1)
+            : 0.55)
+        : 3.6;
       const target = input.drive > 0 ? input.drive * maxF : input.drive * maxR;
       // automated multi-gear box: low gears pull hard, rpm climbs
       // and drops at each shift point (HUD gear + engine pitch)
@@ -13416,7 +13674,13 @@ export class Game {
       }
       // speed-sensitive steering on the long wheelbase
       const steerMax = SEMI.steerMax / (1 + Math.abs(h.speed) * 0.16);
-      h.steer += (input.steer * steerMax - h.steer) * Math.min(1, dt * 5.5);
+      const steerExpo = Math.sign(input.steer) *
+        Math.pow(Math.abs(input.steer), 1.3);
+      // wheel returns to centre faster than it cranks over
+      const steerRate = Math.abs(steerExpo) < Math.abs(h.steer / steerMax)
+        ? 7.5 : 4.6;
+      h.steer += (steerExpo * steerMax - h.steer) *
+        Math.min(1, dt * steerRate);
       const dir = Math.abs(h.speed) > 0.4 ? Math.sign(h.speed) : 0;
       if (dir !== 0) {
         const job = this.hostlerJobs[h.jobIdx];
@@ -13485,6 +13749,8 @@ export class Game {
         // x, z, heading — door pups + east row from the terminal site
         [-36, -30.63, 0], [60, -30.63, 0], [66, -30.63, 0],
         [48, 30.63, Math.PI],
+        // tight back-in: pups parked either side of empty N6
+        [27.5, SITE.northRowZ, Math.PI], [42.5, SITE.northRowZ, Math.PI],
         [SITE.eastRowX, -40, -Math.PI / 2], [SITE.eastRowX, 0, -Math.PI / 2],
         [SITE.eastRowX, 40, -Math.PI / 2],
       ];
@@ -13600,19 +13866,19 @@ export class Game {
       // and off-tracking on the 53' van)
       if (t) {
         const fw = this.fifthWheelPos();
-        const axle = this.trailerPoint(t, 0, VAN.axle);
+        const axle = this.trailerPoint(t, 0, t.axle);
         const dx = fw.x - axle.x;
         const dz = fw.z - axle.z;
         const dist = Math.max(0.001, Math.hypot(dx, dz));
         const ux = dx / dist;
         const uz = dz / dist;
-        const span = VAN.kingpin + VAN.axle;
+        const span = t.kingpin + t.axle;
         const newAxle = { x: fw.x - ux * span, z: fw.z - uz * span };
         const newHeading = Math.atan2(-ux, -uz);
         // centre sits FORWARD of the axle toward the kingpin — the
         // old sign parked the van 11m behind the semi
-        const newX = newAxle.x + ux * VAN.axle;
-        const newZ = newAxle.z + uz * VAN.axle;
+        const newX = newAxle.x + ux * t.axle;
+        const newZ = newAxle.z + uz * t.axle;
         // van body vs building: stop before it clips the wall/doors
         const probe: YardTrailer = { ...t, x: newX, z: newZ, heading: newHeading };
         let hitsWall = false;
@@ -13654,8 +13920,15 @@ export class Game {
       }
       this.audio.setEngine(h.rpm / 2300, h.coupled !== null);
     }
-    rig.group.position.set(h.x, RAMP.yardY, h.z);
+    // cab suspension: gentle bounce + pitch under power/braking
+    this.odo += Math.abs(h.speed) * dt;
+    const cabBounce = Math.min(1, Math.abs(h.speed) / 5) *
+      Math.sin(this.odo * 3.4) * 0.012;
+    rig.group.position.set(h.x, RAMP.yardY + cabBounce, h.z);
     rig.group.rotation.y = h.heading;
+    rig.group.rotation.x = THREE.MathUtils.clamp(
+      -h.speed * 0.0016 + Math.sin(this.odo * 2.7) * 0.002 *
+        Math.min(1, Math.abs(h.speed) / 4), -0.02, 0.02);
     rig.fifthWheel.position.y = 1.1;
     {
       // plate ramps down as it slides under the nose, levels at lock
@@ -13710,6 +13983,8 @@ export class Game {
         this.gameMode === "hostler";
       this.spotGuide.visible = show;
       if (show && job && jobTrailer) {
+        this.spotGuide.scale.z =
+          (jobTrailer.halfLen * 2 + 0.6) / (VAN.halfLen * 2 + 0.6);
         this.spotGuide.position.set(job.x, RAMP.yardY, job.z);
         this.spotGuide.rotation.y = job.heading;
         const off = Math.hypot(jobTrailer.x - job.x, jobTrailer.z - job.z);
@@ -13727,7 +14002,7 @@ export class Game {
       line.visible = !!t && this.gameMode === "hostler" && this.running;
       if (t && line.visible) {
         const side = (line.userData.side as number) * 1.25;
-        const rear = this.trailerPoint(t, side, VAN.halfLen + 3.5);
+        const rear = this.trailerPoint(t, side, t.halfLen + 3.5);
         line.position.set(rear.x, RAMP.yardY + 0.05, rear.z);
         line.rotation.y = t.heading;
       }
@@ -13927,7 +14202,6 @@ export class Game {
   private ensureDoorJobs() {
     if (!this.partyHostler || this.gameMode !== "hostler") return;
     const h = this.hostler;
-    const doorZ = HALL.south + 0.34 + VAN.halfLen;
     const insertAt = h.coupled ? h.jobIdx + 1 : h.jobIdx;
     const committed = new Set(
       this.hostlerJobs.slice(h.jobIdx).map((j) => j.trailer));
@@ -13958,7 +14232,7 @@ export class Game {
         if (!van) continue; // road semi will drop one back
         this.hostlerJobs.splice(insertAt, 0, {
           trailer: van.id, toLabel: `Door ${num}`,
-          x: def.x, z: doorZ, heading: Math.PI, kind: "spot",
+          x: def.x, z: HALL.south + 0.34 + van.halfLen, heading: Math.PI, kind: "spot",
         });
         committed.add(van.id);
       }
@@ -14186,20 +14460,20 @@ export class Game {
       x: tr.x + Math.sin(tr.heading) * SEMI.fifthWheelZ,
       z: tr.z + Math.cos(tr.heading) * SEMI.fifthWheelZ,
     };
-    const axle = this.trailerPoint(t, 0, VAN.axle);
+    const axle = this.trailerPoint(t, 0, t.axle);
     const dx = fw.x - axle.x;
     const dz = fw.z - axle.z;
     const dist = Math.max(0.001, Math.hypot(dx, dz));
     const ux = dx / dist;
     const uz = dz / dist;
-    const span = VAN.kingpin + VAN.axle;
+    const span = t.kingpin + t.axle;
     const newAxle = { x: fw.x - ux * span, z: fw.z - uz * span };
     const travel = (newAxle.x - axle.x) * -Math.sin(t.heading) +
       (newAxle.z - axle.z) * -Math.cos(t.heading);
     for (const w of t.wheels) w.rotation.x -= travel / 0.51;
     t.heading = Math.atan2(-ux, -uz);
-    t.x = newAxle.x + ux * VAN.axle;
-    t.z = newAxle.z + uz * VAN.axle;
+    t.x = newAxle.x + ux * t.axle;
+    t.z = newAxle.z + uz * t.axle;
     t.group.position.set(t.x, RAMP.yardY + 0.06, t.z);
     t.group.rotation.y = t.heading;
   }
@@ -14229,10 +14503,10 @@ export class Game {
     const pz = this.gameMode === "hostler" ? this.hostler.z
       : this.mode === "foot" ? this.footPos.z : this.pos.z;
     const rearX = tr.trailer && tr.trailer.coupled
-      ? tr.trailer.x - Math.sin(tr.trailer.heading) * VAN.halfLen
+      ? tr.trailer.x - Math.sin(tr.trailer.heading) * tr.trailer.halfLen
       : tr.x - Math.sin(tr.heading) * 4;
     const rearZ = tr.trailer && tr.trailer.coupled
-      ? tr.trailer.z - Math.cos(tr.trailer.heading) * VAN.halfLen
+      ? tr.trailer.z - Math.cos(tr.trailer.heading) * tr.trailer.halfLen
       : tr.z - Math.cos(tr.heading) * 4;
     if (Math.hypot(px - rearX, pz - rearZ) < 7 ||
         Math.hypot(px - tr.x, pz - tr.z) < 5.5) {
