@@ -38,19 +38,8 @@ const GRAPHICS_OPTIONS: Array<{
   { id: "medium", label: "Medium", blurb: "bloom, 900p" },
   { id: "low", label: "Low", blurb: "weak GPUs" },
 ];
-// Brendon's voice, your choice (David): same recorded lines,
-// re-pitched per style. Original is exactly as recorded.
-const VOICE_OPTIONS: Array<{
-  id: string; label: string; blurb: string; rate: number;
-}> = [
-  { id: "original", label: "1 · Casual ★", blurb: "David's pick — Brendon as recorded", rate: 1 },
-  { id: "deep", label: "2 · Deep", blurb: "lower, slower, huskier", rate: 0.8 },
-  { id: "boss", label: "3 · Gruff", blurb: "full dock-boss rumble", rate: 0.68 },
-  { id: "wiry", label: "4 · Raspy", blurb: "higher, faster, more energy", rate: 1.18 },
-  { id: "calm", label: "5 · Calm", blurb: "a touch lower and steadier", rate: 0.92 },
-];
-const isVoiceStyle = (v: unknown): v is string =>
-  VOICE_OPTIONS.some((o) => o.id === v);
+// Brendon has one voice (David picked the original/casual
+// recording) — no style picker anywhere in the menu.
 const isGraphicsMode = (v: unknown): v is GraphicsMode =>
   v === "auto" || v === "ultra" || v === "high" ||
   v === "medium" || v === "low";
@@ -849,14 +838,8 @@ export function App() {
       return Number.isFinite(v) && v > 0 ? Math.min(1, v) : 1;
     } catch { return 1; }
   });
-  const [voiceStyle, setVoiceStyle] = useState<string>(() => {
-    try {
-      const v = localStorage.getItem("forklift-voice-style-v2");
-      return isVoiceStyle(v) ? v : "original";
-    } catch { return "original"; }
-  });
   const [voiceStatus, setVoiceStatus] = useState(
-    "Tap PREVIEW or a voice style to hear Brendon.",
+    "Tap TEST VOICE to hear Brendon.",
   );
   // secondary HUD info lives in one collapsible panel at a time,
   // closed by default so the top of the screen stays clear
@@ -1129,7 +1112,7 @@ export function App() {
     binds, name, character, vest, lift, role,
     goalSel, minsSel, coopMode, weather, graphics,
     osha, autoFp, ghostLift, forkHl, reverseLook,
-    voiceOn, voiceVol, voiceStyle, voiceStyleV: 2, radioStation, radioVol,
+    voiceOn, voiceVol, radioStation, radioVol,
     musicMuted,
     // muted is deliberately NOT saved: a one-off mute must never
     // come back as a permanently silent game (radio included)
@@ -1239,12 +1222,6 @@ export function App() {
     }
     const vOn = bool(p.voiceOn, true);
     setVoiceOn(vOn);
-    const vStyle = p.voiceStyleV === 2 && isVoiceStyle(p.voiceStyle)
-      ? p.voiceStyle : "original";
-    setVoiceStyle(vStyle);
-    voiceStyleRef.current = vStyle;
-    try { localStorage.setItem("forklift-voice-style-v2", vStyle); }
-    catch { /* noop */ }
     const vVol = Math.min(1, Math.max(0, num(p.voiceVol, 1)));
     setVoiceVol(vVol);
     voiceVolRef.current = vVol;
@@ -1321,7 +1298,7 @@ export function App() {
   }, [
     hotas, binds, name, character, vest, lift, role, goalSel,
     minsSel, coopMode, weather, graphics, osha, autoFp, ghostLift,
-    forkHl, reverseLook, voiceOn, voiceVol, voiceStyle,
+    forkHl, reverseLook, voiceOn, voiceVol,
     radioStation, radioVol,
     musicMuted,
   ]);
@@ -1330,8 +1307,6 @@ export function App() {
   const mutedRef = useRef(false);
   const voiceOnRef = useRef(true);
   const voiceVolRef = useRef(1);
-  const voiceStyleRef = useRef("original");
-  const voicePreviewIdxRef = useRef(0);
   const savedForShiftRef = useRef(false);
   const barkSeenRef = useRef(0);
   const playVoiceRef = useRef<(clipId: string, who: string, force?: boolean) => void>(
@@ -1350,7 +1325,7 @@ export function App() {
       el.addEventListener("playing", () =>
         setVoiceStatus("Voice playing ✓ — Brendon is audible."));
       el.addEventListener("error", () =>
-        setVoiceStatus("Voice clip failed to load — banner still shows. Tap PREVIEW."));
+        setVoiceStatus("Voice clip failed to load — banner still shows."));
       barkAudioRef.current = el;
     }
     return barkAudioRef.current;
@@ -1364,15 +1339,10 @@ export function App() {
     }
     const el = ensureVoiceEl();
     el.pause();
-    // Brendon's voice style (David's pick in Settings/Esc): the
-    // recorded lines re-pitched. Jon always sings natural.
-    const rate = who === "Brendon"
-      ? VOICE_OPTIONS.find((o) => o.id === voiceStyleRef.current)
-          ?.rate ?? 1
-      : 1;
-    el.playbackRate = rate;
+    // one voice, exactly as recorded — never re-pitched
+    el.playbackRate = 1;
     (el as HTMLAudioElement & { preservesPitch?: boolean })
-      .preservesPitch = rate === 1;
+      .preservesPitch = true;
     el.src = clip;
     // Brendon's supervisor voice comes from his character, loud
     // (David): the engine routes this element through a boosted
@@ -1646,7 +1616,6 @@ export function App() {
   mutedRef.current = muted;
   voiceOnRef.current = voiceOn;
   voiceVolRef.current = voiceVol;
-  voiceStyleRef.current = voiceStyle;
 
   const inRoom = roomCode.length >= 4 && (room.data?.found ?? false);
   const goal = inRoom ? (room.data?.goal ?? goalSel) : (shift.data?.goal ?? GOAL_FALLBACK);
@@ -2231,17 +2200,6 @@ export function App() {
     try { localStorage.setItem("forklift-voice-on-v2", next ? "on" : "off"); } catch { /* noop */ }
     if (!next) barkAudioRef.current?.pause();
   };
-  const changeVoiceStyle = (id: string) => {
-    setVoiceStyle(id);
-    voiceStyleRef.current = id;
-    try { localStorage.setItem("forklift-voice-style-v2", id); }
-    catch { /* noop */ }
-    // hear it right away
-    const lines = ["voiceTest-0", "start-0", "dockLife-0", "goodLoad-0", "idle-0"];
-    voicePreviewIdxRef.current =
-      (voicePreviewIdxRef.current + 1) % lines.length;
-    testVoice(lines[voicePreviewIdxRef.current] ?? "voiceTest-0", "Brendon");
-  };
   const changeVoiceVol = (v: number) => {
     setVoiceVol(v);
     try { localStorage.setItem("forklift-voice-vol-v2", String(v)); } catch { /* noop */ }
@@ -2675,27 +2633,6 @@ export function App() {
                       className="w-36 accent-[#ff6200] disabled:opacity-40"
                     />
                   </label>
-                  <div className="mt-1 text-[12px] font-semibold text-[var(--dim)]">
-                    Brendon's voice style — tap to hear it
-                  </div>
-                  <div className="flex flex-wrap gap-1.5" role="group" aria-label="Brendon's voice style">
-                    {VOICE_OPTIONS.map((o) => (
-                      <button
-                        key={o.id}
-                        type="button"
-                        aria-pressed={voiceStyle === o.id}
-                        aria-label={`Brendon voice: ${o.label} — ${o.blurb}`}
-                        onClick={() => changeVoiceStyle(o.id)}
-                        className={`plate-sm px-2.5 py-1.5 text-[12px] font-bold ${
-                          voiceStyle === o.id
-                            ? "bg-[#ff6200] text-white"
-                            : "bg-white/10 text-white/80"
-                        }`}
-                      >
-                        {o.label}
-                      </button>
-                    ))}
-                  </div>
                   <label className="mt-1 flex items-center justify-between gap-3 bg-white/5 px-3 py-2.5 font-semibold">
                     Dock radio volume
                     <input
@@ -3677,7 +3614,7 @@ export function App() {
                   : loadPct < 65
                     ? "Dock tip: skid highlights show while you're driving the lift — line the blades up with the green openings."
                     : loadPct < 90
-                      ? "Dock tip: Brendon's voice lives on the Play tab — tap a style to hear him before you clock in."
+                      ? "Dock tip: Brendon barks from wherever he's standing — turn toward him to hear where he is."
                       : "Dock tip: Esc opens Graphics, Audio and Controls. Auto holds smooth frames on any GPU."}
               </p>
             </div>
@@ -3704,9 +3641,6 @@ export function App() {
                     DG-SCRIPTS
                   </div>
                   <div className="flex items-center gap-2">
-                    <span className="min-w-0 text-[11px] font-semibold break-words text-[var(--dim)]">
-                      Drag the scene to spin {characterLabel}
-                    </span>
                     <span
                       aria-label={`${playerLog.data?.onlineCount ?? 0} players online`}
                       className="plate-sm flex shrink-0 items-center gap-1.5 bg-white/10 px-2 py-1 text-[12px] font-extrabold text-white"
@@ -3817,7 +3751,7 @@ export function App() {
                   <div className="lg:grid lg:grid-cols-[minmax(0,1.08fr)_minmax(0,0.92fr)] lg:items-start lg:gap-x-5 xl:gap-x-6">
                     <div className="min-w-0">
                     <div className="font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
-                      CHOOSE YOUR CHARACTER
+                      CHARACTER
                     </div>
                     <div className="mt-1.5 grid grid-cols-4 gap-1.5">
                       {([
@@ -3866,12 +3800,12 @@ export function App() {
                       </span>
                       <span className="text-[11.5px] text-[var(--dim)]">
                         {character === "brendon"
-                          ? "You run the dock — Damien supervises (one arm smaller than the other, Jon's off), Chantelle manages."
+                          ? "You run the dock — Damien supervises."
                           : character === "brock"
-                            ? "Bald, Supreme sweatshirt. Sheesh. (AI Brock clocks out when you play him.)"
+                            ? "Sheesh."
                             : character === "jeremy"
-                              ? "Camo bucket hat, CHILL SO HARD tee, tattoo sleeve, brown boots."
-                              : "Same character solo and co-op, dock or hostler."}
+                              ? "Camo bucket hat, tattoo sleeve."
+                              : ""}
                       </span>
                     </div>
 
@@ -3913,42 +3847,6 @@ export function App() {
                       </span>
                     </div>
 
-                    <div className="mt-2.5 bg-white/5 px-2.5 py-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-cond min-w-0 text-xs leading-tight font-bold tracking-[0.14em] break-words text-amber-300">
-                          🎙 BRENDON'S VOICE — TAP TO HEAR
-                        </span>
-                        <button
-                          type="button"
-                          aria-label="Preview Brendon's voice"
-                          onClick={() => changeVoiceStyle(voiceStyle)}
-                          className="plate-sm shrink-0 bg-[#ff6200] px-2.5 py-1 text-[11px] font-extrabold text-white"
-                        >
-                          ▶ PREVIEW
-                        </button>
-                      </div>
-                      <div className="mt-1.5 flex flex-wrap gap-1.5" role="group" aria-label="Brendon's voice style">
-                        {VOICE_OPTIONS.map((o) => (
-                          <button
-                            key={o.id}
-                            type="button"
-                            aria-pressed={voiceStyle === o.id}
-                            aria-label={`Brendon voice ${o.label} — ${o.blurb}`}
-                            onClick={() => changeVoiceStyle(o.id)}
-                            className={`plate-sm px-2.5 py-1.5 text-[12px] font-bold ${
-                              voiceStyle === o.id
-                                ? "bg-[#ff6200] text-white"
-                                : "bg-white/10 text-white/80"
-                            }`}
-                          >
-                            {o.label}
-                          </button>
-                        ))}
-                      </div>
-                      <span role="status" className="mt-1 block text-[11.5px] font-semibold text-emerald-300">
-                        {voiceStatus}
-                      </span>
-                    </div>
 
                     <input
                       {...FIELDS.createRoom.name}
@@ -3981,7 +3879,7 @@ export function App() {
                       </span>
                     </button>
                     <div className="mt-2 font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
-                      🛸 FLYING FUN — PICK YOUR AIRCRAFT
+                      🛸 FLYING FUN
                     </div>
                     <div className="mt-1.5 grid grid-cols-2 gap-1.5">
                       {AIRCRAFT_BUTTONS.map(({ id, label, bg, blurb }) => (
@@ -4018,35 +3916,13 @@ export function App() {
                       </span>
                     </button>
                     <p className="mt-1.5 text-[12px] leading-snug text-[var(--dim)]">
-                      Flying Fun: the whole building is open,
-                      the map runs way out past the yard and up
-                      high, and the place is cluttered with
-                      landing strips, pads and giant dock stuff
-                      to thread — coffee mug handle, roof donut,
-                      tire tunnel, cardboard box tunnel, tape
-                      roll over the pond. Walls, trailers and
-                      roofs are solid, so mind the gaps. Helis
-                      fly WARDOGS-style (Little Bird agile, DG
-                      Bubble floaty, UH-1Y heavy), K kills the
-                      engine for an autorotation glide, C sits
-                      you in the cockpit, M swaps aircraft
-                      mid-flight. Your character stands on the
-                      pilot line with goggles + transmitter.
-                      Co-op RC puts the whole crew up there
-                      together: one person creates the room,
-                      everyone else joins with the code.
+                      Whole building and yard open. K autorotation ·
+                      C cockpit · M swap aircraft.
                     </p>
                     <HotasChip onOpen={() => setMenuTab("settings")} />
                     <p className="mt-2 text-[12px] leading-snug text-[var(--dim)]">
-                      Dock: break inbound, dimension every skid, load
-                      your own door (orange drop-off box out front)
-                      before cutoff. Customer freight? Reverse down
-                      the ramp. Hostler: spot 53′
-                      vans square — tug test, gear, glad hands, chocks.
-                      Road semis roll in and hook yard vans, so watch
-                      the lanes. In a co-op party the hostler fills
-                      the crew's doors: empty doors wait for a spotted
-                      van, full doors get pulled. Team game?{" "}
+                      Break inbound, dimension every skid, load your
+                      door before cutoff. Team game?{" "}
                       <button
                         type="button"
                         aria-label="Open co-op menu"
@@ -4083,10 +3959,8 @@ export function App() {
                       🔧 GARAGE — PIMP YOUR RIDE
                     </div>
                     <p className="mt-1 text-[12px] leading-snug text-[var(--dim)]">
-                      Pick a vehicle — she spins in the scene so
-                      you can see every change. Paint, accent and
-                      accessories save automatically and ride
-                      with you into shifts, Flying Fun and co-op.
+                      Pick a vehicle — paint and accessories save
+                      automatically.
                     </p>
                     <div className="mt-2 grid grid-cols-3 gap-1.5"
                       role="group" aria-label="Garage vehicle">
@@ -4224,26 +4098,15 @@ export function App() {
                     <p className="mt-1.5 text-[12px] leading-snug text-[var(--dim)]">
                       {coopUiMode === "rc" ? (
                         <>
-                          Everyone flies the clear dock together — no
-                          NPCs, no freight, no clock.{" "}
-                          {roomCode
-                            ? "Share the room code and friends join from their own device — joining mid-flight drops them straight into the air with the crew."
-                            : "Create an RC room and share the code, or type a friend's code below to join theirs. Host starts the session; joining mid-flight drops you straight into the air with the crew."}{" "}
-                          Pick your aircraft below (M swaps
-                          mid-flight, K kills a heli engine for
-                          autorotation). You're{" "}
+                          Everyone flies together — no clock. Share
+                          the code; joining mid-flight drops you in
+                          with the crew. You're{" "}
                           <b className="text-white">{characterLabel}</b>.
                         </>
                       ) : (
                         <>
-                          Create a room, share the code, friends join
-                          from their own phone or browser. Host
-                          starts; joining mid-shift keeps the team's
-                          progress. AI crew fills empty roles and
-                          drops out as people join. Press N mid-shift
-                          to deploy your aircraft (M swaps)
-                          — teammates see you fly the terminal.
-                          You're{" "}
+                          Create a room, share the code, host starts.
+                          AI fills empty roles. You're{" "}
                           <b className="text-white">{characterLabel}</b> —
                           change character on the Play tab.
                         </>
@@ -4548,12 +4411,7 @@ export function App() {
                 {menuTab === "settings" && (
                   <div className="flex flex-col gap-1.5 lg:grid lg:grid-cols-2 lg:items-start lg:gap-3">
                     <div className="bg-emerald-900/40 px-3 py-2 text-[12px] font-semibold text-emerald-200">
-                      💾 Settings save automatically — HOTAS tuning
-                      and binds, keybinds, character, lift colour,
-                      audio, weather and toggles are kept on this
-                      device and on the server under your player
-                      profile, so everything is exactly how you
-                      left it when you come back.
+                      💾 Settings save automatically.
                     </div>
                     <div className="bg-white/5 px-3 py-2">
                       <div className="flex items-center gap-3">
@@ -4561,7 +4419,7 @@ export function App() {
                           <div className="text-[13px] font-bold text-white">Brendon's voice</div>
                           <div className="text-[11.5px] leading-snug text-[var(--dim)]">
                             {voiceOn
-                              ? "Loud, and it comes from Brendon himself on the dock — turn toward him and you'll hear where he's standing. Banner shows either way."
+                              ? "Comes from Brendon himself on the dock."
                               : "Silent. His banner still shows."}
                           </div>
                         </div>
@@ -4601,27 +4459,6 @@ export function App() {
                           ▶ TEST VOICE
                         </button>
                       </div>
-                      <div className="mt-2 text-[12px] font-semibold text-[var(--dim)]">
-                        Voice style — tap to hear it
-                      </div>
-                      <div className="mt-1 flex flex-wrap gap-1.5" role="group" aria-label="Brendon's voice style">
-                        {VOICE_OPTIONS.map((o) => (
-                          <button
-                            key={o.id}
-                            type="button"
-                            aria-pressed={voiceStyle === o.id}
-                            aria-label={`Brendon voice: ${o.label} — ${o.blurb}`}
-                            onClick={() => changeVoiceStyle(o.id)}
-                            className={`plate-sm px-2.5 py-1.5 text-[12px] font-bold ${
-                              voiceStyle === o.id
-                                ? "bg-[#ff6200] text-white"
-                                : "bg-white/10 text-white/80"
-                            }`}
-                          >
-                            {o.label}
-                          </button>
-                        ))}
-                      </div>
                       <span role="status" className="mt-1 block text-[12px] font-semibold text-emerald-300">
                         {voiceStatus}
                       </span>
@@ -4631,21 +4468,9 @@ export function App() {
                         📻 Dock radio — live stations
                       </div>
                       <div className="text-[11.5px] leading-snug text-[var(--dim)]">
-                        Real live radio from the boombox at Chantelle's
-                        center dock stand, so the songs are never the
-                        same twice. It sounds like it's coming from
-                        that radio: loudest at the stand, panning and
-                        muffling as you work away from it, dull out
-                        in the yard. Walk up to the stand on foot to
-                        switch stations and turn it down. Paradise
-                        Rock starts the shift at 15% — the menu has
-                        its own Freight Life song, and the radio
-                        stays muted until you clock in. The semi's dash radio plays
-                        the same station in sync at 3% in the cab,
-                        and the whole crew hears the same station.
-                        Party flips the dock high-bays into party
-                        lights 🎉 and Reggae turns them red, yellow
-                        and green.
+                        Live radio from Chantelle's dock stand —
+                        walk up to it on foot to switch stations.
+                        Party = party lights 🎉
                         {hud?.radio.station && hud.radio.station !== "off"
                           ? ` Now: ${hud.radio.label}.`
                           : " Currently off."}
@@ -4704,10 +4529,8 @@ export function App() {
                         ✨ Graphics quality
                       </div>
                       <div className="text-[11.5px] leading-snug text-[var(--dim)]">
-                        Modern render chain: contact occlusion (GTAO),
-                        bloom on lamps and beacons, filmic grade, up
-                        to a 1440p buffer. Auto sheds effects before
-                        resolution to hold smooth frames on your GPU.
+                        Auto holds smooth frames; Ultra is the
+                        full look on a real GPU.
                         {hud ? ` Running: ${hud.perf.quality} · ${hud.perf.fps} fps.` : ""}
                       </div>
                       <div className="mt-2 flex gap-1.5" role="group" aria-label="Graphics quality">
@@ -4737,9 +4560,7 @@ export function App() {
                         🌆 Yard weather — dusk shift
                       </div>
                       <div className="text-[11.5px] leading-snug text-[var(--dim)]">
-                        Clear dusk, rain, or snow over the yard. Wet
-                        concrete and puddles streak the yard lights;
-                        inside the dock stays dry.
+                        Clear dusk, rain, or snow over the yard.
                       </div>
                       <div className="mt-2 flex gap-1.5" role="group" aria-label="Yard weather">
                         {([
