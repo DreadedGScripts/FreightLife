@@ -3,11 +3,12 @@
 // office, safety signage — the standard LTL freight center layout.
 import * as THREE from "three";
 import {
-  MAT, ball, box, buildHead, canvasTex, contactShadow, cyl, glowSprite,
+  MAT, armholeTrim, ball, box, buildHead, canvasTex, contactShadow,
+  curvedChestPanel, cyl, ellipticalBand, glowSprite,
   hash01, hose, isLowDetail, mat,
-  mergeStaticMeshes, rbox, rodBetween, rr, rnd, pick, signTexture,
-  vestShell,
-  woodMaterial, type CharacterLook,
+  mergeStaticMeshes, rbox, rodBetween, rr, rnd, pick, shirtTorso,
+  signTexture, vestShell,
+  woodMaterial, type CharacterLook
 } from "./builders";
 
 export const HALL = { halfW: 42, north: -26, south: 26, height: 9 };
@@ -1189,7 +1190,17 @@ export function buildWarehouse(): WarehouseRig {
     d.add(rbox(1.05, 2.2, 0.09, mat(0x37424e, 0.55, 0.4), 0, 1.1, 0, 0.02));
     d.add(box(0.34, 0.5, 0.03, winMat, 0, 1.62, -0.055));
     d.add(ball(0.035, MAT.chrome, 0.4, 1.05, -0.08));
-    d.add(box(1.7, 0.07, 0.85, MAT.darkSteel, 0, 2.42, -0.42));
+    const canopy = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.95, 0.95, 1.7, 20, 1, true,
+        Math.PI * 0.55, Math.PI * 0.22),
+      new THREE.MeshStandardMaterial({
+        color: 0x37424e, roughness: 0.55, metalness: 0.5,
+        side: THREE.DoubleSide,
+      }));
+    canopy.rotation.z = Math.PI / 2;
+    canopy.position.set(0, 1.55, 0.1);
+    canopy.castShadow = true;
+    d.add(canopy);
     const exit = sign(["EXIT"], "#c0272d", "#ffffff", 0.62, 0.3);
     exit.position.set(0, 2.72, -0.1);
     exit.rotation.y = Math.PI;
@@ -1200,8 +1211,8 @@ export function buildWarehouse(): WarehouseRig {
   for (const [cx, cz] of [
     [-42, -26], [-42, 26], [70, -26], [70, 26],
   ] as const) {
-    group.add(box(0.34, HALL.height, 0.34, MAT.darkSteel,
-      cx, HALL.height / 2, cz));
+    group.add(cyl(0.24, 0.24, HALL.height, MAT.darkSteel,
+      cx, HALL.height / 2, cz, 18));
   }
   for (const dx of [-30, -6, 18, 42, 66]) {
     for (const dz of [HALL.north - 0.32, HALL.south + 0.32]) {
@@ -1323,10 +1334,10 @@ export function buildWarehouse(): WarehouseRig {
   });
   for (const cx of [-28, -14, 14, 28, 42, 56]) {
     for (const cz of [-12, 12]) {
-      group.add(box(0.42, HALL.height, 0.42, colMat, cx, HALL.height / 2, cz));
-      group.add(box(0.5, 1.1, 0.5, new THREE.MeshStandardMaterial({
+      group.add(rbox(0.42, HALL.height, 0.42, colMat, cx, HALL.height / 2, cz, 0.07));
+      group.add(rbox(0.5, 1.1, 0.5, new THREE.MeshStandardMaterial({
         color: 0xf5c518, roughness: 0.55,
-      }), cx, 0.55, cz));
+      }), cx, 0.55, cz, 0.09));
       colliders.push({ minX: cx - 0.35, maxX: cx + 0.35, minZ: cz - 0.35, maxZ: cz + 0.35, top: HALL.height });
       bollard(group, cx + 0.75, cz + 0.75);
       bollard(group, cx - 0.75, cz - 0.75);
@@ -1385,10 +1396,10 @@ export function buildWarehouse(): WarehouseRig {
     const dir = doorDir(def); // outward: -1 north, +1 south
     const faceRot = dir > 0 ? Math.PI : 0; // signs face into the hall
     // door frame + number sign + bumpers + dock plate
-    group.add(box(3.9, 0.35, 0.42, MAT.darkSteel, def.x, 4.0, (wz - dir * 0.05)));
+    group.add(rbox(3.9, 0.35, 0.42, MAT.darkSteel, def.x, 4.0, (wz - dir * 0.05), 0.06));
     for (const s of [-1, 1]) {
-      group.add(box(0.32, 4.05, 0.42, MAT.darkSteel, def.x + s * 1.88, 2.0, (wz - dir * 0.05)));
-      group.add(box(0.34, 0.55, 0.24, MAT.rubber, def.x + s * 1.35, 0.35, (wz + dir * 0.28)));
+      group.add(rbox(0.32, 4.05, 0.42, MAT.darkSteel, def.x + s * 1.88, 2.0, (wz - dir * 0.05), 0.06));
+      group.add(rbox(0.34, 0.55, 0.24, MAT.rubber, def.x + s * 1.35, 0.35, (wz + dir * 0.28), 0.07));
       bollard(group, def.x + s * 2.15, (wz - dir * 1.15));
     }
     // ONE sign per door: number + role together (David: signs
@@ -1698,9 +1709,18 @@ export function buildWarehouse(): WarehouseRig {
       trailerGroup.add(box(0.04, 0.5, TRAILER.depth, MAT.woodDark,
         def.x + s * (TRAILER.width / 2 - 0.04), 0.34, tz));
     }
-    const tRoof = box(TRAILER.width + 0.12, 0.07, TRAILER.depth, trailerInner,
-      def.x, TRAILER.height + 0.12, tz);
+    const tRoof = rbox(TRAILER.width + 0.12, 0.07, TRAILER.depth, trailerInner,
+      def.x, TRAILER.height + 0.12, tz, 0.035);
     trailerGroup.add(tRoof);
+    for (const s of [-1, 1]) {
+      const rail = cyl(0.06, 0.06, TRAILER.depth, MAT.steel,
+        def.x + s * (TRAILER.width / 2 + 0.03), TRAILER.height + 0.1, tz, 12);
+      rail.rotation.x = Math.PI / 2;
+      trailerGroup.add(rail);
+      trailerGroup.add(cyl(0.065, 0.065, TRAILER.height, MAT.steel,
+        def.x + s * (TRAILER.width / 2 + 0.04), TRAILER.height / 2,
+        wz + dir * 0.05, 12));
+    }
     // roof bows, wall ribs between E-track posts, floor wear strips
     for (let i = 0; i < 9; i++) {
       const bz = wz + dir * (1.2 + i * 1.75);
@@ -1941,7 +1961,7 @@ export function buildWarehouse(): WarehouseRig {
     scanner.add(box(0.16, 0.1, 4.6, new THREE.MeshStandardMaterial({
       color: 0xf5c518, roughness: 0.6,
     }), s * 1.66, 0.05, 0));
-    scanner.add(box(0.34, 3.6, 0.5, MAT.purplePaint, s * 2.05, 1.8, 0));
+    scanner.add(rbox(0.34, 3.6, 0.5, MAT.purplePaint, s * 2.05, 1.8, 0, 0.09));
     scanner.add(box(0.2, 0.5, 0.34, MAT.darkSteel, s * 1.84, 2.5, 0)); // sensor head
     scanner.add(box(0.2, 0.5, 0.34, MAT.darkSteel, s * 1.84, 1.3, 0));
     for (const sy of [1.3, 2.5]) {
@@ -1962,7 +1982,7 @@ export function buildWarehouse(): WarehouseRig {
       minZ: SCANNER.z - 0.4, maxZ: SCANNER.z + 0.4,
     });
   }
-  scanner.add(box(4.5, 0.5, 0.56, MAT.purplePaint, 0, 3.75, 0));
+  scanner.add(rbox(4.5, 0.5, 0.56, MAT.purplePaint, 0, 3.75, 0, 0.12));
   solid(SCANNER.x - 2.25, SCANNER.x + 2.25, 3.45, 4.05,
     SCANNER.z - 0.32, SCANNER.z + 0.32, "the scanner arch");
   const dwsSign = sign(["WEIGH + DIMENSION", "STOP ON SCALE"], "#4d148c", "#ffffff", 3.6, 0.78, "#ff6200");
@@ -2061,7 +2081,15 @@ export function buildWarehouse(): WarehouseRig {
       }, [1, 2]),
       roughness: 0.92,
     }), px, (stackH * 0.145) / 2, pz);
+    stack.rotation.y = (hash01(px * 7 + pz) - 0.5) * 0.06;
     group.add(stack);
+    // top pallet reads as slats, not a slab
+    for (let sl = 0; sl < 5; sl++) {
+      const slat = rbox(1.22, 0.025, 0.14, MAT.wood,
+        px, stackH * 0.145 + 0.013, pz - 0.42 + sl * 0.21, 0.008);
+      slat.rotation.y = stack.rotation.y;
+      group.add(slat);
+    }
     colliders.push({ minX: px - 0.8, maxX: px + 0.8, minZ: pz - 0.7, maxZ: pz + 0.7, top: stackH * 0.145 });
   }
   const wrapper = new THREE.Group();
@@ -2076,6 +2104,43 @@ export function buildWarehouse(): WarehouseRig {
     group.add(cone);
     group.add(cyl(0.115, 0.145, 0.14, MAT.whitePaint, cx, 0.32, cz, 16));
     group.add(box(0.36, 0.03, 0.36, MAT.orangePaint, cx, 0.015, cz));
+  }
+  { // one cone knocked over by the dimensioner — dock life
+    const tipped = new THREE.Group();
+    tipped.position.set(7.6, 0.19, 9.8);
+    tipped.rotation.set(0, 0.7, Math.PI / 2 - 0.06);
+    tipped.add(cyl(0.03, 0.19, 0.55, MAT.orangePaint, 0, 0, 0, 16));
+    tipped.add(cyl(0.115, 0.145, 0.14, MAT.whitePaint, 0, 0.04, 0, 16));
+    tipped.add(rbox(0.36, 0.03, 0.36, MAT.orangePaint, 0, -0.29, 0, 0.01));
+    group.add(tipped);
+  }
+  // dumpsters west of the office (clear of door 41's trailer), lids shut, casters + ribs + signage
+  for (const [dx, dz, dcol] of [[-43.6, 35.2, 0x2e5b46], [-43.6, 32.6, 0x37424e]] as const) {
+    const dump = new THREE.Group();
+    dump.position.set(dx, 0, dz);
+    const dMat = new THREE.MeshStandardMaterial({
+      color: dcol, roughness: 0.62, metalness: 0.45,
+    });
+    dump.add(rbox(1.15, 1.18, 2.05, dMat, 0, 0.72, 0, 0.05));
+    for (const lz of [-0.52, 0.52]) {
+      const lid = rbox(1.2, 0.09, 1.0, MAT.blackPlastic, 0, 1.36, lz, 0.035);
+      lid.rotation.x = lz > 0 ? 0.045 : -0.02;
+      dump.add(lid);
+    }
+    for (let rib = 0; rib < 4; rib++) {
+      dump.add(box(0.04, 1.05, 0.09, dMat, 0.59, 0.72, -0.78 + rib * 0.52));
+    }
+    for (const [cx2, cz2] of [[-0.42, -0.85], [0.42, -0.85], [-0.42, 0.85], [0.42, 0.85]] as const) {
+      const caster = cyl(0.09, 0.09, 0.06, MAT.rubber, cx2, 0.09, cz2, 12);
+      caster.rotation.z = Math.PI / 2;
+      dump.add(caster);
+    }
+    const dSign = sign(["FREIGHTLINE", "NO DUMPING"], "#f2f0ea", "#23262b", 0.85, 0.42);
+    dSign.position.set(0.6, 0.85, 0);
+    dSign.rotation.y = Math.PI / 2;
+    dump.add(dSign);
+    group.add(dump);
+    colliders.push({ minX: dx - 0.65, maxX: dx + 0.65, minZ: dz - 1.1, maxZ: dz + 1.1, top: 1.42 });
   }
   for (let i = 0; i < 5; i++) {
     const bx = -41.1 + (i % 3) * 0.72;
@@ -2191,8 +2256,13 @@ export function buildPerson(opts: PersonOptions): PersonRig {
   const torsoIn = new THREE.Group();
   torsoIn.position.y = -0.82;
   torso.add(torsoIn);
-  // shirt body with shoulders and (for Noah) a proper belly
-  const chest = rbox(torsoW, 0.64, torsoD, shirtMat, 0, 1.14, 0, 0.09);
+  // shirt body: lathed elliptical torso (not a box — box corners
+  // clipped through the elliptical vest at every diagonal), with
+  // belly/chest forms for Noah/Chantelle. Vest shell below is the
+  // same profile family scaled +34mm, same centre and height, so
+  // it rides over the shirt with clearance all the way round.
+  const chest = shirtTorso(torsoW, torsoD, 0.62, shirtMat);
+  chest.position.y = 1.14;
   torsoIn.add(chest);
   if (heavy) {
     torsoIn.add(ball(0.25, shirtMat, 0, 0.98, -0.14, 1.22, 1.08, 0.88));
@@ -2203,83 +2273,92 @@ export function buildPerson(opts: PersonOptions): PersonRig {
       torsoIn.add(ball(0.115, shirtMat, sx * 0.098, 1.24, -0.13,
         0.92, 0.95, 0.85));
     }
-    torsoIn.add(rbox(torsoW * 0.82, 0.2, torsoD * 0.9, shirtMat, 0, 0.92, 0, 0.07));
   }
   if (opts.hoodie || opts.supreme) {
     // Bryant's worn hoodie / Brock's Supreme sweatshirt under the
-    // vest: hood lump, kangaroo pocket, drawstrings, frayed hem
+    // vest: hood lump, kangaroo pocket, drawstrings, frayed hem.
+    // Pocket + drawstrings are SHIRT layer under the vest shell —
+    // the pocket is bent to the shirt curve so its corners stay
+    // inside the vest; only hood lump + hem below the vest show.
     const hoodieMat = opts.supreme ? shirtMat : mat(0x4a4238, 0.98);
     torsoIn.add(ball(0.17, hoodieMat, 0, 1.42, 0.16, 1.15, 0.8, 0.75));
-    // kangaroo pocket + drawstrings are SHIRT layer: the vest goes
-    // over them (David), so they sit on the shirt surface, under
-    // the vest shell — only the hood lump and hem below the vest
-    // hem stay visible
-    torsoIn.add(rbox(torsoW * 0.72, 0.2, 0.05, hoodieMat, 0, 0.94, -torsoD / 2 + 0.012, 0.02));
+    const pocket = curvedChestPanel(torsoW * 0.66, 0.2, torsoW, torsoD,
+      hoodieMat, 0.006, 0, 0.03);
+    pocket.position.y = 0.94;
+    torsoIn.add(pocket);
     for (const s of [-1, 1]) {
       torsoIn.add(rodBetween(
-        new THREE.Vector3(s * 0.06, 1.4, -torsoD / 2 - 0.008),
-        new THREE.Vector3(s * 0.09, 1.16, -torsoD / 2 - 0.012),
+        new THREE.Vector3(s * 0.06, 1.4, -torsoD / 2 - 0.004),
+        new THREE.Vector3(s * 0.09, 1.16, -torsoD / 2 - 0.006),
         0.011, mat(0xc9c2b4, 0.95),
       ));
     }
-    torsoIn.add(box(torsoW + 0.03, 0.07, torsoD + 0.04, hoodieMat, 0, 0.84, 0));
+    torsoIn.add(ellipticalBand(
+      torsoW / 2 + 0.012, torsoD / 2 + 0.012, 0.07, hoodieMat, 0.84));
   }
-  // hi-vis vest formed to the body (David: not a bigger box — it
-  // forms around the belly like before). Chest panels hug the chest;
-  // on a heavy build the vest's lower half is a shell the same shape
-  // as the belly, a hair larger, so it wraps the curve instead of
-  // floating a flat panel out in front of the whole torso.
-  const vestFrontZ = -torsoD / 2 - 0.014;
+  // vest forms around belly/chest: same shape as the shirt form
+  // under it, clearly larger, so it wraps the curve instead of
+  // floating a flat panel out in front of the whole torso
   if (heavy) {
-    torsoIn.add(ball(0.262, vestMat, 0, 0.98, -0.14, 1.22, 1.08, 0.88));
+    torsoIn.add(ball(0.27, vestMat, 0, 0.98, -0.14, 1.22, 1.08, 0.88));
   }
   if (opts.female) {
-    // vest shell formed around the chest (David: Chantelle's chest
-    // was sticking through the flat vest panels — same fix as
-    // Noah's belly): a hair larger than the chest shape under it
     for (const sx of [-1, 1]) {
-      torsoIn.add(ball(0.127, vestMat, sx * 0.098, 1.24, -0.13,
+      torsoIn.add(ball(0.133, vestMat, sx * 0.098, 1.24, -0.13,
         0.92, 0.95, 0.85));
     }
-    torsoIn.add(rbox(torsoW * 0.86, 0.22, torsoD * 0.96, vestMat,
-      0, 0.92, 0, 0.07));
   }
-  // fitted vest shell following this character's torso (David:
-  // not square) — belly/chest shells above form the front where
-  // the build needs it, the lathed shell wraps everything else
   const vest = vestShell(torsoW, torsoD, 0.62, vestMat);
-  vest.position.set(0, 1.14, 0.008);
+  vest.position.set(0, 1.14, 0);
   torsoIn.add(vest);
+  // armhole trim where the sleeves exit the vest
+  for (const s of [-1, 1]) {
+    const trim = armholeTrim(heavy ? 0.098 : slim ? 0.066 : 0.08, vestMat);
+    trim.position.set(s * (torsoW / 2 + 0.014), 1.38, 0);
+    torsoIn.add(trim);
+  }
   if (opts.worn) {
     for (const s of [-1, 1]) {
-      torsoIn.add(box(torsoW * 0.24, 0.14, 0.012, mat(0x6e5638, 0.98),
-        s * torsoW * 0.3, 1.28, vestFrontZ - 0.008));
+      const patch = curvedChestPanel(torsoW * 0.24, 0.14,
+        torsoW + 0.068, torsoD + 0.068, mat(0x6e5638, 0.98),
+        0.004, s * torsoW * 0.3, 0.01);
+      patch.position.y = 1.28;
+      torsoIn.add(patch);
     }
   }
   if (heavy || opts.female) {
     // extra reflective ring around the belly/chest form itself
     const [ry, rrx, rrz, rcz] = heavy
-      ? [0.98, 0.345, 0.245, -0.14] as const
-      : [1.24, 0.275, 0.212, -0.055] as const;
+      ? [0.98, 0.352, 0.252, -0.14] as const
+      : [1.24, 0.282, 0.218, -0.055] as const;
     const band = new THREE.Mesh(
-      new THREE.CylinderGeometry(1, 1, 0.055, 36, 1, true), MAT.chrome);
+      new THREE.CylinderGeometry(1, 1, 0.055, 44, 1, true), MAT.chrome);
     band.position.set(0, ry, rcz);
     band.scale.set(rrx, 1, rrz);
     band.receiveShadow = true;
     torsoIn.add(band);
   }
   if (opts.badge) {
-    // badge clipped ON the vest, flush with the shell front
-    torsoIn.add(rbox(0.09, 0.13, 0.015, MAT.whitePaint, torsoW * 0.28, 1.3, vestFrontZ - 0.012, 0.008));
-    torsoIn.add(box(0.07, 0.035, 0.008, MAT.purplePaint, torsoW * 0.28, 1.345, vestFrontZ - 0.02));
+    // badge clipped ON the vest, bent flush with the shell front
+    const badge = curvedChestPanel(0.09, 0.13,
+      torsoW + 0.068, torsoD + 0.068, MAT.whitePaint,
+      0.005, torsoW * 0.28, 0.014);
+    badge.position.y = 1.3;
+    torsoIn.add(badge);
+    const badgeTop = curvedChestPanel(0.07, 0.035,
+      torsoW + 0.068, torsoD + 0.068, MAT.purplePaint,
+      0.014, torsoW * 0.28, 0.008);
+    badgeTop.position.y = 1.345;
+    torsoIn.add(badgeTop);
     torsoIn.add(rodBetween(
-      new THREE.Vector3(0.05, 1.46, -torsoD / 2 - 0.03),
-      new THREE.Vector3(torsoW * 0.28, 1.38, -torsoD / 2 - 0.03),
+      new THREE.Vector3(0.05, 1.46, -torsoD / 2 - 0.045),
+      new THREE.Vector3(torsoW * 0.28, 1.38, -torsoD / 2 - 0.055),
       0.008, mat(0x17181a, 0.9),
     ));
   }
   if (opts.supreme) {
-    // Supreme box logo on the sweatshirt, UNDER the vest (David)
+    // Supreme box logo on the sweatshirt, UNDER the vest (David),
+    // bent to the shirt so the corners can't clip through
     const logoTex = canvasTex(256, 64, (g, w, h) => {
       g.fillStyle = "#c8102e";
       g.fillRect(0, 0, w, h);
@@ -2289,17 +2368,18 @@ export function buildPerson(opts: PersonOptions): PersonRig {
       g.textBaseline = "middle";
       g.fillText("Supreme", w / 2, h / 2 + 2);
     });
-    const logo = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.34, 0.085),
-      new THREE.MeshStandardMaterial({ map: logoTex, roughness: 0.85 }));
-    logo.position.set(0, 1.3, -torsoD / 2 - 0.006);
-    logo.rotation.y = Math.PI;
+    const logo = curvedChestPanel(0.34, 0.085, torsoW, torsoD,
+      new THREE.MeshStandardMaterial({ map: logoTex, roughness: 0.85 }),
+      0.006, 0, 0.016);
+    logo.position.y = 1.31;
     torsoIn.add(logo);
   }
-  // hips + belt
-  torsoIn.add(rbox(torsoW * 0.9, 0.24, torsoD * 0.96, pantsMat, 0, 0.76, 0, 0.07));
-  torsoIn.add(box(torsoW * 0.92, 0.055, torsoD + 0.02, mat(0x2a2118, 0.85), 0, 0.875, 0));
-  torsoIn.add(box(0.09, 0.045, 0.02, MAT.chrome, 0, 0.875, -torsoD / 2 - 0.02));
+  // hips + belt: elliptical bands, no box corners under the vest
+  torsoIn.add(ellipticalBand(torsoW * 0.45, torsoD * 0.48, 0.24, pantsMat, 0.76));
+  torsoIn.add(ellipticalBand(torsoW * 0.46, torsoD * 0.52, 0.055,
+    mat(0x2a2118, 0.85), 0.875));
+  torsoIn.add(rbox(0.09, 0.045, 0.02, MAT.chrome, 0, 0.875,
+    -torsoD * 0.52 - 0.008, 0.008));
 
   if (opts.backpack) {
     // Bryant's whole life in one pack: main bag, bedroll, side pockets,
@@ -2314,11 +2394,11 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     for (const s of [-1, 1]) {
       torsoIn.add(rbox(0.1, 0.3, 0.18, packMat, s * 0.25, 1.08, torsoD / 2 + 0.14, 0.035));
       torsoIn.add(rodBetween(
-        new THREE.Vector3(s * torsoW * 0.32, 1.44, -torsoD / 2 - 0.04),
-        new THREE.Vector3(s * torsoW * 0.36, 0.92, -torsoD / 2 - 0.05),
+        new THREE.Vector3(s * torsoW * 0.32, 1.44, -torsoD / 2 - 0.055),
+        new THREE.Vector3(s * torsoW * 0.36, 0.92, -torsoD / 2 - 0.06),
         0.028, mat(0x2e3628, 0.98),
       ));
-      torsoIn.add(box(0.07, 0.09, 0.03, MAT.darkSteel, s * torsoW * 0.35, 1.12, -torsoD / 2 - 0.042));
+      torsoIn.add(rbox(0.07, 0.09, 0.03, MAT.darkSteel, s * torsoW * 0.35, 1.12, -torsoD / 2 - 0.062, 0.01));
     }
     const mug = cyl(0.04, 0.035, 0.09, mat(0xb03a2e, 0.6, 0.3), 0.29, 0.86, torsoD / 2 + 0.17, 14);
     torsoIn.add(rodBetween(
@@ -2333,7 +2413,7 @@ export function buildPerson(opts: PersonOptions): PersonRig {
   head.position.set(0, 1.62, 0);
   group.add(head);
   group.add(cyl(0.055, 0.068, 0.16, skinMat, 0, 1.47, 0, 12));
-  const collar = new THREE.Mesh(new THREE.TorusGeometry(0.095, 0.03, 8, 18), shirtMat);
+  const collar = new THREE.Mesh(new THREE.TorusGeometry(0.084, 0.026, 10, 24), shirtMat);
   collar.position.set(0, 1.44, 0);
   collar.rotation.x = Math.PI / 2 - 0.12;
   group.add(collar);
@@ -2422,11 +2502,10 @@ export function buildPerson(opts: PersonOptions): PersonRig {
       g.fillRect(w / 2 - 20, 181, 17, 52);
       g.fillRect(w / 2 + 3, 181, 17, 52);
     });
-    const tee = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.36, 0.36),
-      new THREE.MeshStandardMaterial({ map: teeTex, roughness: 0.92 }));
-    tee.position.set(0, 1.16, -torsoD / 2 - 0.006);
-    tee.rotation.y = Math.PI;
+    const tee = curvedChestPanel(0.36, 0.36, torsoW, torsoD,
+      new THREE.MeshStandardMaterial({ map: teeTex, roughness: 0.92 }),
+      0.006, 0, 0.016);
+    tee.position.y = 1.16;
     torsoIn.add(tee);
   }
   let beerCan: THREE.Group | undefined;
@@ -2500,7 +2579,7 @@ export function buildPerson(opts: PersonOptions): PersonRig {
       pivot.add(box(0.09, 0.13, 0.02, mat(0x6e5638, 0.98),
         side * 0.03, -0.3, -thighR - 0.005));
     }
-    const boot = rbox(0.115, 0.1, 0.3, shoeMat, 0, -0.755, -0.055, 0.035);
+    const boot = rbox(0.115, 0.1, 0.3, shoeMat, 0, -0.755, -0.055, 0.045);
     pivot.add(boot);
     if (opts.jeremy) {
       // brown work-boot shafts (David: Jeremy needs brown boots)
@@ -2512,7 +2591,7 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     // steel toe cap sheen + reflective heel strip + tread lugs
     pivot.add(ball(0.052, mat(0x3a3f46, 0.35, 0.6), 0, -0.755, -0.205, 0.92, 0.62, 0.8));
     pivot.add(box(0.1, 0.03, 0.015, MAT.chrome, 0, -0.73, 0.125));
-    pivot.add(box(0.125, 0.04, 0.32, MAT.rubber, 0, -0.795, -0.055));
+    pivot.add(rbox(0.125, 0.04, 0.32, MAT.rubber, 0, -0.795, -0.055, 0.018));
     for (let tI = 0; tI < 5; tI++) {
       pivot.add(box(0.13, 0.018, 0.035, MAT.rubber, 0, -0.81, -0.18 + tI * 0.07));
     }
@@ -2527,7 +2606,9 @@ export function buildPerson(opts: PersonOptions): PersonRig {
   }
   const legL = leg(-1);
   const legR = leg(1);
-  mergeStaticMeshes(head);
+  mergeStaticMeshes(head,
+    new Set<THREE.Object3D>(
+      (head.userData.lids as THREE.Object3D[] | undefined) ?? []));
   mergeStaticMeshes(armL);
   mergeStaticMeshes(armR);
   mergeStaticMeshes(legL);
@@ -2540,12 +2621,14 @@ export function buildPerson(opts: PersonOptions): PersonRig {
 
 export function animateWalk(p: PersonRig, phase: number, amount: number) {
   const s = Math.sin(phase) * 0.55 * amount;
-  p.legL.rotation.x = s;
-  p.legR.rotation.x = -s;
+  // slight asymmetry + heel-lift lag so strides read human, not metronome
+  p.legL.rotation.x = s + Math.sin(phase * 2 + 0.4) * 0.045 * amount;
+  p.legR.rotation.x = -s + Math.sin(phase * 2 + Math.PI + 0.4) * 0.045 * amount;
   // knees soften the swing; arms counter-swing with a little
   // outward sway and elbow bend so nobody marches like a robot
-  p.armL.rotation.x = -s * 0.8;
-  p.armR.rotation.x = s * 0.8;
+  // elbows stay softly bent: arms ride a touch forward of straight
+  p.armL.rotation.x = -s * 0.8 - 0.09 * amount;
+  p.armR.rotation.x = s * 0.8 - 0.09 * amount;
   p.armL.rotation.z = 0.06 + Math.sin(phase) * 0.03 * amount;
   p.armR.rotation.z = -0.06 - Math.sin(phase) * 0.03 * amount;
   p.torso.rotation.z = Math.sin(phase) * 0.035 * amount;
@@ -2553,6 +2636,7 @@ export function animateWalk(p: PersonRig, phase: number, amount: number) {
     Math.sin(phase * 2) * 0.012 * amount; // forward lean + bounce
   p.torso.rotation.y = Math.sin(phase) * 0.05 * amount;
   p.torso.position.y = 0.82 + Math.abs(Math.cos(phase)) * 0.02 * amount;
+  p.torso.position.x = Math.sin(phase) * 0.012 * amount; // weight shift
   p.head.rotation.x = Math.sin(phase * 2 + 0.6) * 0.02 * amount;
   p.head.rotation.z = Math.sin(phase) * 0.018 * amount;
 }
@@ -2609,18 +2693,18 @@ function buildOffice(
   }), -35, -0.03, 32);
   floor.castShadow = false;
   group.add(floor);
-  group.add(box(14.4, 0.18, 12.1, mat(0x8f8c84, 0.9), -35, H + 0.09, 32.15)); // lower roof
+  group.add(rbox(14.6, 0.18, 12.5, mat(0x8f8c84, 0.9), -35, H + 0.09, 32.05, 0.06)); // lower roof, full overhang
   airSolids.push({
     minX: -42.2, maxX: -27.8, minY: H, maxY: H + 0.2,
     minZ: 26.1, maxZ: 38.2, label: "the office roof",
   });
-  group.add(box(13.8, 0.05, 11.8, mat(0xf0eee6, 0.95), -35, H - 0.03, 32)); // ceiling
+  group.add(box(14, 0.05, 12, mat(0xf0eee6, 0.95), -35, H - 0.03, 32)); // ceiling, wall to wall
   const lampMat = new THREE.MeshStandardMaterial({
     color: 0xfff6dd, emissive: 0xffedb8, emissiveIntensity: 1.8, roughness: 0.4,
   });
   for (const lx of [-39.5, -35, -30.5]) {
     for (const lz of [29, 35]) {
-      group.add(box(1.7, 0.05, 0.55, lampMat, lx, H - 0.08, lz));
+      group.add(rbox(1.7, 0.05, 0.55, lampMat, lx, H - 0.08, lz, 0.02));
     }
   }
   const officeLight = new THREE.PointLight(0xffe9c4, 26, 17, 1.7);
@@ -2639,45 +2723,150 @@ function buildOffice(
       : material;
     group.add(box(w, h, d, m, x, y, z));
   };
-  // west + east walls
+  // ---- office shell, complete on all four sides (David: "office
+  // door is missing some walls to it" — the north wall had open
+  // slots between the windows and the door piers, the south
+  // windows were glass decals on a solid wall, and the interior
+  // showed raw exterior corrugated). Every wall now runs pier ->
+  // window -> pier -> door -> pier with sill + header over each
+  // opening, an interior liner, baseboards and framed openings.
+  const linerN = (x: number, w: number, h = H, y = H / 2) =>
+    group.add(box(w, h, 0.04, wallIn, x, y, 26.16));
+  const linerS = (x: number, w: number, h = H, y = H / 2) =>
+    group.add(box(w, h, 0.04, wallIn, x, y, 37.84));
+  // west + east walls + interior liners
   wallSeg(-42, 32, 0.28, 12, H, H / 2, wallOut);
   wallSeg(-28, 32, 0.28, 12, H, H / 2, wallOut);
+  group.add(box(0.04, H, 11.7, wallIn, -41.84, H / 2, 32));
+  group.add(box(0.04, H, 11.7, wallIn, -28.16, H / 2, 32));
   colliders.push({ minX: -42.3, maxX: -41.7, minZ: 26, maxZ: 38 , top: H });
   colliders.push({ minX: -28.3, maxX: -27.7, minZ: 26, maxZ: 38 , top: H });
-  // south wall with exterior entrance gap at x=-35 + windows
-  wallSeg(-38.8, 38, 6.4, 0.28, H, H / 2, wallOut);
-  wallSeg(-31.2, 38, 6.4, 0.28, H, H / 2, wallOut);
+
+  // window unit: glass + frame + sill + mullions, finished both faces
+  const officeWindow = (wx: number, wz: number, w: number, sillY: number, headY: number) => {
+    const cy = (sillY + headY) / 2;
+    const hh = headY - sillY;
+    group.add(box(w, hh, 0.07, glass, wx, cy, wz));
+    group.add(rbox(w + 0.16, 0.1, 0.2, MAT.darkSteel, wx, headY + 0.03, wz, 0.03));
+    group.add(rbox(w + 0.2, 0.09, 0.26, MAT.darkSteel, wx, sillY - 0.03, wz, 0.03));
+    for (const fx of [-w / 2, -w / 6, w / 6, w / 2]) {
+      group.add(box(0.07, hh, 0.13, MAT.darkSteel, wx + fx, cy, wz));
+    }
+    group.add(box(w, 0.06, 0.11, MAT.darkSteel, wx, cy, wz));
+  };
+  // door frame + threshold + curved canopy over each entrance
+  const doorFrame = (wz: number, outDir: 1 | -1) => {
+    for (const jx of [-35.71, -34.29]) {
+      group.add(rbox(0.13, 2.38, 0.42, MAT.darkSteel, jx, 1.19, wz, 0.03));
+    }
+    group.add(rbox(1.56, 0.13, 0.42, MAT.darkSteel, -35, 2.38, wz, 0.03));
+    group.add(box(1.32, 0.03, 0.56, MAT.steel, -35, 0.015, wz));
+    const canopy = new THREE.Group();
+    canopy.position.set(-35, 1.58, wz - outDir * 0.08);
+    if (outDir > 0) canopy.rotation.y = Math.PI;
+    const shell = new THREE.Mesh(
+      new THREE.CylinderGeometry(1.08, 1.08, 2.3, 22, 1, true,
+        Math.PI * 0.55, Math.PI * 0.22),
+      new THREE.MeshStandardMaterial({
+        color: 0x4d148c, roughness: 0.5, metalness: 0.35,
+        side: THREE.DoubleSide,
+      }));
+    shell.rotation.z = Math.PI / 2;
+    shell.castShadow = true;
+    canopy.add(shell);
+    for (const bx of [-0.95, 0.95]) {
+      canopy.add(rodBetween(
+        new THREE.Vector3(bx, 0.72, -0.62),
+        new THREE.Vector3(bx, 0.18, -0.04), 0.02, MAT.darkSteel));
+    }
+    const lamp = ball(0.055, MAT.headlamp, 0, 0.86, -0.18);
+    canopy.add(lamp);
+    const halo = glowSprite(0.85, 0xffd9a0, 0.4);
+    halo.position.set(0, 0.86, -0.24);
+    canopy.add(halo);
+    group.add(canopy);
+  };
+
+  // south wall: pier/window/pier/door/pier/window/pier, real
+  // openings with sills + headers (was solid wall + glass decals)
+  const southPiers: Array<[number, number]> = [
+    [-41.6, 0.8], [-36.725, 2.15], [-33.275, 2.15], [-28.4, 0.8],
+  ];
+  for (const [px, pw] of southPiers) {
+    wallSeg(px, 38, pw, 0.28, H, H / 2, wallOut);
+    linerS(px, pw);
+  }
+  for (const wx of [-39.5, -30.5]) {
+    wallSeg(wx, 38, 3.4, 0.28, 1.16, 0.58, wallOut);
+    wallSeg(wx, 38, 3.4, 0.28, H - 2.74, 2.74 + (H - 2.74) / 2, wallOut);
+    linerS(wx, 3.4, 1.16, 0.58);
+    linerS(wx, 3.4, H - 2.74, 2.74 + (H - 2.74) / 2);
+    officeWindow(wx, 38, 3.4, 1.16, 2.74);
+    // blinds, half open, inside face
+    for (let b = 0; b < 4; b++) {
+      group.add(box(3.25, 0.03, 0.02, MAT.whitePaint, wx, 2.6 - b * 0.13, 37.8));
+    }
+  }
   wallSeg(-35, 38, 1.3, 0.28, H - 2.3, 2.3 + (H - 2.3) / 2, wallOut);
+  linerS(-35, 1.3, H - 2.3, 2.3 + (H - 2.3) / 2);
+  doorFrame(38, 1);
   colliders.push({ minX: -42, maxX: -35.7, minZ: 37.7, maxZ: 38.3 , top: H });
   colliders.push({ minX: -34.3, maxX: -28, minZ: 37.7, maxZ: 38.3 , top: H });
-  for (const wx of [-39.5, -30.5]) {
-    group.add(box(3.4, 1.5, 0.08, glass, wx, 1.95, 38.02));
-    group.add(box(3.55, 0.09, 0.12, MAT.darkSteel, wx, 2.74, 38.02));
-    group.add(box(3.55, 0.09, 0.12, MAT.darkSteel, wx, 1.16, 38.02));
-    group.add(box(0.09, 1.6, 0.12, MAT.darkSteel, wx, 1.95, 38.02));
-  }
   const extSign = sign(["FREIGHTLINE", "EMPLOYEE ENTRANCE"], "#4d148c", "#ffffff", 4.4, 1.0, "#ff6200");
-  extSign.position.set(-35, 3.05, 38.2);
+  extSign.position.set(-35, 3.08, 38.22);
   group.add(extSign);
 
-  // north wall (dock side): windows overlooking the floor + door gap
-  wallSeg(-40.3, 26, 3.4, 0.28, H, H / 2, wallOut);
-  wallSeg(-29.6, 26, 3.2, 0.28, H, H / 2, wallOut);
+  // north wall (dock side): piers fill the slots that were open
+  // between the windows and the door — the missing walls
+  const northPiers: Array<[number, number]> = [
+    [-40.3, 3.4], [-35.925, 0.55], [-34.025, 0.65], [-29.65, 3.3],
+  ];
+  for (const [px, pw] of northPiers) {
+    wallSeg(px, 26, pw, 0.28, H, H / 2, wallOut);
+    linerN(px, pw);
+  }
   wallSeg(-35, 26, 1.3, 0.28, H - 2.3, 2.3 + (H - 2.3) / 2, wallOut);
+  linerN(-35, 1.3, H - 2.3, 2.3 + (H - 2.3) / 2);
   for (const wx of [-37.4, -32.5]) {
     wallSeg(wx, 26, 2.4, 0.28, 0.95, 0.475, wallOut);
     wallSeg(wx, 26, 2.4, 0.28, H - 2.55, 2.55 + (H - 2.55) / 2, wallOut);
-    group.add(box(2.4, 1.6, 0.07, glass, wx, 1.75, 26));
-    group.add(box(2.5, 0.09, 0.13, MAT.darkSteel, wx, 2.58, 26));
-    group.add(box(2.5, 0.09, 0.13, MAT.darkSteel, wx, 0.92, 26));
-    group.add(box(0.08, 1.66, 0.13, MAT.darkSteel, wx, 1.75, 26));
+    linerN(wx, 2.4, 0.95, 0.475);
+    linerN(wx, 2.4, H - 2.55, 2.55 + (H - 2.55) / 2);
+    officeWindow(wx, 26, 2.4, 0.95, 2.55);
     // blinds, half open
     for (let b = 0; b < 4; b++) {
-      group.add(box(2.3, 0.03, 0.02, MAT.whitePaint, wx, 2.42 - b * 0.13, 26.12));
+      group.add(box(2.25, 0.03, 0.02, MAT.whitePaint, wx, 2.42 - b * 0.13, 26.2));
     }
   }
+  doorFrame(26, -1);
   colliders.push({ minX: -42, maxX: -35.7, minZ: 25.7, maxZ: 26.3 , top: H });
   colliders.push({ minX: -34.3, maxX: -28, minZ: 25.7, maxZ: 26.3 , top: H });
+
+  // baseboards + crown trim inside; corner trim + gutters outside
+  const baseMat = mat(0x3c4046, 0.8);
+  for (const [bx, bw, bz] of [
+    [-38.85, 6.3, 26.21], [-31.15, 6.3, 26.21],
+    [-38.85, 6.3, 37.79], [-31.15, 6.3, 37.79],
+  ] as const) {
+    group.add(box(bw, 0.13, 0.03, baseMat, bx, 0.065, bz));
+  }
+  group.add(box(0.03, 0.13, 11.7, baseMat, -41.8, 0.065, 32));
+  group.add(box(0.03, 0.13, 11.7, baseMat, -28.2, 0.065, 32));
+  for (const [cx, cz] of [[-42, 38], [-28, 38], [-28, 26]] as const) {
+    group.add(cyl(0.17, 0.17, H, MAT.darkSteel, cx, H / 2, cz, 16));
+  }
+  const gutterS = cyl(0.07, 0.07, 14.6, MAT.darkSteel, -35, H - 0.04, 38.34, 12);
+  gutterS.rotation.z = Math.PI / 2;
+  group.add(gutterS);
+  for (const gx of [-42.34, -27.66]) {
+    const gutter = cyl(0.07, 0.07, 12.5, MAT.darkSteel, gx, H - 0.04, 32.05, 12);
+    gutter.rotation.x = Math.PI / 2;
+    group.add(gutter);
+  }
+  for (const dx of [-41.85, -28.15]) {
+    group.add(cyl(0.055, 0.055, H, MAT.steel, dx, H / 2, 38.3, 10));
+  }
+
   // swinging doors (dock side + parking side), pivots at the hinge
   const makeDoor = (hingeX: number, z: number, dir: 1 | -1) => {
     const pivot = new THREE.Group();
@@ -2785,8 +2974,8 @@ function buildOffice(
   };
   desk(-40.6, 28.6, Math.PI / 2);
   desk(-40.6, 31.4, Math.PI / 2);
-  desk(-40.6, 34.2, Math.PI / 2);
-  colliders.push({ minX: -41.6, maxX: -39.4, minZ: 27.4, maxZ: 35.4 , top: 1.15 });
+  desk(-40.6, 33.55, Math.PI / 2);
+  colliders.push({ minX: -41.6, maxX: -39.4, minZ: 27.4, maxZ: 34.45 , top: 1.15 });
 
   // ---- bulletin + safety board on the east wall
   const board = new THREE.Mesh(
@@ -2819,7 +3008,7 @@ function buildOffice(
       roughness: 0.9,
     }),
   );
-  board.position.set(-28.19, 1.85, 29.5);
+  board.position.set(-28.08, 1.85, 29.5);
   group.add(board);
 
   // ---- time clock + badge rack by the dock door
@@ -2847,7 +3036,7 @@ function buildOffice(
   clock.add(box(0.26, 0.04, 0.03, MAT.blackPlastic, 0, 1.22, 0.09));
   group.add(clock);
   const clockSign = sign(["TIME CLOCK"], "#23262b", "#ffffff", 1.3, 0.4, "#f5c518");
-  clockSign.position.set(-33.2, 2.15, 26.16);
+  clockSign.position.set(-33.2, 2.15, 26.24);
   group.add(clockSign);
 
   // ---- break area: table, chairs, vending, fridge, microwave
@@ -2905,20 +3094,70 @@ function buildOffice(
   group.add(box(0.04, 0.7, 0.05, MAT.chrome, -29.24, 1.15, 31.92));
   group.add(rbox(0.55, 0.34, 0.4, MAT.blackPlastic, -28.85, 1.98, 32.2, 0.03)); // microwave
 
-  // ---- glass manager offices along the south wall (Jon / Chantelle)
-  const managerOffice = (cx: number, name: string, title: string) => {
-    // glass partition with a door gap on the west side
-    group.add(box(3.1, 2.5, 0.06, glass, cx + 0.55, 1.55, 34.6));
-    group.add(box(4.2, 0.5, 0.08, wallIn, cx, 0.25, 34.6));
-    group.add(box(4.2, 0.14, 0.1, MAT.darkSteel, cx, 2.86, 34.6));
-    group.add(box(0.08, 2.9, 0.1, MAT.darkSteel, cx - 2.1, 1.45, 34.6));
-    group.add(box(0.08, 2.9, 0.1, MAT.darkSteel, cx + 2.1, 1.45, 34.6));
+  // ---- glass manager offices along the south wall (Jon / Chantelle),
+  // fully enclosed: front partition wall-to-wall with a real door
+  // opening (no knee wall across it), transom glass to the ceiling,
+  // side walls, open door leaves. Jon's partition used to stop
+  // short of the west wall and Chantelle's east side was missing
+  // entirely, so both offices leaked into the open floor.
+  const glassRunX = (
+    x0: number, x1: number, z: number, door0: number, door1: number,
+  ) => {
+    const segs: Array<[number, number]> = [];
+    if (door0 > x0 + 0.05) segs.push([x0, door0]);
+    if (x1 > door1 + 0.05) segs.push([door1, x1]);
+    for (const [a, b] of segs) {
+      const cx = (a + b) / 2; const w = b - a;
+      group.add(box(w, 2.3, 0.06, glass, cx, 1.65, z));
+      group.add(box(w, 0.5, 0.09, wallIn, cx, 0.25, z)); // knee wall
+      group.add(box(w, 0.62, 0.06, glass, cx, 3.24, z)); // transom
+      const mullions = Math.max(1, Math.floor(w / 1.45));
+      for (let i = 1; i < mullions; i++) {
+        group.add(box(0.06, 2.3, 0.09, MAT.darkSteel,
+          a + (w * i) / mullions, 1.65, z));
+      }
+      colliders.push({ minX: a, maxX: b, minZ: z - 0.22, maxZ: z + 0.22, top: H });
+    }
+    // header rail + transom rail + posts (ends and door jambs)
+    group.add(box(x1 - x0, 0.13, 0.11, MAT.darkSteel, (x0 + x1) / 2, 2.86, z));
+    group.add(box(x1 - x0, 0.09, 0.1, MAT.darkSteel, (x0 + x1) / 2, 0.52, z));
+    for (const px of [x0, door0, door1, x1]) {
+      group.add(box(0.09, 2.93, 0.11, MAT.darkSteel, px, 1.465, z));
+    }
+    group.add(box(door1 - door0, 0.62, 0.06, glass,
+      (door0 + door1) / 2, 3.24, z)); // transom over the door
+    // open glass door leaf, swung into the office
+    const leaf = new THREE.Group();
+    leaf.position.set(door0, 0, z);
+    leaf.rotation.y = -1.85;
+    const dw = door1 - door0 - 0.06;
+    leaf.add(rbox(dw, 2.24, 0.05, glass, dw / 2, 1.14, 0, 0.015));
+    leaf.add(box(dw, 0.09, 0.07, MAT.darkSteel, dw / 2, 2.28, 0));
+    leaf.add(box(dw, 0.16, 0.07, MAT.darkSteel, dw / 2, 0.1, 0));
+    leaf.add(rodBetween(
+      new THREE.Vector3(dw - 0.14, 0.85, -0.07),
+      new THREE.Vector3(dw - 0.14, 1.35, -0.07), 0.018, MAT.chrome));
+    group.add(leaf);
+  };
+  const glassRunZ = (z0: number, z1: number, x: number) => {
+    const cz = (z0 + z1) / 2; const len = z1 - z0;
+    group.add(box(0.06, 2.3, len, glass, x, 1.65, cz));
+    group.add(box(0.09, 0.5, len, wallIn, x, 0.25, cz));
+    group.add(box(0.06, 0.62, len, glass, x, 3.24, cz));
+    group.add(box(0.11, 0.13, len, MAT.darkSteel, x, 2.86, cz));
+    group.add(box(0.1, 0.09, len, MAT.darkSteel, x, 0.52, cz));
+    for (const pz of [z0, cz, z1]) {
+      group.add(box(0.11, 2.93, 0.09, MAT.darkSteel, x, 1.465, pz));
+    }
+    colliders.push({ minX: x - 0.22, maxX: x + 0.22, minZ: z0, maxZ: z1, top: H });
+  };
+  const managerFurniture = (cx: number, name: string, title: string, plateX: number) => {
     const plate = sign([name, title], "#4d148c", "#ffffff", 1.7, 0.55, "#ff6200");
-    plate.position.set(cx + 0.55, 2.35, 34.52);
+    plate.position.set(plateX, 2.35, 34.5);
     plate.rotation.y = Math.PI;
     group.add(plate);
     desk(cx + 0.4, 36.9, 0);
-    // credenza + plant + framed certificate
+    // credenza + plant
     group.add(rbox(1.8, 0.72, 0.45, mat(0x6b5a44, 0.8), cx - 1.1, 0.36, 37.55, 0.03));
     group.add(cyl(0.16, 0.13, 0.3, mat(0x7a3b12, 0.9), cx + 1.75, 0.15, 37.5, 14));
     for (let i = 0; i < 6; i++) {
@@ -2929,21 +3168,39 @@ function buildOffice(
         0.02, mat(0x2e6b46, 0.9),
       ));
     }
-    colliders.push({ minX: cx - 1.0, maxX: cx + 2.1, minZ: 34.35, maxZ: 34.85 , top: H });
     colliders.push({ minX: cx - 0.6, maxX: cx + 1.4, minZ: 36.2, maxZ: 37.6 , top: 1.15 });
   };
-  managerOffice(-38.2, "JON", "PLANT MANAGER");
-  managerOffice(-33.4, "CHANTELLE", "SHIFT MANAGER");
+  // Jon: partition runs to the west wall, door at the east end
+  glassRunX(-41.84, -36.1, 34.6, -37.3, -36.2);
+  managerFurniture(-38.2, "JON", "PLANT MANAGER", -39.6);
+  // Chantelle: front partition + east side wall to the south wall
+  glassRunX(-35.8, -31.3, 34.6, -35.5, -34.4);
+  glassRunZ(34.6, 37.84, -31.3);
+  managerFurniture(-33.4, "CHANTELLE", "SHIFT MANAGER", -32.85);
   // partition between the two manager offices
   group.add(box(0.08, H, 3.4, wallIn, -35.8, H / 2, 36.3));
   colliders.push({ minX: -35.95, maxX: -35.65, minZ: 34.6, maxZ: 38 , top: H });
   // entrance corridor east wall: the parking door opens into a lobby
-  // corridor, not into Chantelle's office; her door is the gap in it
+  // corridor, not into Chantelle's office; her door is the gap in it,
+  // framed with an open leaf
   group.add(box(0.08, H, 0.7, wallIn, -34.15, H / 2, 34.95));
   group.add(box(0.08, H, 1.7, wallIn, -34.15, H / 2, 37.15));
   group.add(box(0.08, H - 2.3, 1.0, wallIn, -34.15, 2.3 + (H - 2.3) / 2, 35.8));
+  for (const jz of [35.28, 36.32]) {
+    group.add(box(0.12, 2.34, 0.1, MAT.darkSteel, -34.15, 1.17, jz));
+  }
+  group.add(box(0.12, 0.1, 1.14, MAT.darkSteel, -34.15, 2.36, 35.8));
+  const herDoor = new THREE.Group();
+  herDoor.position.set(-34.15, 0, 35.32);
+  herDoor.rotation.y = 1.95;
+  herDoor.add(rbox(0.05, 2.24, 0.92, glass, 0, 1.14, 0.46, 0.015));
+  herDoor.add(box(0.07, 0.09, 0.92, MAT.darkSteel, 0, 2.28, 0.46));
+  herDoor.add(box(0.07, 0.16, 0.92, MAT.darkSteel, 0, 0.1, 0.46));
+  herDoor.add(ball(0.04, MAT.chrome, -0.07, 1.05, 0.8));
+  group.add(herDoor);
   colliders.push({ minX: -34.3, maxX: -34.0, minZ: 34.6, maxZ: 35.3 , top: H });
   colliders.push({ minX: -34.3, maxX: -34.0, minZ: 36.3, maxZ: 38 , top: H });
+
 
   // coat rack + lockers near the parking door
   for (let i = 0; i < 4; i++) {
@@ -2953,15 +3210,15 @@ function buildOffice(
     group.add(ball(0.03, MAT.chrome, -29.45 + i * 0.46, 1.05, 37.38));
   }
   colliders.push({ minX: -29.9, maxX: -28.0, minZ: 37.3, maxZ: 38 , top: 1.75 });
-  const clockWall = cyl(0.3, 0.3, 0.05, MAT.whitePaint, -35, 2.9, 26.18, 26);
+  const clockWall = cyl(0.3, 0.3, 0.05, MAT.whitePaint, -35, 2.9, 26.26, 26);
   clockWall.rotation.x = Math.PI / 2;
   group.add(clockWall);
   group.add(rodBetween(
-    new THREE.Vector3(-35, 2.9, 26.22), new THREE.Vector3(-34.88, 3.05, 26.22),
+    new THREE.Vector3(-35, 2.9, 26.3), new THREE.Vector3(-34.88, 3.05, 26.3),
     0.012, MAT.blackPlastic,
   ));
   group.add(rodBetween(
-    new THREE.Vector3(-35, 2.9, 26.22), new THREE.Vector3(-35, 2.68, 26.22),
+    new THREE.Vector3(-35, 2.9, 26.3), new THREE.Vector3(-35, 2.68, 26.3),
     0.012, MAT.blackPlastic,
   ));
   return doors;
@@ -3039,7 +3296,13 @@ function pupTrailer(
   }
   // 28ft pup: body on landing gear + single axle, rear open,
   // no swing-door panels on the sides (David: removed)
-  t.add(rbox(2.6, 2.75, 8.6, pupBodyMat, 0, 2.55, 0, 0.04));
+  t.add(rbox(2.6, 2.75, 8.6, pupBodyMat, 0, 2.55, 0, 0.1));
+  for (const s of [-1, 1]) {
+    const rail = cyl(0.055, 0.055, 8.6, MAT.steel, s * 1.3, 3.9, 0, 12);
+    rail.rotation.x = Math.PI / 2;
+    t.add(rail);
+    t.add(cyl(0.06, 0.06, 2.7, MAT.steel, s * 1.3, 2.55, 4.28, 12));
+  }
   const pupInner = new THREE.MeshStandardMaterial({
     color: 0x2a2c30, roughness: 0.95, side: THREE.DoubleSide,
   });
@@ -3121,11 +3384,11 @@ function yardTractor(
   t.position.set(x, RAMP.yardY, z);
   t.rotation.y = rotY;
   const paint = mat(color, 0.35, 0.3);
-  t.add(rbox(2.5, 1.5, 4.6, paint, 0, 1.45, 0.4, 0.12)); // cab + sleeper
-  t.add(rbox(2.44, 1.1, 1.5, paint, 0, 1.05, -2.5, 0.1)); // hood
+  t.add(rbox(2.5, 1.5, 4.6, paint, 0, 1.45, 0.4, 0.2)); // cab + sleeper
+  t.add(rbox(2.44, 1.1, 1.5, paint, 0, 1.05, -2.5, 0.18)); // hood
   t.add(box(2.2, 0.85, 0.08, mat(0x1a2733, 0.15, 0.6), 0, 1.95, -1.95)); // windshield
   t.add(box(1.7, 0.7, 0.08, MAT.darkSteel, 0, 0.95, -3.28)); // grille
-  t.add(box(2.5, 0.35, 0.18, MAT.chrome, 0, 0.45, -3.3)); // bumper
+  t.add(rbox(2.5, 0.35, 0.18, MAT.chrome, 0, 0.45, -3.3, 0.08)); // bumper
   for (const s of [-1, 1]) {
     t.add(box(0.42, 0.2, 0.06, MAT.headlamp, s * 0.88, 1.05, -3.27));
     t.add(rbox(0.08, 0.42, 0.2, MAT.blackPlastic, s * 1.38, 1.95, -1.85, 0.03));
@@ -3151,18 +3414,32 @@ function parkedCar(group: THREE.Group, x: number, z: number, rotY: number, color
   c.position.set(x, -0.02, z);
   c.rotation.y = rotY;
   const paint = mat(color, 0.32, 0.35);
-  c.add(rbox(1.82, 0.55, 4.5, paint, 0, 0.55, 0, 0.12));
-  c.add(rbox(1.66, 0.52, 2.3, mat(0x1a2733, 0.15, 0.6), 0, 1.05, -0.15, 0.14));
-  c.add(rbox(1.7, 0.08, 2.0, paint, 0, 1.34, -0.15, 0.04));
+  const wagon = hash01(x * 3.7 + z) > 0.62; // some wagons in the lot
+  c.add(rbox(1.82, 0.55, 4.5, paint, 0, 0.55, 0, 0.17));
+  c.add(rbox(1.66, 0.52, wagon ? 3.0 : 2.3, mat(0x1a2733, 0.15, 0.6),
+    0, 1.05, wagon ? 0.25 : -0.15, 0.17));
+  const shield = rbox(1.56, 0.6, 0.06, mat(0x1a2733, 0.12, 0.6), 0, 1.06, -1.32, 0.03);
+  shield.rotation.x = 0.5;
+  c.add(shield);
+  c.add(rbox(1.7, 0.08, wagon ? 2.7 : 2.0, paint, 0, 1.34,
+    wagon ? 0.25 : -0.15, 0.04));
+  for (const sx of [-1, 1]) {
+    c.add(rbox(0.05, 0.16, 0.24, paint, sx * 0.96, 1.02, -1.15, 0.02)); // mirror
+    c.add(rbox(0.03, 0.04, 0.2, MAT.chrome, sx * 0.92, 0.82, -0.3, 0.012));
+    c.add(rbox(0.03, 0.04, 0.2, MAT.chrome, sx * 0.92, 0.82, 0.75, 0.012));
+  }
   for (const sx of [-0.82, 0.82]) {
     for (const wz of [-1.45, 1.45]) {
-      const wheel = cyl(0.34, 0.34, 0.24, MAT.rubber, sx, 0.34, wz, 18);
+      const wheel = cyl(0.34, 0.34, 0.24, MAT.rubber, sx, 0.34, wz, 22);
       wheel.rotation.z = Math.PI / 2;
       c.add(wheel);
+      const hub = cyl(0.17, 0.17, 0.26, MAT.chrome, sx, 0.34, wz, 16);
+      hub.rotation.z = Math.PI / 2;
+      c.add(hub);
     }
   }
-  c.add(box(1.3, 0.14, 0.05, MAT.headlamp, 0, 0.68, -2.26));
-  c.add(box(1.3, 0.14, 0.05, MAT.redLamp, 0, 0.72, 2.26));
+  c.add(rbox(1.3, 0.14, 0.05, MAT.headlamp, 0, 0.68, -2.26, 0.02));
+  c.add(rbox(1.3, 0.14, 0.05, MAT.redLamp, 0, 0.72, 2.26, 0.02));
   group.add(c);
 }
 
@@ -3231,6 +3508,57 @@ function buildTerminalSite(group: THREE.Group, airSolids: AirSolid[]) {
   streetSign.position.set(-38, yardY + 2.6, SITE.fenceS + 13);
   group.add(streetSign);
   group.add(cyl(0.05, 0.05, 2.6, MAT.steel, -38, yardY + 1.3, SITE.fenceS + 13.05, 8));
+  { // power lines along Andrew Park Dr: poles, crossarms, sagging
+    // wires (one LineSegments draw), transformer cans on two poles
+    const poleMat = mat(0x4a3b2c, 0.95);
+    const wirePts: number[] = [];
+    const tops: Array<Array<[number, number, number]>> = [];
+    for (let px = -115; px <= 135; px += 31) {
+      const pz = SITE.fenceS + 31 - (px - 10) * Math.tan(0.16);
+      group.add(cyl(0.14, 0.19, 10.6, poleMat, px, yardY + 5.3, pz, 10));
+      const arm = box(2.6, 0.14, 0.14, poleMat, px, yardY + 10.1, pz);
+      arm.rotation.y = 0.16;
+      group.add(arm);
+      const arm2 = box(1.7, 0.12, 0.12, poleMat, px, yardY + 9.35, pz);
+      arm2.rotation.y = 0.16;
+      group.add(arm2);
+      if (px === -22 || px === 71) {
+        group.add(cyl(0.42, 0.42, 1.15, MAT.darkSteel, px + 0.55, yardY + 8.9, pz, 14));
+        group.add(cyl(0.46, 0.46, 0.08, MAT.steel, px + 0.55, yardY + 9.5, pz, 14));
+      }
+      solid(px - 0.22, px + 0.22, yardY, yardY + 10.6, pz - 0.22, pz + 0.22, "a power pole");
+      const ca = Math.cos(0.16), sa = Math.sin(0.16);
+      tops.push([-1.2, 0, 1.2].map((off) =>
+        [px + off * ca, yardY + 10.22, pz - off * sa] as [number, number, number]));
+    }
+    for (let i = 0; i + 1 < tops.length; i++) {
+      const a = tops[i] as Array<[number, number, number]>;
+      const b = tops[i + 1] as Array<[number, number, number]>;
+      for (let wI = 0; wI < 3; wI++) {
+        const p0 = a[wI] as [number, number, number];
+        const p1 = b[wI] as [number, number, number];
+        let prev = p0;
+        for (let seg = 1; seg <= 6; seg++) {
+          const t = seg / 6;
+          const sag = Math.sin(t * Math.PI) * 1.05;
+          const cur: [number, number, number] = [
+            p0[0] + (p1[0] - p0[0]) * t,
+            p0[1] + (p1[1] - p0[1]) * t - sag,
+            p0[2] + (p1[2] - p0[2]) * t,
+          ];
+          wirePts.push(prev[0], prev[1], prev[2], cur[0], cur[1], cur[2]);
+          prev = cur;
+        }
+      }
+    }
+    const wireGeo = new THREE.BufferGeometry();
+    wireGeo.setAttribute("position",
+      new THREE.BufferAttribute(new Float32Array(wirePts), 3));
+    const wires = new THREE.LineSegments(wireGeo,
+      new THREE.LineBasicMaterial({ color: 0x14161a, transparent: true, opacity: 0.85 }));
+    wires.frustumCulled = false;
+    group.add(wires);
+  }
   const jxnSign = sign(["JXN · JACKSON", "200 ANDREW PARK DR"], "#4d148c", "#ffffff", 5.2, 1.5, "#ff6200");
   jxnSign.position.set(14, HALL.height - 1.1, HALL.south + 0.35);
   group.add(jxnSign);

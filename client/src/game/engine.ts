@@ -13,7 +13,7 @@ import {
   buildFancyTrim, buildForklift,
   buildFreight, buildHeli, buildHuey,
   buildPlane,
-  buildOperator, buildPickup, buildRcPilotGear, canvasTex, cyl, mat,
+  buildOperator, buildPickup, buildRcPilotGear, canvasTex, cyl, glowSprite, mat,
   nameSprite, pick, playerMarker, rbox, rodBetween,
   rr, rnd, setLowDetail, setSeed,
   type CharacterLook, type CustomerRig, type DroneRig, type FancyTrim,
@@ -638,6 +638,9 @@ class DockAudio {
   private engineGain: GainNode | null = null;
   private hydGain: GainNode | null = null;
   private ambGain: GainNode | null = null;
+  private rainGain: GainNode | null = null;
+  private humGain: GainNode | null = null;
+  private noiseBuf: AudioBuffer | null = null;
   muted = false;
   get context(): AudioContext | null { return this.ctx; }
 
@@ -702,6 +705,74 @@ class DockAudio {
     ambGain.connect(ctx.destination);
     amb.start();
     this.ambGain = ambGain;
+    this.noiseBuf = buf;
+    // rain on the roof: bright filtered noise, gain rides weather +
+    // whether the camera is under the roof (setAmbience)
+    const rain = ctx.createBufferSource();
+    rain.buffer = buf;
+    rain.loop = true;
+    rain.playbackRate.value = 0.83;
+    const rainBp = ctx.createBiquadFilter();
+    rainBp.type = "bandpass";
+    rainBp.frequency.value = 2600;
+    rainBp.Q.value = 0.45;
+    this.rainGain = ctx.createGain();
+    this.rainGain.gain.value = 0;
+    rain.connect(rainBp);
+    rainBp.connect(this.rainGain);
+    this.rainGain.connect(ctx.destination);
+    rain.start();
+    // fluorescent / high-bay hum indoors: 120Hz + faint 240Hz
+    this.humGain = ctx.createGain();
+    this.humGain.gain.value = 0;
+    this.humGain.connect(ctx.destination);
+    for (const [f, g] of [[120, 1], [240, 0.35]] as const) {
+      const osc = ctx.createOscillator();
+      osc.type = "sine";
+      osc.frequency.value = f;
+      const og = ctx.createGain();
+      og.gain.value = g;
+      osc.connect(og);
+      og.connect(this.humGain);
+      osc.start();
+    }
+  }
+
+  /** rain01: raining; indoor01: camera under roof. Both 0..1. */
+  setAmbience(rain01: number, indoor01: number) {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    if (this.rainGain) {
+      const target = this.muted ? 0
+        : rain01 * (0.012 + indoor01 * 0.03);
+      this.rainGain.gain.setTargetAtTime(target, t, 0.6);
+    }
+    if (this.humGain) {
+      this.humGain.gain.setTargetAtTime(
+        this.muted ? 0 : indoor01 * 0.0045, t, 0.6);
+    }
+  }
+
+  /** Brief tuning static when the radio station changes. */
+  radioStatic() {
+    if (!this.ctx || this.muted || !this.noiseBuf) return;
+    const ctx = this.ctx;
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuf;
+    src.playbackRate.value = 1.3;
+    const bp = ctx.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.value = 1800;
+    bp.Q.value = 0.5;
+    const g = ctx.createGain();
+    const t0 = ctx.currentTime;
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.exponentialRampToValueAtTime(0.05, t0 + 0.03);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.38);
+    src.connect(bp);
+    bp.connect(g);
+    g.connect(ctx.destination);
+    src.start(t0, Math.random() * 0.5, 0.45);
   }
 
   setEngine(load: number, hydraulics: boolean) {
@@ -1105,6 +1176,158 @@ export function migrateHotas(h: HotasSettings): HotasSettings {
     expo: clamp(Math.max(h.expo, 0.55), 0, 1),
     tuneV: 2,
   };
+}
+
+
+/** Pooled point particles: one Points draw call, preallocated ring
+ *  buffer, zero per-frame allocation. Dead particles park at y=-999.
+ *  Used for fork-scrape dust/sparks, set-down dust, exhaust steam. */
+class FxPool {
+  points: THREE.Points;
+  private cap: number;
+  private head = 0;
+  private pos: Float32Array;
+  private vel: Float32Array;
+  private life: Float32Array;
+  private maxLife: Float32Array;
+  private grav: number;
+  private drag: number;
+  private attr: THREE.BufferAttribute;
+  constructor(scene: THREE.Scene, cap: number, size: number,
+    color: number, opacity: number, additive: boolean,
+    grav: number, drag: number) {
+    this.cap = cap;
+    this.grav = grav;
+    this.drag = drag;
+    this.pos = new Float32Array(cap * 3);
+    this.vel = new Float32Array(cap * 3);
+    this.life = new Float32Array(cap);
+    this.maxLife = new Float32Array(cap).fill(1);
+    for (let i = 0; i < cap; i++) this.pos[i * 3 + 1] = -999;
+    const geo = new THREE.BufferGeometry();
+    this.attr = new THREE.BufferAttribute(this.pos, 3);
+    this.attr.setUsage(THREE.DynamicDrawUsage);
+    geo.setAttribute("position", this.attr);
+    this.points = new THREE.Points(geo, new THREE.PointsMaterial({
+      color, size, transparent: true, opacity,
+      depthWrite: false, sizeAttenuation: true,
+      blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
+    }));
+    this.points.frustumCulled = false;
+    this.points.renderOrder = 6;
+    scene.add(this.points);
+  }
+  emit(x: number, y: number, z: number, vx: number, vy: number,
+    vz: number, life: number) {
+    const i = this.head;
+    this.head = (this.head + 1) % this.cap;
+    this.pos[i * 3] = x; this.pos[i * 3 + 1] = y; this.pos[i * 3 + 2] = z;
+    this.vel[i * 3] = vx; this.vel[i * 3 + 1] = vy; this.vel[i * 3 + 2] = vz;
+    this.life[i] = life;
+    this.maxLife[i] = life;
+  }
+  burst(x: number, y: number, z: number, n: number, spread: number,
+    up: number, life: number) {
+    for (let k = 0; k < n; k++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = (0.3 + Math.random() * 0.7) * spread;
+      this.emit(x, y, z, Math.cos(a) * r,
+        up * (0.4 + Math.random() * 0.8), Math.sin(a) * r,
+        life * (0.6 + Math.random() * 0.7));
+    }
+  }
+  update(dt: number) {
+    let any = false;
+    const damp = Math.max(0, 1 - this.drag * dt);
+    for (let i = 0; i < this.cap; i++) {
+      if ((this.life[i] as number) <= 0) continue;
+      any = true;
+      this.life[i] = (this.life[i] as number) - dt;
+      if ((this.life[i] as number) <= 0) {
+        this.pos[i * 3 + 1] = -999;
+        continue;
+      }
+      this.vel[i * 3 + 1] = (this.vel[i * 3 + 1] as number) +
+        this.grav * dt;
+      this.vel[i * 3] = (this.vel[i * 3] as number) * damp;
+      this.vel[i * 3 + 2] = (this.vel[i * 3 + 2] as number) * damp;
+      this.pos[i * 3] = (this.pos[i * 3] as number) +
+        (this.vel[i * 3] as number) * dt;
+      this.pos[i * 3 + 1] = (this.pos[i * 3 + 1] as number) +
+        (this.vel[i * 3 + 1] as number) * dt;
+      this.pos[i * 3 + 2] = (this.pos[i * 3 + 2] as number) +
+        (this.vel[i * 3 + 2] as number) * dt;
+    }
+    this.points.visible = any;
+    if (any) this.attr.needsUpdate = true;
+  }
+}
+
+/** Fading tire marks: one InstancedMesh ring buffer of ground quads.
+ *  Marks shrink away after ~24s; capped, no allocation after init. */
+class TireMarks {
+  mesh: THREE.InstancedMesh;
+  private cap = 260;
+  private head = 0;
+  private age: Float32Array;
+  private mat4 = new THREE.Matrix4();
+  private quat = new THREE.Quaternion();
+  private eul = new THREE.Euler();
+  private scl = new THREE.Vector3();
+  private posV = new THREE.Vector3();
+  private data: Float32Array; // x,y,z,heading,width,len
+  constructor(scene: THREE.Scene) {
+    this.age = new Float32Array(this.cap).fill(999);
+    this.data = new Float32Array(this.cap * 6);
+    const geo = new THREE.PlaneGeometry(1, 1);
+    geo.rotateX(-Math.PI / 2);
+    this.mesh = new THREE.InstancedMesh(geo,
+      new THREE.MeshBasicMaterial({
+        color: 0x101114, transparent: true, opacity: 0.42,
+        depthWrite: false,
+      }), this.cap);
+    this.mesh.frustumCulled = false;
+    this.mesh.renderOrder = 2;
+    this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    for (let i = 0; i < this.cap; i++) {
+      this.mat4.makeScale(0, 0, 0);
+      this.mesh.setMatrixAt(i, this.mat4);
+    }
+    scene.add(this.mesh);
+  }
+  stamp(x: number, y: number, z: number, heading: number,
+    width: number, len: number) {
+    const i = this.head;
+    this.head = (this.head + 1) % this.cap;
+    this.age[i] = 0;
+    this.data.set([x, y, z, heading, width, len], i * 6);
+    this.write(i, 1);
+    this.mesh.instanceMatrix.needsUpdate = true;
+  }
+  private write(i: number, k: number) {
+    const d = i * 6;
+    this.posV.set(this.data[d] as number, this.data[d + 1] as number,
+      this.data[d + 2] as number);
+    this.eul.set(0, this.data[d + 3] as number, 0);
+    this.quat.setFromEuler(this.eul);
+    this.scl.set((this.data[d + 4] as number) * k, 1,
+      (this.data[d + 5] as number) * k);
+    this.mat4.compose(this.posV, this.quat, this.scl);
+    this.mesh.setMatrixAt(i, this.mat4);
+  }
+  update(dt: number) {
+    let dirty = false;
+    for (let i = 0; i < this.cap; i++) {
+      const a = this.age[i] as number;
+      if (a > 26) continue;
+      this.age[i] = a + dt;
+      if (a > 20) { // shrink out over the last seconds
+        this.write(i, Math.max(0, 1 - (a - 20) / 6));
+        dirty = true;
+      }
+    }
+    if (dirty) this.mesh.instanceMatrix.needsUpdate = true;
+  }
 }
 
 export class Game {
@@ -1594,6 +1817,17 @@ export class Game {
   private shadowT = 0;
   private ambientAcc = 0; // NPC/AI updates run at 30Hz in the menu
   private dust: THREE.Points | null = null;
+  // pooled polish FX (dust/sparks/steam/tire marks/lens flare)
+  private fxDust!: FxPool;
+  private fxSparks!: FxPool;
+  private fxSteam!: FxPool;
+  private tireMarks!: TireMarks;
+  private flare: THREE.Sprite | null = null;
+  private flareGhost: THREE.Sprite | null = null;
+  private fxT = 0;
+  private markT = 0;
+  private perfectToastJob = -1;
+  private ambT = 0;
   // dusk sky + weather (clear / rain / snow, Settings toggle)
   private weather: "clear" | "rain" | "snow" = "clear";
   private precip: THREE.Points | null = null;
@@ -1886,6 +2120,16 @@ export class Game {
       }));
       this.scene.add(this.dust);
     }
+    this.fxDust = new FxPool(this.scene, 220, 0.34, 0xcbb59a, 0.3, false, -0.35, 1.6);
+    this.fxSparks = new FxPool(this.scene, 140, 0.09, 0xffb347, 0.95, true, -5.5, 0.4);
+    this.fxSteam = new FxPool(this.scene, 160, 0.55, 0xdfe6ee, 0.16, false, 0.55, 1.1);
+    this.tireMarks = new TireMarks(this.scene);
+    this.flare = glowSprite(7, 0xffd9a0, 0);
+    this.flare.renderOrder = 8;
+    this.scene.add(this.flare);
+    this.flareGhost = glowSprite(2.6, 0x9fd0ff, 0);
+    this.flareGhost.renderOrder = 8;
+    this.scene.add(this.flareGhost);
     // static architecture receives shadows but doesn't cast them: keeps the
     // shadow pass to trucks, freight and people (fast on phone GPUs too)
     this.warehouse.group.traverse((o) => {
@@ -2591,8 +2835,10 @@ export class Game {
         ? id : "paradise-rock";
     if (at < this.radioStationAt) return; // stale change, ignore
     if (next === this.radioStation && at === this.radioStationAt) return;
+    const stationChanged = next !== this.radioStation;
     this.radioStation = next;
     this.radioStationAt = at;
+    if (stationChanged && this.running) this.audio.radioStatic();
     this.radioSilentT = 0;
     this.radioStallT = 0;
     const def = this.radioDef();
@@ -3268,19 +3514,163 @@ export class Game {
   }
   /** Idle life: breathing, weight shift, looking around — applied
    *  after the NPC updates so standing crew never freeze solid. */
+  /** Pooled polish FX triggers + ambience + lens flare. Cheap:
+   *  timers gate emission, pools are preallocated ring buffers. */
+  private updateFx(dt: number) {
+    this.fxDust.update(dt);
+    this.fxSparks.update(dt);
+    this.fxSteam.update(dt);
+    this.tireMarks.update(dt);
+    this.fxT -= dt;
+    this.markT -= dt;
+    const emit = this.fxT <= 0;
+    if (emit) this.fxT = 0.05;
+    if (this.running && !this.rcMode && emit) {
+      const fwdX = -Math.sin(this.heading);
+      const fwdZ = -Math.cos(this.heading);
+      const gy = groundY(this.pos.x, this.pos.z);
+      // fork scrape: blades dragging on concrete at speed
+      if (this.mode !== "foot" && this.gameMode !== "hostler" &&
+          this.forkH < 0.07 && Math.abs(this.speed) > 1.4) {
+        for (const sd of [-1, 1]) {
+          const tx = this.pos.x + fwdX * 1.75 - fwdZ * sd * 0.28;
+          const tz = this.pos.z + fwdZ * 1.75 + fwdX * sd * 0.28;
+          this.fxSparks.emit(tx, gy + 0.05, tz,
+            -fwdX * this.speed * 0.35 + (Math.random() - 0.5),
+            0.8 + Math.random() * 1.1,
+            -fwdZ * this.speed * 0.35 + (Math.random() - 0.5), 0.4);
+          this.fxDust.emit(tx, gy + 0.08, tz,
+            -fwdX * 0.4, 0.25, -fwdZ * 0.4, 0.8);
+        }
+      }
+      // exhaust steam: forklift under load / semi working
+      if (this.gameMode === "hostler" && !this.hostler.onFoot) {
+        const h = this.hostler;
+        if (Math.abs(h.speed) > 0.4 || h.coupled) {
+          const hx = -Math.sin(h.heading), hz = -Math.cos(h.heading);
+          this.fxSteam.emit(
+            h.x - hx * 0.4 + hz * 1.16, RAMP.yardY + 3.85,
+            h.z - hz * 0.4 - hx * 1.16,
+            (Math.random() - 0.5) * 0.3, 1.5, (Math.random() - 0.5) * 0.3,
+            1.15);
+        }
+      } else if (this.mode !== "foot" &&
+          (Math.abs(this.speed) > 2.2 || this.carrying)) {
+        this.fxSteam.emit(
+          this.pos.x - fwdX * 0.9 + fwdZ * 0.42, gy + 1.65,
+          this.pos.z - fwdZ * 0.9 - fwdX * 0.42,
+          (Math.random() - 0.5) * 0.2, 0.85, (Math.random() - 0.5) * 0.2,
+          0.9);
+      }
+    }
+    // tire marks: hard steering at speed lays rubber (lift + semi)
+    if (this.running && !this.rcMode && this.markT <= 0) {
+      this.markT = 0.07;
+      if (this.gameMode === "hostler" && !this.hostler.onFoot) {
+        const h = this.hostler;
+        if (Math.abs(h.speed) > 3.2 && Math.abs(h.steer) > 0.32) {
+          const hx = -Math.sin(h.heading), hz = -Math.cos(h.heading);
+          for (const sd of [-1, 1]) {
+            this.tireMarks.stamp(
+              h.x - hx * 2.9 - hz * sd * 0.95, RAMP.yardY + 0.035,
+              h.z - hz * 2.9 + hx * sd * 0.95, h.heading, 0.34, 0.85);
+          }
+        }
+      } else if (this.mode !== "foot" &&
+          Math.abs(this.speed) > 2.6 && Math.abs(this.steer) > 0.5) {
+        const fwdX = -Math.sin(this.heading);
+        const fwdZ = -Math.cos(this.heading);
+        const gy = groundY(this.pos.x, this.pos.z);
+        for (const sd of [-1, 1]) {
+          this.tireMarks.stamp(
+            this.pos.x - fwdX * 0.92 - fwdZ * sd * 0.53, gy + 0.025,
+            this.pos.z - fwdZ * 0.92 + fwdX * sd * 0.53,
+            this.heading, 0.24, 0.6);
+        }
+      }
+    }
+    // ambience: rain on roof + high-bay hum, by weather + indoors
+    this.ambT -= dt;
+    if (this.ambT <= 0) {
+      this.ambT = 0.5;
+      const c = this.camera.position;
+      const indoor = (Math.abs(c.x) < HALL.halfW &&
+        c.z > HALL.north && c.z < HALL.south && c.y < 10) ||
+        (c.x > -42 && c.x < -28 && c.z > 26 && c.z < 38 && c.y < 4.5)
+        ? 1 : 0;
+      this.audio.setAmbience(this.weather === "rain" ? 1 : 0, indoor);
+    }
+    // lens flare toward the low western sun; subtle, fades off-axis
+    if (this.flare && this.flareGhost) {
+      const sun = this.tmpV1.set(-0.82, 0.16, -0.34).normalize();
+      const look = this.tmpV2;
+      this.camera.getWorldDirection(look);
+      const dot = look.dot(sun);
+      const k = THREE.MathUtils.clamp((dot - 0.72) / 0.28, 0, 1);
+      const indoorCam = Math.abs(this.camera.position.x) < HALL.halfW &&
+        this.camera.position.z > HALL.north &&
+        this.camera.position.z < HALL.south &&
+        this.camera.position.y < 9;
+      const op = indoorCam || this.weather !== "clear" ? 0 : k * 0.34;
+      const fm = this.flare.material as THREE.SpriteMaterial;
+      const gm = this.flareGhost.material as THREE.SpriteMaterial;
+      fm.opacity += (op - fm.opacity) * Math.min(1, dt * 5);
+      gm.opacity = fm.opacity * 0.45;
+      this.flare.visible = fm.opacity > 0.01;
+      this.flareGhost.visible = this.flare.visible;
+      if (this.flare.visible) {
+        this.flare.position.copy(this.camera.position)
+          .addScaledVector(sun, 60);
+        this.flareGhost.position.copy(this.camera.position)
+          .addScaledVector(look, 30)
+          .addScaledVector(sun, -8);
+      }
+    }
+  }
   private updateIdleLife() {
     const t = this.elapsed;
     const people: Array<[PersonRig | null, number]> = [
       [this.supervisor, 0], [this.chantelle, 1.7], [this.bryant, 3.1],
       [this.jon, 4.4], [this.brockPerson, 5.6], [this.pedestrian, 2.5],
     ];
+    const px = this.mode === "foot" ? this.footPos.x : this.pos.x;
+    const pz = this.mode === "foot" ? this.footPos.z : this.pos.z;
     for (const [p, ph] of people) {
       if (!p || !p.group.visible) continue;
       const breath = Math.sin(t * 1.55 + ph);
       p.torso.scale.set(1 + breath * 0.006, 1 + breath * 0.004, 1);
-      p.head.rotation.y = Math.sin(t * 0.32 + ph * 2.1) * 0.15 +
+      // head tracking: glance at the player when they come near,
+      // otherwise wander — blended so it never snaps
+      let lookY = Math.sin(t * 0.32 + ph * 2.1) * 0.15 +
         Math.sin(t * 0.83 + ph) * 0.04;
+      const dx = px - p.group.position.x;
+      const dz = pz - p.group.position.z;
+      const dist = Math.hypot(dx, dz);
+      if (this.running && dist > 0.8 && dist < 9) {
+        let local = Math.atan2(-dx, -dz) - p.group.rotation.y;
+        while (local > Math.PI) local -= Math.PI * 2;
+        while (local < -Math.PI) local += Math.PI * 2;
+        const w = Math.min(1, (9 - dist) / 5) *
+          (Math.abs(local) < 1.15 ? 0.85 : 0.25);
+        lookY = lookY * (1 - w) +
+          THREE.MathUtils.clamp(local, -0.6, 0.6) * w;
+      }
+      p.head.rotation.y += (lookY - p.head.rotation.y) * 0.08;
       p.head.position.y = 1.62 + Math.sin(t * 1.55 + ph) * 0.004;
+      // blink: lids sweep down ~every 3-5s, offset per person
+      const lids = p.head.userData.lids as THREE.Mesh[] | undefined;
+      if (lids) {
+        const cyc = (t + ph * 2.7) % 3.9;
+        const blink = cyc < 0.16
+          ? Math.sin((cyc / 0.16) * Math.PI) : 0;
+        for (const lid of lids) {
+          const baseY = lid.userData.baseY as number;
+          const basePosY = lid.userData.basePosY as number;
+          const r = lid.userData.r as number;
+          lid.scale.y = baseY + blink * 2.6;
+          lid.position.y = basePosY - blink * r * 0.16;
+        }
+      }
     }
   }
   private osha = true;
@@ -5308,6 +5698,7 @@ export class Game {
     }
     this.updateDockLights(dt);
     this.updateWeather(dt);
+    this.updateFx(dt);
     this.updateIdleLife();
     this.prevForkH = this.forkH;
     if (this.dust) {
@@ -5935,7 +6326,7 @@ export class Game {
     const maxRev = this.fancy ? 4.6 : 2.3;
     // SHIFT (or the touch DRIFT button) on the admin lift: breaks
     // the rear loose and boosts — flames, trails, sideways
-    const boostHeld = this.fancy &&
+    const boostHeld = this.fancy && input.fork === 0 &&
       (this.keys.has("shift") || this.touch.drift > 0);
     this.drifting = boostHeld && Math.abs(this.speed) > 1.2 &&
       Math.abs(input.steer) > 0.15;
@@ -6076,10 +6467,14 @@ export class Game {
     // to the floor so the blades can slide into a skid's openings; tilted
     // forward, the tips scrape the floor and hold the heel up a touch.
     // mouse wheel hydraulics drain at a fine-control rate
+    // SHIFT held = fast hydraulics (David): forks travel ~2.6x,
+    // tilt + side-shift ~1.8x. Release Shift for feather control.
+    const fastHyd = this.keys.has("shift") || this.touch.drift > 0;
     const tiltStep = THREE.MathUtils.clamp(this.pendingTilt, -0.28 * dt, 0.28 * dt);
     this.pendingTilt -= tiltStep;
     this.tilt = THREE.MathUtils.clamp(
-      this.tilt + input.tilt * 0.22 * dt + tiltStep, -0.09, 0.19,
+      this.tilt + input.tilt * 0.22 * (fastHyd ? 1.8 : 1) * dt + tiltStep,
+      -0.09, 0.19,
     );
     if (this.tilt <= -0.09 || this.tilt >= 0.19) this.pendingTilt = 0;
     const tipDrop = this.tilt < 0 ? Math.sin(-this.tilt) * 1.27 : 0;
@@ -6093,12 +6488,14 @@ export class Game {
     const precision = creeping || this.forkH < 0.28 ||
       (this.carrying !== null && this.forkH < 0.55);
     const placing = this.carrying !== null && Math.abs(this.speed) < 0.2;
-    const maxLift = input.fork > 0
+    const baseLift = input.fork > 0
       ? precision ? 0.16 : placing ? 0.3 : 0.48 - loadFactor * 0.14
       : precision ? 0.14 : placing ? 0.22 : 0.44;
+    const maxLift = fastHyd ? baseLift * 2.6 : baseLift;
     const targetVel = input.fork * maxLift;
-    // ease in slowly, stop promptly but without a jerk
-    const accel = input.fork !== 0 ? 0.9 : 2.4;
+    // ease in slowly, stop promptly but without a jerk;
+    // fast hydraulics spool up quicker too
+    const accel = input.fork !== 0 ? (fastHyd ? 2.6 : 0.9) : 2.4;
     this.forkVel += THREE.MathUtils.clamp(
       targetVel - this.forkVel, -accel * dt, accel * dt);
     if (input.fork === 0 && Math.abs(this.forkVel) < 0.004) {
@@ -6120,7 +6517,7 @@ export class Game {
     if (input.side !== 0) {
       const before = this.sideShift;
       this.sideShift = THREE.MathUtils.clamp(
-        this.sideShift + input.side * dt * (this.carrying ? 0.06 : 0.125),
+        this.sideShift + input.side * dt * (this.carrying ? 0.06 : 0.125) * (fastHyd ? 1.8 : 1),
         -SIDE_SHIFT_MAX, SIDE_SHIFT_MAX,
       );
       const delta = this.sideShift - before;
@@ -6440,6 +6837,8 @@ export class Game {
     p.state = "resting";
     this.emitPallet(p, "resting");
     this.audio.thud(false);
+    this.fxDust.burst(p.group.position.x, restY + 0.12,
+      p.group.position.z, 10, 1.15, 0.35, 0.85);
     let px = p.group.position.x;
     let pz = p.group.position.z;
     const door = this.trailerDoorAt(px, pz);
@@ -7414,12 +7813,14 @@ export class Game {
       light.visible = inside;
       light.intensity += ((inside ? 26 : 0) - light.intensity) *
         Math.min(1, dt * 6);
+      // very minimal trailer rock (David): barely-there settle,
+      // not a bounce — a parked van on gear hardly moves
       const rock = inside
-        ? Math.sin(this.elapsed * 8.5) * 0.0055 *
+        ? Math.sin(this.elapsed * 5.2) * 0.0011 *
             Math.min(1, Math.abs(this.speed) / 1.6)
         : 0;
       door.trailerGroup.rotation.z +=
-        (rock - door.trailerGroup.rotation.z) * Math.min(1, dt * 7);
+        (rock - door.trailerGroup.rotation.z) * Math.min(1, dt * 4);
     }
     rig.carriage.position.y = CARRIAGE_BASE_Y + this.forkH;
     rig.carriage.position.x = this.sideShift; // side shifter
@@ -9561,7 +9962,7 @@ export class Game {
       const rx = Math.cos(h.heading);
       const rz = -Math.sin(h.heading);
       const eye = new THREE.Vector3(
-        h.x + fx * 0.95 - rx * 0.38, RAMP.yardY + 2.78,
+        h.x + fx * 0.88 - rx * 0.35, RAMP.yardY + 2.58,
         h.z + fz * 0.95 - rz * 0.38);
       const look = h.speed < -0.15 && h.coupled
         ? (() => {
@@ -9672,8 +10073,14 @@ export class Game {
     const revPan = Math.sin(this.elapsed * 1.35) * 0.42;
     this.player.operator.rotation.y =
       this.reverseBlend * (2.45 + Math.sin(this.elapsed * 1.35) * 0.45);
-    if (Math.abs(this.camera.fov - 56) > 0.1) {
-      this.camera.fov += (56 - this.camera.fov) * Math.min(1, dt * 6);
+    // speed FOV kick: lens opens a touch as the truck gets moving,
+    // smoothly damped and capped so it never feels like a warp
+    const spd = hostlerCam ? Math.abs(this.hostler.speed)
+      : onFoot ? 0 : Math.abs(this.speed);
+    const wantFov = 56 + Math.min(7, spd * 1.15);
+    if (Math.abs(this.camera.fov - wantFov) > 0.05) {
+      this.camera.fov += (wantFov - this.camera.fov) *
+        (1 - Math.exp(-3.2 * dt));
       this.camera.updateProjectionMatrix();
     }
     const dist = this.cameraMode === 1 && (onFoot || hostlerCam)
@@ -9735,6 +10142,14 @@ export class Game {
       desired.z = Math.min(desired.z, HALL.south - 0.7);
       desired.x = THREE.MathUtils.clamp(
         desired.x, -HALL.halfW + 0.7, HALL.halfW - 0.7);
+    }
+    // office: focus inside keeps the camera inside the room too —
+    // no clipping through the office walls/ceiling (David)
+    if (!hostlerCam && focus.x > -42 && focus.x < -28 &&
+        focus.z > 26 && focus.z < 38) {
+      desired.x = THREE.MathUtils.clamp(desired.x, -41.3, -28.7);
+      desired.z = THREE.MathUtils.clamp(desired.z, 26.7, 37.3);
+      desired.y = Math.min(desired.y, 3.25);
     }
     desired.y = THREE.MathUtils.clamp(
       desired.y, groundY(desired.x, desired.z) + 0.7,
@@ -13139,7 +13554,7 @@ export class Game {
       color: 0xf5c518, transparent: true, opacity: 0.85,
     });
     const guide = new THREE.Group();
-    const gw = 3.0;
+    const gw = 2.85;
     const gl = VAN.halfLen * 2 + 0.6;
     for (const [w, d, gx, gz] of [
       [gw, 0.16, 0, -gl / 2], [gw, 0.16, 0, gl / 2],
@@ -13149,6 +13564,17 @@ export class Game {
       bar.position.set(gx, 0.06, gz);
       guide.add(bar);
     }
+    // centre line: lights green when the van is tracking straight
+    // into the spot — the perfect-parking tell (David)
+    const centerLine = new THREE.Mesh(
+      new THREE.BoxGeometry(0.14, 0.055, gl),
+      new THREE.MeshBasicMaterial({
+        color: 0x2eff6a, transparent: true, opacity: 0,
+      }),
+    );
+    centerLine.position.set(0, 0.065, 0);
+    centerLine.name = "centerLine";
+    guide.add(centerLine);
     guide.visible = false;
     this.scene.add(guide);
     this.spotGuide = guide;
@@ -13634,7 +14060,7 @@ export class Game {
       }
       const maxR = t
         ? (ready
-            ? 2.7 * THREE.MathUtils.clamp(
+            ? 2.35 * THREE.MathUtils.clamp(
                 1.15 - artic * (t.pup ? 0.85 : 0.6), 0.32, 1)
             : 0.55)
         : 3.6;
@@ -13659,7 +14085,7 @@ export class Game {
         target - h.speed, -dt * (braking ? 3.8 : accel), dt * accel,
       );
       if (Math.abs(input.drive) < 0.05) {
-        h.speed -= h.speed * Math.min(1, dt * 1.9);
+        h.speed -= h.speed * Math.min(1, dt * 1.05); // long coast, heavy rig
         if (Math.abs(h.speed) < 0.03) h.speed = 0;
       }
       if (t && !ready && Math.abs(h.speed) > 0.5 && this.elapsed > this.barkCd) {
@@ -13675,10 +14101,12 @@ export class Game {
       // speed-sensitive steering on the long wheelbase
       const steerMax = SEMI.steerMax / (1 + Math.abs(h.speed) * 0.16);
       const steerExpo = Math.sign(input.steer) *
-        Math.pow(Math.abs(input.steer), 1.3);
-      // wheel returns to centre faster than it cranks over
+        Math.pow(Math.abs(input.steer), 1.15);
+      // wheel returns to centre faster than it cranks over;
+      // responsive enough to catch a jackknife early (David:
+      // hostling felt weird/laggy)
       const steerRate = Math.abs(steerExpo) < Math.abs(h.steer / steerMax)
-        ? 7.5 : 4.6;
+        ? 9.5 : 6.8;
       h.steer += (steerExpo * steerMax - h.steer) *
         Math.min(1, dt * steerRate);
       const dir = Math.abs(h.speed) > 0.4 ? Math.sign(h.speed) : 0;
@@ -13991,10 +14419,27 @@ export class Game {
         let dh = jobTrailer.heading - job.heading;
         while (dh > Math.PI) dh -= Math.PI * 2;
         while (dh < -Math.PI) dh += Math.PI * 2;
-        const square = off < 0.55 && Math.abs(dh) < 0.045;
+        const square = off < 0.9 && Math.abs(dh) < 0.08;
+        const tracking = Math.abs(dh) < 0.06 && off < 6;
         const mat0 = (this.spotGuide.children[0] as THREE.Mesh)
           .material as THREE.MeshBasicMaterial;
-        mat0.color.setHex(square ? 0x2ecc71 : off < 4 ? 0xff9500 : 0xf5c518);
+        mat0.color.setHex(square ? 0x2eff6a : off < 4 ? 0xff9500 : 0xf5c518);
+        mat0.opacity = square
+          ? 0.75 + Math.sin(this.elapsed * 6) * 0.25 : 0.85;
+        const cl = this.spotGuide.getObjectByName("centerLine") as
+          THREE.Mesh | undefined;
+        if (cl) {
+          (cl.material as THREE.MeshBasicMaterial).opacity =
+            square ? 0.95 : tracking ? 0.45 : 0;
+        }
+        if (square && this.perfectToastJob !== h.jobIdx) {
+          this.perfectToastJob = h.jobIdx;
+          this.audio.scanDone();
+          this.showToast(
+            "🟢 PERFECT — square in the spot. Set the brakes, gear down, chock her.",
+            false);
+        }
+        if (!square && off > 2.5) this.perfectToastJob = -1;
       }
     }
     for (const line of this.rearGuides) {
@@ -14005,6 +14450,16 @@ export class Game {
         const rear = this.trailerPoint(t, side, t.halfLen + 3.5);
         line.position.set(rear.x, RAMP.yardY + 0.05, rear.z);
         line.rotation.y = t.heading;
+        const job2 = this.hostlerJobs[h.jobIdx];
+        const lm = line.material as THREE.MeshBasicMaterial;
+        if (job2 && t === this.yardTrailers[job2.trailer]) {
+          let dh2 = t.heading - job2.heading;
+          while (dh2 > Math.PI) dh2 -= Math.PI * 2;
+          while (dh2 < -Math.PI) dh2 += Math.PI * 2;
+          lm.color.setHex(Math.abs(dh2) < 0.06 ? 0x2eff6a : 0x38b6ff);
+        } else {
+          lm.color.setHex(0x38b6ff);
+        }
       }
     }
   }

@@ -5,7 +5,7 @@
 // A human drives David first; AI David only fills in when nobody does.
 import * as THREE from "three";
 import {
-  MAT, ball, box, buildOperator, canvasTex, contactShadow, cyl, glowSprite,
+  MAT, ball, box, buildOperator, fenderShell, canvasTex, contactShadow, cyl, glowSprite,
   headlightCone, mat, paintMat,
   mergeStaticMeshes, nameSprite, rbox, rodBetween, type CharacterLook,
 } from "./builders";
@@ -25,7 +25,7 @@ export interface HostlerRig {
 
 /** Semi geometry (metres, forward = -Z): steer axle z=-2.9, drive
  *  tandems z=1.7/3.0, fifth wheel z=2.35, bumper z=-4.6. */
-export const SEMI = { fifthWheelZ: 2.35, wheelbase: 4.3, steerMax: 0.72 };
+export const SEMI = { fifthWheelZ: 2.19, wheelbase: 4.0, steerMax: 0.72 }; // x0.93 rig scale
 /** 53' van: kingpin 6.9m ahead of centre, tandem centre 5.65m behind. */
 export const VAN = { halfLen: 8.1, kingpin: 6.9, axle: 5.65 };
 
@@ -113,26 +113,27 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
   }
   // mudflaps + rear light bar
   for (const sx of [-1, 1]) {
-    g.add(box(0.62, 0.66, 0.05, MAT.rubber, sx * 0.98, 0.44, 3.68));
+    g.add(rbox(0.62, 0.66, 0.05, MAT.rubber, sx * 0.98, 0.44, 3.68, 0.02));
     g.add(box(0.3, 0.16, 0.05, MAT.redLamp, sx * 0.85, 0.92, 3.82));
-    g.add(box(0.9, 0.1, 1.9, white, sx * 0.98, 1.14, 2.35)); // tandem fenders
+    g.add(rbox(0.9, 0.1, 1.9, white, sx * 0.98, 1.14, 2.35, 0.045)); // tandem fenders
   }
   g.add(box(2.0, 0.14, 0.08, dark, 0, 0.92, 3.82));
 
   // ---- hood, grille, bumper, headlights, fenders
-  const hood = rbox(2.28, 0.92, 2.25, white, 0, 1.62, -3.32, 0.14);
+  const hood = rbox(2.28, 0.92, 2.25, white, 0, 1.62, -3.32, 0.22);
   hood.rotation.x = 0.045;
   g.add(hood);
-  g.add(box(2.3, 0.3, 2.2, purple, 0, 1.18, -3.32)); // lower band
-  g.add(rbox(1.7, 0.95, 0.14, MAT.chrome, 0, 1.5, -4.46, 0.05)); // grille
+  g.add(rbox(2.3, 0.3, 2.2, purple, 0, 1.18, -3.32, 0.1)); // lower band
+  g.add(rbox(1.7, 0.95, 0.14, MAT.chrome, 0, 1.5, -4.46, 0.07)); // grille
   for (let i = 0; i < 6; i++) {
     g.add(box(1.55, 0.07, 0.04, dark, 0, 1.18 + i * 0.14, -4.54));
   }
-  g.add(box(2.44, 0.34, 0.16, MAT.chrome, 0, 0.62, -4.56)); // bumper
+  g.add(rbox(2.44, 0.34, 0.16, MAT.chrome, 0, 0.62, -4.56, 0.08)); // bumper
   for (const sx of [-1, 1]) {
     g.add(rbox(0.52, 0.24, 0.08, MAT.headlamp, sx * 0.88, 1.32, -4.48, 0.03));
     g.add(box(0.4, 0.12, 0.06, MAT.amberBeacon, sx * 0.88, 1.08, -4.5));
-    const fender = rbox(0.52, 0.24, 1.65, white, sx * 1.04, 1.22, -2.9, 0.08);
+    const fender = fenderShell(0.7, 0.54, white);
+    fender.position.set(sx * 1.02, 0.56, -2.9);
     g.add(fender);
     g.add(box(0.06, 0.5, 0.9, purple, sx * 1.16, 1.62, -3.5)); // hood stripe
   }
@@ -140,12 +141,12 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
   // ---- cab shell
   const cab = new THREE.Group();
   cab.position.set(0, 0, -0.95);
-  cab.add(rbox(2.5, 1.2, 2.3, white, 0, 1.66, 0, 0.09)); // lower cab
-  cab.add(box(2.52, 0.34, 2.32, purple, 0, 1.24, 0)); // purple band
-  cab.add(box(2.52, 0.12, 2.32, orange, 0, 1.47, 0)); // orange pinstripe
-  cab.add(rbox(2.42, 1.08, 2.16, glass, 0, 2.76, 0.02, 0.08)); // glasshouse
-  cab.add(rbox(2.58, 0.17, 2.4, white, 0, 3.38, 0, 0.06)); // roof
-  cab.add(box(2.3, 0.07, 0.42, purple, 0, 3.24, -1.28)); // sun visor
+  cab.add(rbox(2.5, 1.2, 2.3, white, 0, 1.66, 0, 0.16)); // lower cab
+  cab.add(rbox(2.52, 0.34, 2.32, purple, 0, 1.24, 0, 0.12)); // purple band
+  cab.add(rbox(2.52, 0.12, 2.32, orange, 0, 1.47, 0, 0.05)); // orange pinstripe
+  cab.add(rbox(2.42, 1.08, 2.16, glass, 0, 2.76, 0.02, 0.18)); // glasshouse
+  cab.add(rbox(2.58, 0.17, 2.4, white, 0, 3.38, 0, 0.085)); // roof
+  cab.add(rbox(2.3, 0.07, 0.42, purple, 0, 3.24, -1.28, 0.03)); // sun visor
   for (let i = 0; i < 5; i++) {
     cab.add(ball(0.035, MAT.amberBeacon, -0.72 + i * 0.36, 3.3, -1.22));
   }
@@ -162,8 +163,8 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
     cab.add(box(0.03, 1.9, 0.04, dark, sx * 1.26, 2.1, -0.95));
     cab.add(box(0.03, 1.9, 0.04, dark, sx * 1.26, 2.1, 0.08));
     cab.add(box(0.05, 0.05, 0.3, MAT.chrome, sx * 1.28, 2.02, -0.18));
-    cab.add(box(0.46, 0.06, 0.78, MAT.darkSteel, sx * 1.34, 0.52, -0.45));
-    cab.add(box(0.42, 0.06, 0.78, MAT.darkSteel, sx * 1.3, 0.9, -0.45));
+    cab.add(rbox(0.46, 0.06, 0.78, MAT.darkSteel, sx * 1.34, 0.52, -0.45, 0.025));
+    cab.add(rbox(0.42, 0.06, 0.78, MAT.darkSteel, sx * 1.3, 0.9, -0.45, 0.025));
     cab.add(rodBetween(
       new THREE.Vector3(sx * 1.28, 1.05, 0.18),
       new THREE.Vector3(sx * 1.28, 2.5, 0.18), 0.022, MAT.chrome,
@@ -174,8 +175,9 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
       new THREE.Vector3(sx * 1.58, 2.98, -1.14), 0.024, dark,
     ));
     cab.add(rbox(0.08, 0.52, 0.3, MAT.blackPlastic, sx * 1.6, 2.72, -1.14, 0.03));
-    cab.add(box(0.02, 0.46, 0.24, MAT.chrome, sx * 1.555, 2.72, -1.14));
+    cab.add(box(0.02, 0.46, 0.24, MAT.mirror, sx * 1.555, 2.72, -1.14));
     cab.add(ball(0.11, MAT.blackPlastic, sx * 1.58, 2.36, -1.12, 0.55, 1, 1));
+    cab.add(ball(0.095, MAT.mirror, sx * 1.545, 2.36, -1.12, 0.4, 0.92, 0.92));
     // door decal
     const decal = new THREE.Mesh(
       new THREE.PlaneGeometry(0.95, 0.42),
@@ -228,7 +230,7 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
     }
     g.add(cyl(0.06, 0.06, 0.08, dark, sx * 1.02, 1.14, -0.3, 10)); // filler cap
   }
-  g.add(rbox(0.55, 0.55, 0.9, dark, -1.0, 0.82, 1.15, 0.04)); // battery box
+  g.add(rbox(0.55, 0.55, 0.9, dark, -1.0, 0.82, 1.15, 0.08)); // battery box
   // pogo stick + coiled air lines behind the cab
   g.add(cyl(0.025, 0.025, 0.85, MAT.steel, 0, 1.5, 0.55, 10));
   for (const [hx, hc] of [[-0.22, 0xc0272d], [0.22, 0x2456a6], [0, 0x17181a]] as const) {
@@ -376,7 +378,7 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
     wiper.rotation.z = sx * 0.5;
     g.add(wiper);
     g.add(box(0.16, 0.1, 0.22, MAT.darkSteel, sx * 0.72, 0.42, -4.62));
-    const qf = box(0.72, 0.08, 1.15, white, sx * 0.98, 1.06, 4.05);
+    const qf = rbox(0.72, 0.08, 1.15, white, sx * 0.98, 1.06, 4.05, 0.035);
     qf.rotation.x = 0.18;
     g.add(qf);
     for (const az of [1.7, 3.0]) {
@@ -425,6 +427,10 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
     halo.position.set(sx * 0.88, 1.32, -4.6);
     g.add(halo);
   }
+  // pair with the trailers (David: semi looked too big): day cab
+  // scaled to 93% — cab 2.4m wide under the 2.6m van, roof ~3.2m
+  // under the van's 4.26m, length ~7.8m like a real yard tractor
+  g.scale.setScalar(0.93);
   const semiShadow = contactShadow(3.4, 9.6, 0.34);
   semiShadow.position.z = -0.3;
   g.add(semiShadow);
@@ -523,8 +529,8 @@ export function buildYardTrailer(
   }
   const bodyMat = mat(0xeceae6, 0.55, 0.2);
   // 53' dry van: body, roof, side livery, rear doors, tandems, gear
-  g.add(rbox(2.6, 2.9, hl * 2, bodyMat, 0, 2.72, 0, 0.04));
-  g.add(box(2.66, 0.12, hl * 2 + 0.06, MAT.steel, 0, 4.2, 0));
+  g.add(rbox(2.6, 2.9, hl * 2, bodyMat, 0, 2.72, 0, 0.1));
+  g.add(rbox(2.66, 0.12, hl * 2 + 0.06, MAT.steel, 0, 4.2, 0, 0.055));
   for (const s of [-1, 1]) {
     const side = new THREE.Mesh(
       new THREE.PlaneGeometry(hl * 2 - 0.4, 2.7), sideMat() as THREE.MeshStandardMaterial,
@@ -533,7 +539,7 @@ export function buildYardTrailer(
     side.rotation.y = s * Math.PI / 2;
     g.add(side);
     // aero skirt + reflective tape
-    g.add(box(0.04, 0.62, pup ? 3.2 : 6.5, mat(0xd8d5cd, 0.7), s * 1.24, 0.78, pup ? 0.2 : 0.6));
+    g.add(rbox(0.04, 0.62, pup ? 3.2 : 6.5, mat(0xd8d5cd, 0.7), s * 1.24, 0.78, pup ? 0.2 : 0.6, 0.018));
     g.add(box(0.03, 0.09, hl * 2 - 0.6, MAT.redLamp, s * 1.32, 1.42, 0));
     // side marker lamps + white conspicuity segments
     for (const [mz, lamp] of [
@@ -545,8 +551,12 @@ export function buildYardTrailer(
     for (const mz of [-hl * 0.6, 0, hl * 0.6]) {
       g.add(box(0.025, 0.09, 0.9, MAT.whitePaint, s * 1.325, 1.42, mz));
     }
-    // roof edge rail
-    g.add(box(0.06, 0.1, hl * 2, MAT.steel, s * 1.3, 4.12, 0));
+    // rounded roof edge rail
+    const rail = cyl(0.055, 0.055, hl * 2, MAT.steel, s * 1.3, 4.14, 0, 12);
+    rail.rotation.x = Math.PI / 2;
+    g.add(rail);
+    // rounded rear corner post
+    g.add(cyl(0.06, 0.06, 2.85, MAT.steel, s * 1.3, 2.72, hl - 0.02, 12));
   }
   // rear open (David: no swing-door panels on the sides — removed),
   // dark interior + floor lip
@@ -566,13 +576,13 @@ export function buildYardTrailer(
     g.add(ball(0.052, MAT.amberBeacon, sx * 1.02, 1.5, hl + 0.11));
     g.add(ball(0.045, MAT.headlamp, sx * 0.9, 1.5, hl + 0.11));
     g.add(ball(0.04, MAT.redLamp, sx * 1.18, 4.05, hl + 0.05));
-    g.add(box(0.62, 0.66, 0.05, MAT.rubber, sx * 0.98, 0.44, axle + 1.45)); // mudflaps
+    g.add(rbox(0.62, 0.66, 0.05, MAT.rubber, sx * 0.98, 0.44, axle + 1.45, 0.02)); // mudflaps
     // hinge hardware on the rear frame edges
     for (const hy of [1.9, 2.9, 3.8]) {
       g.add(box(0.1, 0.24, 0.08, MAT.darkSteel, sx * 1.3, hy, hl + 0.02));
     }
   }
-  g.add(box(2.3, 0.18, 0.1, MAT.darkSteel, 0, 0.62, hl + 0.12)); // ICC bumper
+  g.add(rbox(2.3, 0.18, 0.1, MAT.darkSteel, 0, 0.62, hl + 0.12, 0.045)); // ICC bumper
   // license plate + registration sticker
   const vanPlate = new THREE.Mesh(
     new THREE.PlaneGeometry(0.56, 0.18),

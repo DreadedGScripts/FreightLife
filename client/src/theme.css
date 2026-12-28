@@ -170,8 +170,8 @@ input:focus, select:focus {
 }
 .score-pop { animation: score-pop 1.35s ease-out both; text-shadow: 0 2px 10px rgba(0,0,0,0.8); }
 @keyframes panel-in {
-  from { transform: translateY(-6px); opacity: 0; }
-  to { transform: translateY(0); opacity: 1; }
+  from { transform: translateY(-6px); }
+  to { transform: translateY(0); }
 }
 .panel-in { animation: panel-in 0.18s ease-out both; }
 @keyframes rise-in {

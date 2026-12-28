@@ -245,6 +245,9 @@ export const MAT = {
   steel: new THREE.MeshStandardMaterial({ color: 0x3a3f46, roughness: 0.42, metalness: 0.85, envMapIntensity: 1.1, ...detailMaps(0.08) }),
   darkSteel: new THREE.MeshStandardMaterial({ color: 0x22252a, roughness: 0.52, metalness: 0.7, envMapIntensity: 1.0, ...detailMaps(0.1) }),
   chrome: new THREE.MeshStandardMaterial({ color: 0xc9ced4, roughness: 0.14, metalness: 1, envMapIntensity: 1.45 }),
+  // mirror glass: near-perfect reflector so mirrors read as mirrors
+  // (env-mapped; true planar reflections would cost real frames)
+  mirror: new THREE.MeshStandardMaterial({ color: 0xe8f1f8, roughness: 0.04, metalness: 1, envMapIntensity: 2.2 }),
   rubber: new THREE.MeshStandardMaterial({ color: 0x17181a, roughness: 0.94, metalness: 0, ...detailMaps(0.3) }),
   yellowPaint: paintMat(0xf2a007),
   orangePaint: paintMat(0xe85d04),
@@ -400,8 +403,11 @@ export function box(
   // bevel anything chunky enough to read; thin panels/signs/fork
   // blades stay razor-flat like the real sheet metal they are
   const minDim = Math.min(w, h, d);
+  // de-squared (David): a deeper bevel on chunky parts so edges
+  // roll a highlight instead of reading as razor-cut CG cubes —
+  // same triangle count, the chamfer is just wider
   const geo = !lowDetail && minDim >= 0.07
-    ? chamferBoxGeometry(w, h, d, Math.min(0.035, minDim * 0.24))
+    ? chamferBoxGeometry(w, h, d, Math.min(0.05, minDim * 0.27))
     : new THREE.BoxGeometry(w, h, d);
   const m = new THREE.Mesh(geo, mat);
   m.position.set(x, y, z);
@@ -421,7 +427,7 @@ export function cyl(
     new THREE.CylinderGeometry(
       rTop, rBot, h,
       lowDetail ? Math.min(seg, 14)
-        : Math.max(12, Math.min(seg, 28))), mat);
+        : Math.max(14, Math.min(seg, 36))), mat);
   m.position.set(x, y, z);
   m.castShadow = true;
   m.receiveShadow = true;
@@ -444,7 +450,10 @@ export function rbox(
   x = 0, y = 0, z = 0, radius = 0.025,
 ): THREE.Mesh {
   const r = Math.min(radius, w / 2 - 0.001, h / 2 - 0.001, d / 2 - 0.001);
-  const m = new THREE.Mesh(new RoundedBoxGeometry(w, h, d, lowDetail ? 1 : 2, Math.max(0.004, r)), material);
+  // big-radius parts (cab shells, counterweights, cushions) get an
+  // extra segment ring so the curve itself is smooth, not faceted
+  const segs = lowDetail ? 1 : r > 0.07 ? 3 : 2;
+  const m = new THREE.Mesh(new RoundedBoxGeometry(w, h, d, segs, Math.max(0.004, r)), material);
   m.position.set(x, y, z);
   m.castShadow = true;
   m.receiveShadow = true;
@@ -455,7 +464,7 @@ export function ball(
   r: number, material: THREE.Material, x = 0, y = 0, z = 0,
   sx = 1, sy = 1, sz = 1,
 ): THREE.Mesh {
-  const m = new THREE.Mesh(new THREE.SphereGeometry(r, lowDetail ? 14 : 22, lowDetail ? 10 : 16), material);
+  const m = new THREE.Mesh(new THREE.SphereGeometry(r, lowDetail ? 14 : 28, lowDetail ? 10 : 20), material);
   m.position.set(x, y, z);
   m.scale.set(sx, sy, sz);
   m.castShadow = true;
@@ -471,7 +480,7 @@ export function rodBetween(
   const dir = new THREE.Vector3().subVectors(b, a);
   const len = Math.max(0.001, dir.length());
   const m = new THREE.Mesh(
-    new THREE.CylinderGeometry(rEnd ?? r, r, len, lowDetail ? 8 : 12), material,
+    new THREE.CylinderGeometry(rEnd ?? r, r, len, lowDetail ? 8 : 16), material,
   );
   m.position.copy(a).addScaledVector(dir, 0.5);
   m.quaternion.setFromUnitVectors(
@@ -852,12 +861,22 @@ export function buildHead(look: CharacterLook): THREE.Group {
   // eyes, brows, lids
   const eyeWhite = mat(0xf4f1ea, 0.35);
   const iris = mat(0x241812, 0.3);
+  const lids: THREE.Mesh[] = [];
   for (const s of [-1, 1]) {
     head.add(ball(r * 0.17, eyeWhite, s * r * 0.38, r * 0.16, -r * 0.88, 1, 0.82, 0.5));
     head.add(ball(r * 0.085, iris, s * r * 0.38, r * 0.16, -r * 0.99, 1, 1, 0.45));
     // catchlight: the tiny specular dot that makes eyes look alive
     head.add(ball(r * 0.032, mat(0xffffff, 0.2),
       s * r * 0.35, r * 0.21, -r * 1.05, 1, 1, 0.4));
+    // eyelid: rests open above the eye, scales down to blink
+    // (engine updateIdleLife drives it; excluded from head merge)
+    const lid = ball(r * 0.19, skin, s * r * 0.38, r * 0.27, -r * 0.9,
+      1.08, 0.32, 0.5);
+    lid.userData.baseY = lid.scale.y;
+    lid.userData.basePosY = lid.position.y;
+    lid.userData.r = r;
+    head.add(lid);
+    lids.push(lid);
     const brow = box(r * 0.42, r * 0.09, r * 0.1, hair,
       s * r * 0.4, r * 0.42, -r * 0.9);
     brow.rotation.z = s * (look.tired ? 0.16 : -0.06);
@@ -1108,6 +1127,7 @@ export function buildHead(look: CharacterLook): THREE.Group {
         s * r * 1.0, -r * 0.42, r * 0.05));
     }
   }
+  head.userData.lids = lids;
   return head;
 }
 
@@ -1189,37 +1209,201 @@ function wheel(r: number, width: number): THREE.Mesh {
 }
 
 
+/**
+ * Smooth lathed body volume: an elliptical cross-section swept
+ * through a hem/waist/chest/shoulder profile (Catmull-Rom sampled
+ * so the silhouette curves instead of kinking at profile points).
+ * This is the anti-square torso — and, crucially, the shirt and
+ * the vest are now the SAME family of surface, the vest simply
+ * scaled a uniform clearance larger. The old shirt was a rounded
+ * BOX inside an elliptical vest: the box corners sat outside the
+ * ellipse at every diagonal, so shirt corners clipped through
+ * the vest front, sides and waist no matter how wide the vest
+ * got at the centre lines (David: "still some shirts clipping").
+ */
+function bodyLathe(
+  halfW: number, halfD: number, height: number,
+  profile: Array<[number, number]>, material: THREE.Material,
+): THREE.Mesh {
+  const radiusAt = (y01: number): number => {
+    const n = profile.length;
+    for (let i = 0; i + 1 < n; i++) {
+      const a = profile[i]; const b = profile[i + 1];
+      if (!a || !b || y01 < a[1] || y01 > b[1]) continue;
+      const p0 = profile[Math.max(0, i - 1)] ?? a;
+      const p3 = profile[Math.min(n - 1, i + 2)] ?? b;
+      const t = (y01 - a[1]) / Math.max(0.001, b[1] - a[1]);
+      const t2 = t * t; const t3 = t2 * t;
+      // Catmull-Rom through the profile radii
+      return 0.5 * (
+        2 * a[0]
+        + (-p0[0] + b[0]) * t
+        + (2 * p0[0] - 5 * a[0] + 4 * b[0] - p3[0]) * t2
+        + (-p0[0] + 3 * a[0] - 3 * b[0] + p3[0]) * t3
+      );
+    }
+    return profile[n - 1]?.[0] ?? 1;
+  };
+  const pts: THREE.Vector2[] = [];
+  const samples = 34;
+  for (let i = 0; i <= samples; i++) {
+    const y01 = i / samples;
+    pts.push(new THREE.Vector2(
+      Math.max(0.012, radiusAt(y01)), (y01 - 0.5) * height));
+  }
+  const m = new THREE.Mesh(
+    new THREE.LatheGeometry(pts, lowDetail ? 24 : 44), material);
+  m.scale.set(halfW, 1, halfD);
+  m.castShadow = true;
+  m.receiveShadow = true;
+  return m;
+}
+
+/** Shirt torso: closed lathed body (caps tucked under the collar
+ *  and into the hips), sized exactly torsoW x torsoD so the vest
+ *  shell — same profile family, +34mm — clears it everywhere. */
+export function shirtTorso(
+  torsoW: number, torsoD: number, height: number,
+  material: THREE.Material,
+): THREE.Mesh {
+  return bodyLathe(torsoW / 2, torsoD / 2, height, [
+    [0.05, 0], [0.72, 0.004], [0.92, 0.05], [0.965, 0.16],
+    [0.95, 0.38], [0.985, 0.62], [1.0, 0.78], [0.95, 0.9],
+    [0.74, 0.975], [0.42, 0.998], [0.05, 1.0],
+  ], material);
+}
+
+/** Elliptical band (belt, hoodie hem, waistband): a cylinder
+ *  scaled to the torso ellipse instead of a box whose corners
+ *  poke through the vest at the diagonals. */
+export function ellipticalBand(
+  halfW: number, halfD: number, height: number,
+  material: THREE.Material, y = 0,
+): THREE.Mesh {
+  const m = new THREE.Mesh(
+    new THREE.CylinderGeometry(1, 1, height, lowDetail ? 24 : 44),
+    material);
+  m.scale.set(halfW, 1, halfD);
+  m.position.y = y;
+  m.castShadow = true;
+  m.receiveShadow = true;
+  return m;
+}
+
+/**
+ * Chest panel bent to hug the torso ellipse (front = -Z): shirt
+ * graphics, kangaroo pockets, badges, worn patches. The flat
+ * planes these used to be had corners well in front of the
+ * curved vest, so the graphic itself clipped through the vest
+ * at its edges. `lift` is how far the panel centre sits proud
+ * of the nominal ellipse (shirt graphics: small, under the
+ * vest; badge/patches: on the vest ellipse, passed in as
+ * ellipseW/D = torso + vest clearance).
+ */
+export function curvedChestPanel(
+  w: number, h: number, ellipseW: number, ellipseD: number,
+  material: THREE.Material, lift = 0.008, centerX = 0,
+  thick = 0.02,
+): THREE.Mesh {
+  const geo = new THREE.BoxGeometry(w, h, thick, 18, 1, 1);
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const vx = pos.getX(i);
+    const t = Math.min(0.98, Math.max(-0.98,
+      (centerX + vx) / (ellipseW / 2)));
+    const zSurf = -(ellipseD / 2) * Math.sqrt(1 - t * t);
+    pos.setZ(i, pos.getZ(i) + zSurf - lift);
+  }
+  geo.computeVertexNormals();
+  const m = new THREE.Mesh(geo, material);
+  m.position.x = centerX;
+  m.castShadow = true;
+  m.receiveShadow = true;
+  return m;
+}
+
+/** Vest armhole trim: a rolled ring where the shirt sleeve exits
+ *  the vest, so the shoulder intersection reads as a sewn armhole
+ *  instead of shirt clipping through the shell. Ring lies in the
+ *  YZ plane (facing ±X); caller positions it on the torso. */
+export function armholeTrim(
+  radius: number, material: THREE.Material,
+): THREE.Mesh {
+  const m = new THREE.Mesh(
+    new THREE.TorusGeometry(radius, 0.017, 10, lowDetail ? 20 : 32),
+    material);
+  m.rotation.y = Math.PI / 2;
+  m.scale.set(1, 1.1, 1);
+  m.castShadow = true;
+  m.receiveShadow = true;
+  return m;
+}
+
+/**
+ * Curved fender shell over a wheel (axis = X, arc on top):
+ * replaces the flat slab fenders that read as squared planks
+ * floating over round tires. Rolled edge beads both sides.
+ * Origin at the wheel centre.
+ */
+export function fenderShell(
+  radius: number, width: number, material: THREE.Material,
+): THREE.Group {
+  const g = new THREE.Group();
+  const src = material as THREE.MeshStandardMaterial;
+  const shellMat = src.side === THREE.DoubleSide
+    ? src
+    : (() => {
+        const c = src.clone();
+        c.side = THREE.DoubleSide;
+        c.name = src.name; // keep "lift-paint" so recolours land
+        return c;
+      })();
+  const shell = new THREE.Mesh(
+    new THREE.CylinderGeometry(
+      radius, radius, width, lowDetail ? 14 : 26, 1, true, 0, Math.PI),
+    shellMat);
+  shell.rotation.z = Math.PI / 2; // cylinder axis Y -> X, arc on top
+  shell.castShadow = true;
+  shell.receiveShadow = true;
+  g.add(shell);
+  for (const s of [-1, 1]) {
+    const bead = new THREE.Mesh(
+      new THREE.TorusGeometry(radius, 0.017, 8, lowDetail ? 16 : 28, Math.PI),
+      shellMat);
+    bead.rotation.y = Math.PI / 2;
+    bead.position.x = s * (width / 2);
+    bead.castShadow = true;
+    g.add(bead);
+  }
+  return g;
+}
+
 /** Fitted hi-vis vest shell (David: vests were too square — they
- *  need to fit each character properly). A lathed profile — hem,
- *  waist, chest, shoulder slope — scaled to the wearer's torso
- *  width/depth, so slim/normal/heavy all get a vest that follows
- *  their body instead of four flat panels forming a box. Includes
- *  reflective bands that hug the profile, a front zipper following
- *  the curve, and angled chest pockets. Origin at vest centre. */
+ *  need to fit each character properly, and ride OVER the shirt
+ *  with nothing clipping through). Same lathed profile family as
+ *  the shirt torso, scaled a uniform +34mm clear on every side,
+ *  so slim/normal/heavy all get a vest that follows their body.
+ *  Rolled hem + neck trim, reflective bands and over-shoulder
+ *  stripes hugging the profile, front zipper, curved pockets.
+ *  Origin at vest centre; align centre + height with the shirt. */
 export function vestShell(
   torsoW: number, torsoD: number, height: number,
   vestMat: THREE.Material,
 ): THREE.Group {
   const g = new THREE.Group();
-  // The vest rides OVER the shirt (David): every profile point,
-  // scaled, must clear the shirt torso box (halfW = torsoW/2,
-  // halfD = torsoD/2) on all four sides. The old waist point
-  // (0.92 x (half + 0.016)) was narrower than the shirt, so the
-  // shirt poked through the vest at the waist, front and sides.
-  const sx = torsoW / 2 + 0.032;
-  const sz = torsoD / 2 + 0.032;
+  const sx = torsoW / 2 + 0.034;
+  const sz = torsoD / 2 + 0.034;
   const profile: Array<[number, number]> = [
-    [0.99, 0], [0.97, 0.14], [0.97, 0.38], [1.01, 0.66],
-    [1.03, 0.82], [0.96, 0.94], [0.68, 1.0],
+    [0.985, 0], [0.972, 0.14], [0.972, 0.38], [1.005, 0.66],
+    [1.02, 0.82], [0.972, 0.93], [0.7, 1.0],
   ];
-  const pts = profile.map(([r, y]) =>
-    new THREE.Vector2(r, (y - 0.5) * height));
-  const shell = new THREE.Mesh(
-    new THREE.LatheGeometry(pts, 36), vestMat);
-  shell.scale.set(sx, 1, sz);
-  shell.castShadow = true;
-  shell.receiveShadow = true;
-  g.add(shell);
+  // hi-vis cloth glows a touch under the dock lights
+  const vm = vestMat as THREE.MeshStandardMaterial;
+  if (vm.emissive && vm.color) {
+    vm.emissive.copy(vm.color);
+    vm.emissiveIntensity = 0.13;
+  }
+  g.add(bodyLathe(sx, sz, height, profile, vestMat));
   const radiusAt = (y01: number) => {
     for (let i = 0; i + 1 < profile.length; i++) {
       const a = profile[i]; const b = profile[i + 1];
@@ -1228,20 +1412,57 @@ export function vestShell(
         return a[0] + (b[0] - a[0]) * t;
       }
     }
-    return 0.95;
+    return 0.97;
   };
-  // reflective bands hugging the profile
+  // rolled hem + neck trim: elliptical torus rings finishing the
+  // shell edges instead of a raw lathe cut
+  const trimRing = (y01: number, tube: number) => {
+    const r = radiusAt(y01);
+    const ring = new THREE.Mesh(
+      new THREE.TorusGeometry(1, tube, 10, lowDetail ? 28 : 48),
+      vestMat);
+    ring.rotation.x = Math.PI / 2;
+    ring.scale.set(sx * r, sz * r, 0.38);
+    ring.position.y = (y01 - 0.5) * height;
+    ring.castShadow = true;
+    ring.receiveShadow = true;
+    g.add(ring);
+  };
+  trimRing(0.012, 0.075);
+  trimRing(0.995, 0.06);
+  // reflective bands hugging the profile (tapered with it)
   for (const y01 of [0.22, 0.68]) {
-    const r = radiusAt(y01) + 0.012;
     const band = new THREE.Mesh(
-      new THREE.CylinderGeometry(r, r, 0.055, 36, 1, true),
+      new THREE.CylinderGeometry(
+        radiusAt(y01 + 0.045) + 0.014, radiusAt(y01 - 0.045) + 0.014,
+        0.055, lowDetail ? 28 : 48, 1, true),
       MAT.chrome);
     band.position.y = (y01 - 0.5) * height;
     band.scale.set(sx, 1, sz);
     band.receiveShadow = true;
     g.add(band);
   }
-  // zipper down the front curve (front = -Z)
+  // over-shoulder reflective stripes, front band to back band
+  for (const sd of [-1, 1]) {
+    const x = sd * torsoW * 0.27;
+    const pts: THREE.Vector3[] = [];
+    for (const [y01, zSign] of [
+      [0.66, -1], [0.8, -1], [0.92, -1], [1.0, 0],
+      [0.92, 1], [0.8, 1], [0.66, 1],
+    ] as const) {
+      const r = radiusAt(y01);
+      const t = Math.min(0.92, Math.abs(x) / (sx * r));
+      const zMag = sz * r * Math.sqrt(1 - t * t) + 0.007;
+      pts.push(new THREE.Vector3(
+        x, (y01 - 0.5) * height + (zSign === 0 ? 0.012 : 0),
+        zSign * zMag));
+    }
+    for (let i = 0; i + 1 < pts.length; i++) {
+      const a = pts[i]; const b = pts[i + 1];
+      if (a && b) g.add(rodBetween(a, b, 0.014, MAT.chrome));
+    }
+  }
+  // zipper down the front curve (front = -Z) + pull tab
   const zipPts: THREE.Vector3[] = [];
   for (const y01 of [0.98, 0.85, 0.7, 0.55, 0.4, 0.25, 0.1, 0.02]) {
     zipPts.push(new THREE.Vector3(
@@ -1250,15 +1471,18 @@ export function vestShell(
   }
   for (let i = 0; i + 1 < zipPts.length; i++) {
     const a = zipPts[i]; const b = zipPts[i + 1];
-    if (a && b) g.add(rodBetween(a, b, 0.011, MAT.darkSteel));
+    if (a && b) g.add(rodBetween(a, b, 0.01, MAT.darkSteel));
   }
-  // chest pockets angled to the curve
+  const pull = rbox(0.03, 0.07, 0.012, MAT.chrome,
+    0, height * 0.42, -(radiusAt(0.92) * sz + 0.016), 0.005);
+  pull.rotation.x = 0.25;
+  g.add(pull);
+  // chest pockets bent to the shell curve
   for (const sd of [-1, 1]) {
-    const pocket = rbox(torsoW * 0.3, 0.12, 0.02, vestMat,
-      sd * torsoW * 0.24, height * 0.08,
-      -(sz * 0.94 + 0.008), 0.008);
-    pocket.rotation.y = -sd * 0.38;
-    pocket.rotation.x = 0.06;
+    const pocket = curvedChestPanel(
+      torsoW * 0.3, 0.12, torsoW + 0.068, torsoD + 0.068,
+      vestMat, 0.008, sd * torsoW * 0.24, 0.022);
+    pocket.position.y = height * 0.08;
     g.add(pocket);
   }
   return g;
@@ -1280,22 +1504,21 @@ export function buildOperator(look: CharacterLook = NOAH_LOOK): THREE.Group {
   const pants = mat(look.pants ?? 0x2e4057, 0.95);
   const glove = mat(look.gloves ?? look.skin, 0.9);
 
-  // torso: shirt body, hi-vis vest panels over it, belly for Noah
-  const torso = rbox(torsoW, 0.62, torsoD, shirt, 0, 0.34, 0.02, 0.09);
-  torso.rotation.x = 0.07;
-  op.add(torso);
+  // torso: lathed shirt body with the fitted vest shell over it,
+  // same centre/height/lean so the vest clearance holds at every
+  // angle (the old mismatched tilts + box shirt clipped through)
+  const lean = new THREE.Group();
+  lean.position.set(0, 0.34, 0.015);
+  lean.rotation.x = 0.06;
+  op.add(lean);
+  lean.add(shirtTorso(torsoW, torsoD, 0.62, shirt));
   if (heavy) {
-    op.add(ball(0.24, shirt, 0, 0.2, -0.13, 1.18, 1.05, 0.85));
-    // vest forms around the belly: same shape, a hair larger —
+    lean.add(ball(0.24, shirt, 0, -0.14, -0.145, 1.18, 1.05, 0.85));
+    // vest forms around the belly: same shape, clearly larger —
     // not a bigger flat panel floating in front of the chest
-    op.add(ball(0.252, vest, 0, 0.2, -0.13, 1.18, 1.05, 0.85));
+    lean.add(ball(0.262, vest, 0, -0.14, -0.145, 1.18, 1.05, 0.85));
   }
-  // fitted vest shell following this build's torso (belly ball
-  // above still forms the lower front on heavy builds)
-  const opVest = vestShell(torsoW, torsoD, 0.6, vest);
-  opVest.position.set(0, 0.34, 0.01);
-  opVest.rotation.x = 0.05;
-  op.add(opVest);
+  lean.add(vestShell(torsoW, torsoD, 0.62, vest));
   if (look.supreme) {
     const logoTex = canvasTex(256, 64, (g, w, h) => {
       g.fillStyle = "#c8102e";
@@ -1306,34 +1529,41 @@ export function buildOperator(look: CharacterLook = NOAH_LOOK): THREE.Group {
       g.textBaseline = "middle";
       g.fillText("Supreme", w / 2, h / 2 + 2);
     });
-    const logo = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.34, 0.085),
-      new THREE.MeshStandardMaterial({ map: logoTex, roughness: 0.85 }));
-    // shirt graphic UNDER the vest (David: vest above the shirt) —
-    // it peeks only where the vest neckline opens, never over it
-    logo.position.set(0, 0.5, -torsoD / 2 - 0.006);
-    logo.rotation.y = Math.PI;
-    op.add(logo);
+    // shirt graphic UNDER the vest (David: vest above the shirt),
+    // bent to the shirt curve so its corners can't clip through
+    const logo = curvedChestPanel(0.34, 0.085, torsoW, torsoD,
+      new THREE.MeshStandardMaterial({ map: logoTex, roughness: 0.85 }),
+      0.006, 0, 0.016);
+    logo.position.y = 0.17;
+    lean.add(logo);
   }
   if (heavy) {
     // extra reflective ring around the belly itself, low
     const band = new THREE.Mesh(
-      new THREE.CylinderGeometry(1, 1, 0.055, 36, 1, true), MAT.chrome);
-    band.position.set(0, 0.18, -0.13);
-    band.scale.set(0.332, 1, 0.228);
+      new THREE.CylinderGeometry(1, 1, 0.055, 44, 1, true), MAT.chrome);
+    band.position.set(0, -0.16, -0.145);
+    band.scale.set(0.34, 1, 0.235);
     band.receiveShadow = true;
-    op.add(band);
+    lean.add(band);
   }
-  // hips on the cushion
-  op.add(rbox(torsoW * 0.92, 0.24, torsoD * 0.95, pants, 0, 0.02, 0.03, 0.08));
+  // armhole trim where the sleeves exit the vest
+  for (const s of [-1, 1]) {
+    const trim = armholeTrim(heavy ? 0.1 : 0.082, vest);
+    trim.position.set(s * (torsoW / 2 + 0.012), 0.22, -0.035);
+    lean.add(trim);
+  }
+  // hips on the cushion: elliptical, no box corners under the vest
+  const hips = ellipticalBand(torsoW * 0.46, torsoD * 0.48, 0.24, pants, 0.02);
+  hips.position.z = 0.03;
+  op.add(hips);
 
   const head = buildHead(look);
   head.position.set(0, 0.84, -0.02);
   op.add(head);
   // neck + collar
   op.add(cyl(0.055, 0.065, 0.14, skin, 0, 0.68, 0, 12));
-  const collar = new THREE.Mesh(new THREE.TorusGeometry(0.09, 0.028, 8, 18), shirt);
-  collar.position.set(0, 0.64, 0);
+  const collar = new THREE.Mesh(new THREE.TorusGeometry(0.082, 0.025, 10, 24), shirt);
+  collar.position.set(0, 0.645, -0.01);
   collar.rotation.x = Math.PI / 2 - 0.15;
   op.add(collar);
 
@@ -1357,10 +1587,10 @@ export function buildOperator(look: CharacterLook = NOAH_LOOK): THREE.Group {
     op.add(ball(heavy ? 0.09 : 0.068, pants, knee.x, knee.y, knee.z));
     op.add(rodBetween(knee, ankle, heavy ? 0.078 : 0.06, pants, heavy ? 0.062 : 0.048));
     const boot = rbox(0.115, 0.09, 0.3, mat(look.shoes ?? 0x1c1d20, 0.85),
-      ankle.x, -0.45, -0.62, 0.03);
+      ankle.x, -0.45, -0.62, 0.042);
     boot.rotation.x = -0.18;
     op.add(boot);
-    op.add(box(0.12, 0.035, 0.31, MAT.rubber, ankle.x, -0.5, -0.62));
+    op.add(rbox(0.12, 0.035, 0.31, MAT.rubber, ankle.x, -0.5, -0.62, 0.016));
   }
   return op;
 }
@@ -1441,16 +1671,16 @@ export function buildForklift(
   const hazard = new THREE.MeshStandardMaterial({ map: hazardTex(), roughness: 0.65 });
 
   // ---- chassis + counterweight
-  group.add(rbox(1.04, 0.6, 1.86, paint, 0, 0.56, 0.16, 0.07)); // main body
-  group.add(rbox(0.96, 0.34, 0.72, paint, 0, 0.95, -0.4, 0.06)); // dash cowl
-  const counter = rbox(1.04, 0.82, 0.62, paint, 0, 0.64, 1.12, 0.16);
+  group.add(rbox(1.04, 0.6, 1.86, paint, 0, 0.56, 0.16, 0.12)); // main body
+  group.add(rbox(0.96, 0.34, 0.72, paint, 0, 0.95, -0.4, 0.11)); // dash cowl
+  const counter = rbox(1.04, 0.82, 0.62, paint, 0, 0.64, 1.12, 0.21);
   group.add(counter);
-  group.add(rbox(0.92, 0.09, 0.52, MAT.darkSteel, 0, 1.06, 0.98, 0.03)); // rear deck
+  group.add(rbox(0.92, 0.09, 0.52, MAT.darkSteel, 0, 1.06, 0.98, 0.04)); // rear deck
   // tow pin + rear panel + hazard stripe, all centred on the counterweight
   group.add(cyl(0.035, 0.035, 0.22, MAT.steel, 0, 0.42, 1.46, 12)).children;
   const towPin = group.children[group.children.length - 1] as THREE.Mesh;
   towPin.rotation.x = Math.PI / 2;
-  const rearStripe = box(0.86, 0.13, 0.02, hazard, 0, 0.3, 1.435);
+  const rearStripe = rbox(0.86, 0.13, 0.02, hazard, 0, 0.3, 1.435, 0.008);
   group.add(rearStripe);
   // side covers: panel seams, vents, access doors — mirrored pair
   for (const s of [-1, 1]) {
@@ -1468,10 +1698,14 @@ export function buildForklift(
     for (const zz of [-0.04, 0.36]) {
       group.add(box(0.2, 0.16, 0.04, MAT.darkSteel, s * 0.58, 0.2, zz));
     }
-    // fenders centred exactly over each wheel
-    group.add(rbox(0.34, 0.07, 0.9, paint, s * 0.57, 0.79, -0.54, 0.03));
-    group.add(rbox(0.3, 0.06, 0.7, paint, s * 0.53, 0.6, 0.92, 0.025));
-    group.add(box(0.32, 0.2, 0.04, MAT.rubber, s * 0.57, 0.6, -0.11)); // mud flap
+    // curved fender shells centred exactly over each wheel
+    const fenderF = fenderShell(0.45, 0.36, paint);
+    fenderF.position.set(s * 0.57, 0.36, -0.54);
+    group.add(fenderF);
+    const fenderR = fenderShell(0.36, 0.32, paint);
+    fenderR.position.set(s * 0.53, 0.27, 0.92);
+    group.add(fenderR);
+    group.add(rbox(0.32, 0.2, 0.04, MAT.rubber, s * 0.57, 0.6, -0.11, 0.018)); // mud flap
   }
   // axles + differential, square across the frame
   const frontAxle = cyl(0.07, 0.07, 1.0, MAT.darkSteel, 0, 0.34, -0.54, 14);
@@ -1509,12 +1743,12 @@ export function buildForklift(
 
   // ---- seat: wide cushion for Noah, contoured back, belt + buckle
   group.add(rbox(0.5, 0.34, 0.46, MAT.darkSteel, 0, 0.78, 0.36, 0.04)); // pedestal
-  group.add(rbox(0.66, 0.13, 0.56, MAT.seatVinyl, 0, 1.0, 0.34, 0.05));
-  const seatBack = rbox(0.66, 0.62, 0.13, MAT.seatVinyl, 0, 1.36, 0.64, 0.055);
+  group.add(rbox(0.66, 0.13, 0.56, MAT.seatVinyl, 0, 1.0, 0.34, 0.062));
+  const seatBack = rbox(0.66, 0.62, 0.13, MAT.seatVinyl, 0, 1.36, 0.64, 0.062);
   seatBack.rotation.x = 0.1;
   group.add(seatBack);
   for (const s of [-1, 1]) {
-    group.add(rbox(0.09, 0.5, 0.16, MAT.seatVinyl, s * 0.3, 1.34, 0.6, 0.04));
+    group.add(rbox(0.09, 0.5, 0.16, MAT.seatVinyl, s * 0.3, 1.34, 0.6, 0.045));
   }
   group.add(box(0.6, 0.025, 0.02, MAT.darkSteel, 0, 1.14, 0.565)); // stitch line
   const beltMat = mat(0xff6200, 0.85);
@@ -1615,13 +1849,13 @@ export function buildForklift(
   // ---- overhead guard: four plumb posts, square top frame
   for (const sx of [-1, 1]) {
     for (const zz of [-0.64, 0.74]) {
-      group.add(rbox(0.075, 1.3, 0.075, MAT.darkSteel, sx * 0.5, 1.62, zz, 0.015));
+      group.add(rbox(0.075, 1.3, 0.075, MAT.darkSteel, sx * 0.5, 1.62, zz, 0.032));
       group.add(box(0.13, 0.05, 0.13, MAT.darkSteel, sx * 0.5, 0.99, zz)); // foot plate
     }
-    group.add(box(0.075, 0.07, 1.46, MAT.darkSteel, sx * 0.5, 2.29, 0.05));
+    group.add(rbox(0.075, 0.07, 1.46, MAT.darkSteel, sx * 0.5, 2.29, 0.05, 0.032));
   }
   for (const zz of [-0.64, -0.37, -0.1, 0.17, 0.44, 0.74]) {
-    group.add(box(1.075, 0.055, 0.075, MAT.darkSteel, 0, 2.29, zz));
+    group.add(rbox(1.075, 0.055, 0.075, MAT.darkSteel, 0, 2.29, zz, 0.026));
   }
   // beacon on a centred mount plate, work lights bracketed to front posts,
   // mirrors on arms, rear lights flush in the counterweight panel
@@ -1642,7 +1876,7 @@ export function buildForklift(
     ));
     const mirror = rbox(0.04, 0.2, 0.13, MAT.blackPlastic, s * 0.68, 1.9, -0.7, 0.015);
     group.add(mirror);
-    group.add(box(0.015, 0.17, 0.1, MAT.chrome, s * 0.655, 1.9, -0.7));
+    group.add(box(0.015, 0.17, 0.1, MAT.mirror, s * 0.655, 1.9, -0.7));
     group.add(rbox(0.17, 0.13, 0.05, MAT.darkSteel, s * 0.36, 0.82, 1.42, 0.02));
     group.add(box(0.13, 0.09, 0.02, MAT.redLamp, s * 0.36, 0.82, 1.45));
   }
@@ -1721,9 +1955,9 @@ export function buildForklift(
   group.add(mast);
   for (const s of [-1, 1]) {
     // outer C-channel rail + inner rail nested square inside it
-    mast.add(box(0.12, 2.92, 0.14, MAT.darkSteel, s * 0.46, 1.46, 0));
+    mast.add(rbox(0.12, 2.92, 0.14, MAT.darkSteel, s * 0.46, 1.46, 0, 0.03));
     mast.add(box(0.035, 2.92, 0.05, MAT.darkSteel, s * 0.385, 1.46, -0.055));
-    mast.add(box(0.09, 2.72, 0.1, MAT.steel, s * 0.355, 1.52, -0.035));
+    mast.add(rbox(0.09, 2.72, 0.1, MAT.steel, s * 0.355, 1.52, -0.035, 0.025));
     mast.add(box(0.03, 2.72, 0.04, MAT.steel, s * 0.3, 1.52, -0.085));
     // mast rollers top and bottom of the inner rail
     for (const ry of [0.32, 2.72]) {
@@ -1736,8 +1970,8 @@ export function buildForklift(
     mast.add(cyl(0.04, 0.04, 1.65, MAT.chrome, s * 0.26, 1.75, 0.07, 14));
     mast.add(cyl(0.075, 0.075, 0.09, MAT.steel, s * 0.26, 1.05, 0.07, 16)); // gland nut
   }
-  mast.add(box(1.04, 0.15, 0.13, MAT.darkSteel, 0, 2.94, 0)); // top crossbar
-  mast.add(box(1.04, 0.17, 0.13, MAT.darkSteel, 0, 0.1, 0)); // bottom crossbar
+  mast.add(rbox(1.04, 0.15, 0.13, MAT.darkSteel, 0, 2.94, 0, 0.04)); // top crossbar
+  mast.add(rbox(1.04, 0.17, 0.13, MAT.darkSteel, 0, 0.1, 0, 0.04)); // bottom crossbar
   mast.add(box(0.72, 0.1, 0.08, MAT.darkSteel, 0, 2.6, 0.05)); // cylinder tie bar
   // centre free-lift cylinder
   mast.add(cyl(0.07, 0.076, 1.25, MAT.darkSteel, 0, 0.72, 0.08, 18));
@@ -1795,8 +2029,8 @@ export function buildForklift(
   // local y is set from fork height each frame; -0.34 = blades on the floor
   carriage.position.set(0, -0.34, -0.115);
   mast.add(carriage);
-  carriage.add(box(1.0, 0.11, 0.05, MAT.steel, 0, 0.58, 0)); // top carriage bar
-  carriage.add(box(1.0, 0.11, 0.05, MAT.steel, 0, 0.1, 0)); // bottom carriage bar
+  carriage.add(rbox(1.0, 0.11, 0.05, MAT.steel, 0, 0.58, 0, 0.024)); // top carriage bar
+  carriage.add(rbox(1.0, 0.11, 0.05, MAT.steel, 0, 0.1, 0, 0.024)); // bottom carriage bar
   // NO solid backplate between the bars (David: "theres this
   // backplate we cant see around") — a real ITA carriage is open
   // between its two bars, so the operator sees straight through
@@ -1810,10 +2044,16 @@ export function buildForklift(
   }
   const loadBackrest = new THREE.Group();
   for (let i = 0; i < 7; i++) {
-    loadBackrest.add(box(0.045, 0.92, 0.035, MAT.darkSteel, -0.45 + i * 0.15, 1.06, 0.035));
+    loadBackrest.add(rodBetween(
+      new THREE.Vector3(-0.45 + i * 0.15, 0.6, 0.035),
+      new THREE.Vector3(-0.45 + i * 0.15, 1.52, 0.035),
+      0.024, MAT.darkSteel));
   }
   for (const ry of [0.64, 1.06, 1.48]) {
-    loadBackrest.add(box(1.0, 0.06, 0.035, MAT.darkSteel, 0, ry, 0.035));
+    loadBackrest.add(rodBetween(
+      new THREE.Vector3(-0.5, ry, 0.035),
+      new THREE.Vector3(0.5, ry, 0.035),
+      0.026, MAT.darkSteel));
   }
   carriage.add(loadBackrest);
   // forks: extruded L profile. The extrusion runs +X from the position, so
@@ -3634,16 +3874,16 @@ export function buildPallet(): THREE.Group {
   // 48x40 GMA pallet: deck boards, stringers, bottom boards — square,
   // fork channels either side of the centre stringer at x=±0.27
   for (let i = 0; i < 5; i++) {
-    g.add(box(1.22, 0.025, 0.14, i % 2 ? deckA : deckB, 0, 0.135, -0.44 + i * 0.22));
+    g.add(rbox(1.22, 0.025, 0.14, i % 2 ? deckA : deckB, 0, 0.135, -0.44 + i * 0.22, 0.011));
   }
   for (const sx of [-0.53, 0, 0.53]) {
-    g.add(box(0.09, 0.09, 1.02, stringerMat, sx, 0.075, 0));
+    g.add(rbox(0.09, 0.09, 1.02, stringerMat, sx, 0.075, 0, 0.02));
     // stringer end grain + stencil mark
     g.add(box(0.092, 0.07, 0.012, MAT.woodDark, sx, 0.075, -0.515));
     g.add(box(0.092, 0.07, 0.012, MAT.woodDark, sx, 0.075, 0.515));
   }
   for (let i = 0; i < 3; i++) {
-    g.add(box(1.22, 0.025, 0.14, deckB, 0, 0.013, -0.42 + i * 0.42));
+    g.add(rbox(1.22, 0.025, 0.14, deckB, 0, 0.013, -0.42 + i * 0.42, 0.011));
   }
   // nail heads where deck boards meet stringers
   const nailGeo = new THREE.CylinderGeometry(0.008, 0.008, 0.006, 8);
@@ -3800,29 +4040,26 @@ export function buildFreight(kind: FreightKind, height: number): THREE.Group {
       }
     }
     // stretch wrap sheen
-    const wrap = new THREE.Mesh(
-      new THREE.BoxGeometry(1.19, loadH, 0.99),
+    const wrap = rbox(1.19, loadH, 0.99,
       new THREE.MeshPhysicalMaterial({
         color: 0xffffff, transparent: true, opacity: 0.14,
         roughness: 0.16, metalness: 0,
         clearcoat: lowDetail ? 0 : 1, clearcoatRoughness: 0.12,
         envMapIntensity: 1.7, // plastic film streaking the high-bays
-      }),
-    );
-    wrap.position.y = top + loadH / 2;
+      }), 0, top + loadH / 2, 0, 0.045);
     g.add(wrap);
     // cardboard corner protectors + stretch-wrap bands, square to the stack
     const edgeMat = mat(0x8a6a40, 0.9);
     for (const sx of [-0.588, 0.588]) {
       for (const sz of [-0.488, 0.488]) {
-        g.add(box(0.045, loadH, 0.045, edgeMat, sx, top + loadH / 2, sz));
+        g.add(cyl(0.028, 0.028, loadH, edgeMat, sx, top + loadH / 2, sz, 12));
       }
     }
     const bandMat = new THREE.MeshStandardMaterial({
       color: 0xffffff, transparent: true, opacity: 0.3, roughness: 0.3,
     });
     for (const fy of [0.22, 0.55, 0.88]) {
-      g.add(box(1.2, 0.09, 1.0, bandMat, 0, top + loadH * fy, 0));
+      g.add(rbox(1.2, 0.09, 1.0, bandMat, 0, top + loadH * fy, 0, 0.04));
     }
     // stretch-wrap wrinkles catching the light + two poly straps
     const wrinkleMat = new THREE.MeshStandardMaterial({
@@ -3839,7 +4076,7 @@ export function buildFreight(kind: FreightKind, height: number): THREE.Group {
         sx, top + loadH / 2, 0));
       g.add(box(0.07, 0.05, 0.1, MAT.darkSteel, sx, top + loadH + 0.02, -0.3));
     }
-    g.add(box(1.17, 0.02, 0.97, mat(0xc9c2b4, 0.9), 0, top + loadH + 0.01, 0));
+    g.add(rbox(1.17, 0.02, 0.97, mat(0xc9c2b4, 0.9), 0, top + loadH + 0.01, 0, 0.009));
   } else if (kind === "drums") {
     const drumColors = [0x2456a6, 0x37424e, 0x7a1f1f, 0x2e6b46, 0xd8d5cd, 0x8c5a1f];
     for (const sx of [-0.245, 0.245]) {
@@ -4366,27 +4603,31 @@ export function buildPickup(color: number): CustomerRig {
       wheels.push(w);
     }
   }
-  g.add(box(1.96, 0.52, 5.3, paint, 0, 0.68, 0)); // lower body
-  g.add(box(1.9, 0.3, 1.15, paint, 0, 1.02, -2.05)); // hood
-  const cab = box(1.86, 0.78, 1.85, paint, 0, 1.32, -0.85);
-  g.add(cab);
-  g.add(box(1.7, 0.52, 1.7, glassMat, 0, 1.42, -0.85)); // glasshouse
-  g.add(box(1.88, 0.09, 1.9, paint, 0, 1.74, -0.85)); // roof
+  g.add(rbox(1.96, 0.52, 5.3, paint, 0, 0.68, 0, 0.14)); // lower body
+  const hood = rbox(1.9, 0.3, 1.25, paint, 0, 1.0, -2.05, 0.12);
+  hood.rotation.x = 0.07; // nose slopes down
+  g.add(hood);
+  g.add(rbox(1.86, 0.78, 1.85, paint, 0, 1.32, -0.85, 0.16)); // cab
+  g.add(rbox(1.7, 0.52, 1.7, glassMat, 0, 1.42, -0.85, 0.14)); // glasshouse
+  const shield = rbox(1.62, 0.62, 0.06, glassMat, 0, 1.44, -1.72, 0.03);
+  shield.rotation.x = 0.42; // raked windshield
+  g.add(shield);
+  g.add(rbox(1.88, 0.09, 1.9, paint, 0, 1.74, -0.85, 0.045)); // roof
   // open bed: floor + walls + tailgate down flat
-  g.add(box(1.72, 0.07, 2.15, MAT.darkSteel, 0, 0.84, 1.5));
+  g.add(rbox(1.72, 0.07, 2.15, MAT.darkSteel, 0, 0.84, 1.5, 0.03));
   for (const sx of [-0.9, 0.9]) {
-    g.add(box(0.09, 0.52, 2.3, paint, sx, 1.12, 1.42));
-    g.add(box(0.14, 0.06, 2.3, MAT.blackPlastic, sx, 1.4, 1.42));
+    g.add(rbox(0.09, 0.52, 2.3, paint, sx, 1.12, 1.42, 0.04));
+    g.add(rbox(0.14, 0.06, 2.3, MAT.blackPlastic, sx, 1.4, 1.42, 0.028));
   }
-  g.add(box(1.86, 0.52, 0.09, paint, 0, 1.12, 0.32)); // bed front wall
-  const tailgate = box(1.8, 0.05, 0.55, paint, 0, 0.86, 2.85);
+  g.add(rbox(1.86, 0.52, 0.09, paint, 0, 1.12, 0.32, 0.04)); // bed front wall
+  const tailgate = rbox(1.8, 0.05, 0.55, paint, 0, 0.86, 2.85, 0.024);
   g.add(tailgate);
   for (const sx of [-0.72, 0.72]) {
     g.add(box(0.34, 0.16, 0.06, MAT.headlamp, sx, 0.92, -2.66));
     g.add(box(0.3, 0.34, 0.06, MAT.redLamp, sx * 1.18, 1.05, 2.62));
   }
-  g.add(box(1.9, 0.22, 0.14, MAT.chrome, 0, 0.42, -2.68));
-  g.add(box(1.9, 0.2, 0.14, MAT.chrome, 0, 0.45, 2.68));
+  g.add(rbox(1.9, 0.22, 0.14, MAT.chrome, 0, 0.42, -2.68, 0.07));
+  g.add(rbox(1.9, 0.2, 0.14, MAT.chrome, 0, 0.45, 2.68, 0.07));
   const plate = box(0.44, 0.22, 0.02, MAT.whitePaint, 0, 0.62, 2.76);
   g.add(plate);
   // grille, door seams/handles, mirrors, arches, bed ribs, tailgate cables
@@ -4445,10 +4686,15 @@ export function buildCarTrailer(color: number): CustomerRig {
       wheels.push(w);
     }
   }
-  g.add(box(1.9, 0.62, 3.1, paint, 0, 0.72, -1.95));
-  g.add(box(1.76, 0.62, 2.2, glassMat, 0, 1.32, -1.95));
-  g.add(box(1.84, 0.09, 2.35, paint, 0, 1.66, -1.95));
-  g.add(box(1.84, 0.34, 0.7, paint, 0, 1.0, -3.35)); // hood slope block
+  g.add(rbox(1.9, 0.62, 3.1, paint, 0, 0.72, -1.95, 0.16));
+  g.add(rbox(1.76, 0.62, 2.2, glassMat, 0, 1.32, -1.95, 0.16));
+  const suvShield = rbox(1.64, 0.66, 0.06, glassMat, 0, 1.34, -3.02, 0.03);
+  suvShield.rotation.x = 0.45;
+  g.add(suvShield);
+  g.add(rbox(1.84, 0.09, 2.35, paint, 0, 1.66, -1.95, 0.045));
+  const suvHood = rbox(1.84, 0.34, 0.85, paint, 0, 0.98, -3.35, 0.13);
+  suvHood.rotation.x = 0.1;
+  g.add(suvHood);
   for (const sx of [-0.68, 0.68]) {
     g.add(box(0.32, 0.15, 0.06, MAT.headlamp, sx, 0.88, -3.52));
     g.add(box(0.28, 0.3, 0.06, MAT.redLamp, sx * 1.22, 0.95, -0.42));
@@ -4458,14 +4704,14 @@ export function buildCarTrailer(color: number): CustomerRig {
   g.add(tongue);
   // utility trailer: deck, rails, fenders, ramp gate down at rear
   const deckMat = new THREE.MeshStandardMaterial({ color: 0x6e5638, roughness: 0.9 });
-  g.add(box(1.8, 0.07, 2.7, deckMat, 0, 0.52, 1.95));
+  g.add(rbox(1.8, 0.07, 2.7, deckMat, 0, 0.52, 1.95, 0.03));
   g.add(box(1.86, 0.1, 2.76, MAT.darkSteel, 0, 0.45, 1.95));
   for (const sx of [-0.88, 0.88]) {
     const w = roadWheel(0.32, 0.2);
     w.position.set(sx, 0.32, 2.15);
     g.add(w);
     wheels.push(w);
-    g.add(box(0.16, 0.3, 0.85, MAT.darkSteel, sx, 0.62, 2.15)); // fender
+    g.add(rbox(0.16, 0.3, 0.85, MAT.darkSteel, sx, 0.62, 2.15, 0.07)); // fender
     // side rails
     g.add(box(0.05, 0.05, 2.7, MAT.steel, sx * 0.98, 1.02, 1.95));
     for (let i = 0; i < 4; i++) {

@@ -43,11 +43,11 @@ const GRAPHICS_OPTIONS: Array<{
 const VOICE_OPTIONS: Array<{
   id: string; label: string; blurb: string; rate: number;
 }> = [
-  { id: "original", label: "Original", blurb: "as recorded", rate: 1 },
-  { id: "deep", label: "Deep Supervisor", blurb: "lower, slower, scarier", rate: 0.84 },
-  { id: "boss", label: "Big Boss", blurb: "full dock-boss rumble", rate: 0.72 },
-  { id: "wiry", label: "Young & Wiry", blurb: "higher, faster, more energy", rate: 1.14 },
-  { id: "calm", label: "Calm Lead", blurb: "a touch lower and steadier", rate: 0.93 },
+  { id: "original", label: "1 · Casual ★", blurb: "David's pick — Brendon as recorded", rate: 1 },
+  { id: "deep", label: "2 · Deep", blurb: "lower, slower, huskier", rate: 0.8 },
+  { id: "boss", label: "3 · Gruff", blurb: "full dock-boss rumble", rate: 0.68 },
+  { id: "wiry", label: "4 · Raspy", blurb: "higher, faster, more energy", rate: 1.18 },
+  { id: "calm", label: "5 · Calm", blurb: "a touch lower and steadier", rate: 0.92 },
 ];
 const isVoiceStyle = (v: unknown): v is string =>
   VOICE_OPTIONS.some((o) => o.id === v);
@@ -142,7 +142,7 @@ function Keycap({ k }: { k: string }) {
 
 function ControlItem({ keys, label }: { keys: string[]; label: string }) {
   return (
-    <span className="inline-flex items-center gap-1 whitespace-nowrap">
+    <span className="inline-flex max-w-full flex-wrap items-center gap-1">
       {keys.map((k) => <Keycap key={k} k={k} />)}
       <span className="text-[11px] font-semibold text-white/90">{label}</span>
     </span>
@@ -182,7 +182,7 @@ function ControlsList({ binds, compact, fancy }: {
       <ControlItem keys={["←", "→", "↑", "↓"]} label="Arrows: camera orbit / height" />
       <ControlItem keys={["V"]} label="Reset camera" />
       <ControlItem keys={["B"]} label="Seatbelt" />
-      <ControlItem keys={["SHIFT"]} label="Hurry on foot" />
+      <ControlItem keys={["SHIFT"]} label="Fast hydraulics (hold + lift/lower) · hurry on foot" />
       {fancy && (
         <ControlItem keys={["SHIFT"]} label="Admin lift: drift + boost" />
       )}
@@ -342,7 +342,7 @@ function HotasMonitor({ deadzone }: { deadzone: number }) {
     <div className="space-y-2">
       {pads.map((g, dev) => (
         <div key={dev} className="bg-black/40 px-3 py-2">
-          <div className="truncate text-[12px] font-bold text-emerald-300">
+          <div className="text-[12px] leading-snug font-bold break-words text-emerald-300">
             🎮 Device {dev}: {g.id.replace(/\s*\(.*\)\s*/g, "")}
             <span className="text-[var(--dim)]">
               {" "}· {g.axes.length} axes · {g.buttons.length} buttons
@@ -718,7 +718,7 @@ function HotasPanel({
           const bound = Number(hotas[valKey]) >= 0;
           return (
             <div key={label} className="flex items-center gap-1.5">
-              <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-[var(--dim)]">
+              <span className="min-w-0 flex-1 text-[12px] leading-tight font-semibold break-words text-[var(--dim)]">
                 {label}
               </span>
               <span className="shrink-0 font-mono text-[11px] font-bold text-white/80">
@@ -851,12 +851,12 @@ export function App() {
   });
   const [voiceStyle, setVoiceStyle] = useState<string>(() => {
     try {
-      const v = localStorage.getItem("forklift-voice-style");
+      const v = localStorage.getItem("forklift-voice-style-v2");
       return isVoiceStyle(v) ? v : "original";
     } catch { return "original"; }
   });
   const [voiceStatus, setVoiceStatus] = useState(
-    "Tap Test Brendon's voice to hear the new AI voiceover.",
+    "Tap PREVIEW or a voice style to hear Brendon.",
   );
   // secondary HUD info lives in one collapsible panel at a time,
   // closed by default so the top of the screen stays clear
@@ -1129,7 +1129,7 @@ export function App() {
     binds, name, character, vest, lift, role,
     goalSel, minsSel, coopMode, weather, graphics,
     osha, autoFp, ghostLift, forkHl, reverseLook,
-    voiceOn, voiceVol, voiceStyle, radioStation, radioVol,
+    voiceOn, voiceVol, voiceStyle, voiceStyleV: 2, radioStation, radioVol,
     musicMuted,
     // muted is deliberately NOT saved: a one-off mute must never
     // come back as a permanently silent game (radio included)
@@ -1239,11 +1239,11 @@ export function App() {
     }
     const vOn = bool(p.voiceOn, true);
     setVoiceOn(vOn);
-    const vStyle = isVoiceStyle(p.voiceStyle)
+    const vStyle = p.voiceStyleV === 2 && isVoiceStyle(p.voiceStyle)
       ? p.voiceStyle : "original";
     setVoiceStyle(vStyle);
     voiceStyleRef.current = vStyle;
-    try { localStorage.setItem("forklift-voice-style", vStyle); }
+    try { localStorage.setItem("forklift-voice-style-v2", vStyle); }
     catch { /* noop */ }
     const vVol = Math.min(1, Math.max(0, num(p.voiceVol, 1)));
     setVoiceVol(vVol);
@@ -1331,6 +1331,7 @@ export function App() {
   const voiceOnRef = useRef(true);
   const voiceVolRef = useRef(1);
   const voiceStyleRef = useRef("original");
+  const voicePreviewIdxRef = useRef(0);
   const savedForShiftRef = useRef(false);
   const barkSeenRef = useRef(0);
   const playVoiceRef = useRef<(clipId: string, who: string, force?: boolean) => void>(
@@ -1349,7 +1350,7 @@ export function App() {
       el.addEventListener("playing", () =>
         setVoiceStatus("Voice playing ✓ — Brendon is audible."));
       el.addEventListener("error", () =>
-        setVoiceStatus("Voice clip failed to load — banner still shows. Tap Test Brendon's voice."));
+        setVoiceStatus("Voice clip failed to load — banner still shows. Tap PREVIEW."));
       barkAudioRef.current = el;
     }
     return barkAudioRef.current;
@@ -1398,12 +1399,12 @@ export function App() {
                 void el.play().then(
                   () => setVoiceStatus("Voice recovered via fallback clip ✓"),
                   () => setVoiceStatus(
-                    "Playback blocked by the browser — tap Test Brendon's voice, then check volume.",
+                    "Playback blocked by the browser — tap PREVIEW, then check volume.",
                   ),
                 );
               } else {
                 setVoiceStatus(
-                  "Playback blocked by the browser — tap Test Brendon's voice, then check volume.",
+                  "Playback blocked by the browser — tap PREVIEW, then check volume.",
                 );
               }
             },
@@ -2233,10 +2234,13 @@ export function App() {
   const changeVoiceStyle = (id: string) => {
     setVoiceStyle(id);
     voiceStyleRef.current = id;
-    try { localStorage.setItem("forklift-voice-style", id); }
+    try { localStorage.setItem("forklift-voice-style-v2", id); }
     catch { /* noop */ }
     // hear it right away
-    testVoice("voiceTest-0", "Brendon");
+    const lines = ["voiceTest-0", "start-0", "dockLife-0", "goodLoad-0", "idle-0"];
+    voicePreviewIdxRef.current =
+      (voicePreviewIdxRef.current + 1) % lines.length;
+    testVoice(lines[voicePreviewIdxRef.current] ?? "voiceTest-0", "Brendon");
   };
   const changeVoiceVol = (v: number) => {
     setVoiceVol(v);
@@ -2477,7 +2481,7 @@ export function App() {
 
       {paused && phase !== "menu" && (
         <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/70 p-3 backdrop-blur-sm sm:p-4">
-          <div className="plate hud-panel panel-in flex max-h-[94dvh] w-full max-w-md flex-col overflow-hidden">
+          <div className="plate hud-panel panel-in flex max-h-[94dvh] w-full max-w-md flex-col overflow-hidden lg:max-w-3xl">
             <div className="hazard h-2 shrink-0" />
             <div className="flex items-start justify-between gap-3 px-5 pt-4">
               <div>
@@ -2512,7 +2516,7 @@ export function App() {
                   aria-selected={pauseTab === id}
                   aria-label={`${label} settings`}
                   onClick={() => setPauseTab(id)}
-                  className={`plate-sm min-w-0 flex-1 px-0.5 py-2 font-cond text-[13px] font-bold whitespace-nowrap sm:text-[15px] ${
+                  className={`plate-sm min-w-0 flex-1 px-1 py-2 font-cond text-[13px] leading-tight font-bold break-words sm:text-[15px] ${
                     pauseTab === id
                       ? "bg-[#ff6200] text-white"
                       : "bg-white/10 text-white/75"
@@ -3668,8 +3672,13 @@ export function App() {
                 <span className="text-amber-300">{Math.floor(loadPct)}%</span>
               </div>
               <p className="mt-3 text-[12.5px] leading-snug text-white/55">
-                Dock tip: tap the lift key to inch the forks — hold to
-                travel. Small taps make smooth pickups and set-downs.
+                {loadPct < 35
+                  ? "Dock tip: tap the lift key to inch the forks — hold to travel. Small taps make smooth pickups and set-downs."
+                  : loadPct < 65
+                    ? "Dock tip: skid highlights show while you're driving the lift — line the blades up with the green openings."
+                    : loadPct < 90
+                      ? "Dock tip: Brendon's voice lives on the Play tab — tap a style to hear him before you clock in."
+                      : "Dock tip: Esc opens Graphics, Audio and Controls. Auto holds smooth frames on any GPU."}
               </p>
             </div>
             <div className="hazard mx-auto mt-7 h-2 w-[min(70vw,18rem)]" />
@@ -3687,15 +3696,15 @@ export function App() {
       {phase === "menu" && boot === "done" && (
         <div className="pt-safe pb-safe absolute inset-0 z-30">
           <div className="flex h-full items-end justify-center p-2 sm:items-center sm:p-4 lg:justify-start lg:p-6">
-            <div className={`plate fl-door-glow rise-in flex w-full max-w-[36rem] flex-col bg-[#14161c]/97 shadow-[0_18px_50px_rgba(0,0,0,0.65)] lg:max-w-[31rem] ${menuTab === "garage" ? "max-h-[64dvh] sm:max-h-full" : "max-h-full"}`}>
+            <div className={`plate fl-door-glow rise-in flex w-full max-w-[36rem] flex-col bg-[#14161c]/97 shadow-[0_18px_50px_rgba(0,0,0,0.65)] lg:w-[min(72rem,68vw)] lg:max-w-none xl:w-[min(74rem,64vw)] ${menuTab === "garage" ? "max-h-[64dvh] sm:max-h-full" : "max-h-full"}`}>
               <div className="hazard h-2 shrink-0" />
               <div className="shrink-0 px-4 pt-3 sm:px-5">
-                <div className="flex items-baseline justify-between gap-3">
+                <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
                   <div className="font-cond text-[10px] font-bold tracking-[0.35em] text-[#b78bff]">
                     DG-SCRIPTS
                   </div>
                   <div className="flex items-center gap-2">
-                    <span className="text-[11px] font-semibold text-[var(--dim)]">
+                    <span className="min-w-0 text-[11px] font-semibold break-words text-[var(--dim)]">
                       Drag the scene to spin {characterLabel}
                     </span>
                     <span
@@ -3727,7 +3736,7 @@ export function App() {
                   </div>
                 </div>
                 <h1
-                  className="font-cond text-[clamp(2.4rem,9vw,3.6rem)] leading-none font-extrabold tracking-wide text-white"
+                  className="font-cond text-[clamp(2.4rem,9vw,3.6rem)] lg:text-[4.4rem] leading-none font-extrabold tracking-wide text-white"
                   onClick={() => setLogoTaps((v) => Math.min(v + 1, 7))}
                 >
                   FREIGHT<span className="text-[#ff6200]">LIFE</span>
@@ -3791,7 +3800,7 @@ export function App() {
                         }
                       }}
                       style={{ flexGrow: id === "settings" ? 1.45 : id === "garage" ? 1.15 : id === "log" ? 0.65 : id === "play" ? 0.8 : 1 }}
-                      className={`font-cond min-w-0 flex-1 truncate px-1 py-2 text-[clamp(0.68rem,3vw,1.05rem)] font-extrabold tracking-wide whitespace-nowrap ${
+                      className={`font-cond flex min-h-10 min-w-0 flex-1 items-center justify-center px-1 py-2 text-center text-[clamp(0.68rem,3vw,0.98rem)] leading-tight font-extrabold tracking-wide break-words ${
                         menuTab === id
                           ? "bg-[#ff6200] text-white"
                           : "bg-white/8 text-white/75"
@@ -3803,9 +3812,10 @@ export function App() {
                 </div>
               </div>
 
-              <div className="min-h-0 overflow-y-auto px-4 py-3 sm:px-5 sm:py-4">
+              <div key={menuTab} className="panel-in min-h-0 overflow-y-auto px-4 py-3 sm:px-5 sm:py-4">
                 {menuTab === "play" && (
-                  <div>
+                  <div className="lg:grid lg:grid-cols-[minmax(0,1.08fr)_minmax(0,0.92fr)] lg:items-start lg:gap-x-5 xl:gap-x-6">
+                    <div className="min-w-0">
                     <div className="font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
                       CHOOSE YOUR CHARACTER
                     </div>
@@ -3826,7 +3836,7 @@ export function App() {
                             gameRef.current?.setCharacter(id, vest);
                             pushLobby(id, role, vest, ready);
                           }}
-                          className={`truncate px-1 py-2.5 text-[13px] font-bold sm:text-sm ${
+                          className={`flex min-h-11 min-w-0 items-center justify-center px-1 py-2 text-center text-[11px] leading-tight font-bold break-words sm:text-[13px] lg:min-h-12 lg:text-[13px] xl:text-sm ${
                             character === id ? "bg-[#ff6200] text-white" : "bg-white/8 text-white"
                           }`}
                         >
@@ -3903,6 +3913,43 @@ export function App() {
                       </span>
                     </div>
 
+                    <div className="mt-2.5 bg-white/5 px-2.5 py-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-cond min-w-0 text-xs leading-tight font-bold tracking-[0.14em] break-words text-amber-300">
+                          🎙 BRENDON'S VOICE — TAP TO HEAR
+                        </span>
+                        <button
+                          type="button"
+                          aria-label="Preview Brendon's voice"
+                          onClick={() => changeVoiceStyle(voiceStyle)}
+                          className="plate-sm shrink-0 bg-[#ff6200] px-2.5 py-1 text-[11px] font-extrabold text-white"
+                        >
+                          ▶ PREVIEW
+                        </button>
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap gap-1.5" role="group" aria-label="Brendon's voice style">
+                        {VOICE_OPTIONS.map((o) => (
+                          <button
+                            key={o.id}
+                            type="button"
+                            aria-pressed={voiceStyle === o.id}
+                            aria-label={`Brendon voice ${o.label} — ${o.blurb}`}
+                            onClick={() => changeVoiceStyle(o.id)}
+                            className={`plate-sm px-2.5 py-1.5 text-[12px] font-bold ${
+                              voiceStyle === o.id
+                                ? "bg-[#ff6200] text-white"
+                                : "bg-white/10 text-white/80"
+                            }`}
+                          >
+                            {o.label}
+                          </button>
+                        ))}
+                      </div>
+                      <span role="status" className="mt-1 block text-[11.5px] font-semibold text-emerald-300">
+                        {voiceStatus}
+                      </span>
+                    </div>
+
                     <input
                       {...FIELDS.createRoom.name}
                       aria-label="Your name on the dock"
@@ -3917,17 +3964,19 @@ export function App() {
                       onClick={() => startShift()}
                       className="plate-sm mt-2 w-full bg-[#ff6200] px-5 py-3.5"
                     >
-                      <span className="font-cond text-[clamp(1.25rem,5.6vw,1.8rem)] font-extrabold tracking-wide whitespace-nowrap text-white">
+                      <span className="font-cond block text-[clamp(1.2rem,5.6vw,1.7rem)] leading-tight font-extrabold tracking-wide break-words text-white lg:text-[1.5rem] xl:text-[1.65rem]">
                         START SHIFT AS {characterLabel.toUpperCase()} ▸
                       </span>
                     </button>
+                    </div>
+                    <div className="min-w-0">
                     <button
                       type="button"
                       aria-label={`Start solo hostler shift as ${characterLabel}`}
                       onClick={() => startShift("hostler")}
                       className="plate-sm mt-2 w-full bg-[#4d148c] px-5 py-3"
                     >
-                      <span className="font-cond text-[clamp(1rem,4.6vw,1.45rem)] font-extrabold tracking-wide whitespace-nowrap text-white">
+                      <span className="font-cond block text-[clamp(1rem,4.6vw,1.35rem)] leading-tight font-extrabold tracking-wide break-words text-white lg:text-[1.15rem] xl:text-[1.3rem]">
                         SOLO HOSTLER — DAY-CAB SEMI
                       </span>
                     </button>
@@ -3944,9 +3993,9 @@ export function App() {
                             changeHotas({ aircraft: id });
                             startRc();
                           }}
-                          className={`plate-sm ${bg} px-3 py-2.5 text-left ${id === "plane" ? "col-span-2" : ""}`}
+                          className={`plate-sm ${bg} min-w-0 px-3 py-2.5 text-left ${id === "plane" ? "col-span-2" : ""}`}
                         >
-                          <span className="font-cond block text-[clamp(0.95rem,4.2vw,1.25rem)] font-extrabold tracking-wide whitespace-nowrap text-white">
+                          <span className="font-cond block text-[clamp(0.95rem,4.2vw,1.15rem)] leading-tight font-extrabold tracking-wide break-words text-white lg:text-[1.05rem]">
                             {label}
                           </span>
                           <span className="block text-[11px] font-semibold text-white/85">
@@ -3962,9 +4011,9 @@ export function App() {
                         setCoopMode("rc");
                         setMenuTab("coop");
                       }}
-                      className="plate-sm mt-1.5 w-full bg-[#155e75] px-3 py-2.5"
+                      className="plate-sm mt-1.5 w-full min-w-0 bg-[#155e75] px-2.5 py-2.5"
                     >
-                      <span className="font-cond text-[clamp(0.95rem,4.2vw,1.25rem)] font-extrabold tracking-wide whitespace-nowrap text-white">
+                      <span className="font-cond block text-[clamp(0.95rem,4.2vw,1.15rem)] leading-tight font-extrabold tracking-wide break-words text-white lg:text-[1.08rem]">
                         👥 CO-OP RC FLYING — CREATE OR JOIN
                       </span>
                     </button>
@@ -4023,6 +4072,7 @@ export function App() {
                         </div>
                       </div>
                     )}
+                    </div>
                   </div>
                 )}
 
@@ -4054,7 +4104,7 @@ export function App() {
                           aria-pressed={garageVehicle === id}
                           aria-label={`Customize the ${label.replace(/^\S+\s/, "")}`}
                           onClick={() => setGarageVehicle(id)}
-                          className={`plate-sm px-2 py-2 text-[12px] font-extrabold ${
+                          className={`plate-sm min-w-0 px-2 py-2 text-[12px] leading-tight font-extrabold break-words ${
                             garageVehicle === id
                               ? "bg-[#ff6200] text-white"
                               : "bg-white/10 text-white/75"
@@ -4115,7 +4165,7 @@ export function App() {
                                   : [...customization[garageVehicle]
                                       .accessories, id],
                               })}
-                              className={`plate-sm px-2.5 py-2 text-left text-[12px] font-extrabold ${
+                              className={`plate-sm min-w-0 px-2.5 py-2 text-left text-[12px] leading-tight font-extrabold break-words ${
                                 on
                                   ? "bg-[#4d148c] text-white"
                                   : "bg-white/10 text-white/75"
@@ -4160,7 +4210,7 @@ export function App() {
                             aria-label={`Co-op type: ${label}`}
                             aria-pressed={coopMode === id}
                             onClick={() => setCoopMode(id)}
-                            className={`plate-sm px-2.5 py-2.5 text-[13px] font-extrabold ${
+                            className={`plate-sm min-w-0 px-2.5 py-2.5 text-[13px] leading-tight font-extrabold break-words ${
                               coopMode === id
                                 ? (id === "rc" ? "bg-[#0e7490] text-white" : "bg-[#4d148c] text-white")
                                 : "bg-white/8 text-white"
@@ -4208,7 +4258,7 @@ export function App() {
                             aria-label={`Fly the ${label.replace(/^\S+\s/, "")}`}
                             aria-pressed={hotas.aircraft === id}
                             onClick={() => changeHotas({ aircraft: id })}
-                            className={`px-2.5 py-2.5 text-[13px] font-bold ${
+                            className={`min-w-0 px-2.5 py-2.5 text-[13px] leading-tight font-bold break-words ${
                               hotas.aircraft === id
                                 ? "bg-[#0e7490] text-white"
                                 : "bg-white/8 text-white"
@@ -4232,7 +4282,7 @@ export function App() {
                               setRole(id);
                               pushLobby(character, id, vest, ready);
                             }}
-                            className={`px-2.5 py-2.5 text-[13px] font-bold ${
+                            className={`min-w-0 px-2.5 py-2.5 text-[13px] leading-tight font-bold break-words ${
                               role === id ? "bg-[#4d148c] text-white" : "bg-white/8 text-white"
                             }`}
                           >
@@ -4452,7 +4502,7 @@ export function App() {
                             }`}
                           />
                           <div className="min-w-0 flex-1">
-                            <div className="truncate text-[14px] font-bold text-white">
+                            <div className="text-[14px] leading-snug font-bold break-words text-white">
                               {p.name}
                               {p.isYou && (
                                 <span className="text-amber-300"> (you)</span>
@@ -4463,7 +4513,7 @@ export function App() {
                                 </span>
                               )}
                             </div>
-                            <div className="truncate text-[11.5px] text-[var(--dim)]">
+                            <div className="text-[11.5px] leading-snug break-words text-[var(--dim)]">
                               {p.online
                                 ? ACTIVITY_LABEL[p.activity] ?? p.activity
                                 : `last seen ${agoLabel(p.lastSeenMs, playerLog.data?.serverNowMs ?? Date.now())} · ${ACTIVITY_LABEL[p.activity] ?? p.activity}`}
@@ -4496,7 +4546,7 @@ export function App() {
                 )}
 
                 {menuTab === "settings" && (
-                  <div className="flex flex-col gap-1.5">
+                  <div className="flex flex-col gap-1.5 lg:grid lg:grid-cols-2 lg:items-start lg:gap-3">
                     <div className="bg-emerald-900/40 px-3 py-2 text-[12px] font-semibold text-emerald-200">
                       💾 Settings save automatically — HOTAS tuning
                       and binds, keybinds, character, lift colour,
@@ -4668,7 +4718,7 @@ export function App() {
                             aria-pressed={graphics === o.id}
                             aria-label={`Graphics: ${o.label} — ${o.blurb}`}
                             onClick={() => changeGraphics(o.id)}
-                            className={`plate-sm flex-1 px-1 py-2 text-[12px] font-extrabold ${
+                            className={`plate-sm min-w-0 flex-1 px-1 py-2 text-[12px] leading-tight font-extrabold break-words ${
                               graphics === o.id
                                 ? "bg-[#ff6200] text-white"
                                 : "bg-white/10 text-white/70"
@@ -4703,7 +4753,7 @@ export function App() {
                             aria-pressed={weather === w}
                             aria-label={`Weather: ${label}`}
                             onClick={() => changeWeather(w)}
-                            className={`plate-sm flex-1 px-2 py-2 text-[12px] font-extrabold ${
+                            className={`plate-sm min-w-0 flex-1 px-2 py-2 text-[12px] leading-tight font-extrabold break-words ${
                               weather === w
                                 ? "bg-[#ff6200] text-white"
                                 : "bg-white/10 text-white/70"
@@ -4739,7 +4789,7 @@ export function App() {
                               : "bg-white/8 text-white"
                           }`}
                         >
-                          <span className="truncate">{label}</span>
+                          <span className="min-w-0 leading-tight break-words">{label}</span>
                           {bindingKey === key
                             ? <span className="shrink-0 font-bold">press a key…</span>
                             : <Keycap k={binds[key].toUpperCase()} />}
@@ -4759,7 +4809,8 @@ export function App() {
                     <p className="text-[11.5px] leading-snug text-[var(--dim)]">
                       Lift tip: tap {binds.liftUp.toUpperCase()}/{binds.liftDown.toUpperCase()} to
                       inch the forks for smooth pickups and set-downs, hold
-                      to travel. Hold left mouse + wheel does the same.
+                      to travel — hold SHIFT with them for fast hydraulics.
+                      Hold left mouse + wheel does the same.
                     </p>
                   </div>
                 )}
