@@ -7,7 +7,7 @@ import type { Actions } from "../../server/src/actions";
 import {
   Game, ACCESSORY_SETS, AIRCRAFT_INFO, AIRCRAFT_ORDER, CUSTOM_COLORS,
   DEFAULT_BINDS, DEFAULT_CUSTOMIZATION, DEFAULT_HOTAS,
-  FANCY_LIFT, LIFT_COLORS, RADIO_STATIONS,
+  FANCY_LIFT, LIFT_COLORS, RADIO_STATIONS, migrateHotas,
   type AircraftKind, type CustomVehicle, type Customization,
   type HotasSettings, type HudState, type Keybinds,
 } from "./game/engine";
@@ -18,7 +18,7 @@ const AIRCRAFT_BUTTONS: Array<{
   { id: "quad", label: "🛸 RC DRONE", bg: "bg-[#0e7490]",
     blurb: "stable survey drone, Y for acro flips" },
   { id: "heli", label: "🚁 LITTLE BIRD", bg: "bg-[#9a3412]",
-    blurb: "agile, full manual" },
+    blurb: "agile, WARDOGS feel" },
   { id: "bubble", label: "🫧 DG BUBBLE", bg: "bg-[#b91c1c]",
     blurb: "light + floaty glass bubble" },
   { id: "huey", label: "🚁 UH-1Y VENOM", bg: "bg-[#3f4a3a]",
@@ -148,7 +148,7 @@ function ControlsList({ binds, compact, fancy }: {
       <ControlItem keys={["M"]} label="Swap aircraft: drone → Little Bird → DG Bubble → UH-1Y → tiny plane" />
       <ControlItem keys={[up(binds.engine)]} label="Heli engine on/off — off = autorotation glide on collective" />
       <ControlItem keys={[up(binds.resetCraft)]} label="Reset aircraft — repaired + upright at spawn (damage/stuck)" />
-      <ControlItem keys={["Y"]} label="Drone acro flips ↔ stable (helis are always full manual)" />
+      <ControlItem keys={["Y"]} label="Drone acro flips ↔ stable (helis fly WARDOGS-style)" />
       <ControlItem keys={["Q", "E"]} label="Aircraft yaw (pedals)" />
       <ControlItem keys={["R", "F"]} label="Aircraft climb / descend" />
       <ControlItem keys={["C"]} label="Camera — in a heli: cockpit seat ↔ chase (drag = look around)" />
@@ -387,6 +387,100 @@ function HotasSlider({
   );
 }
 
+/** WARDOGS-style flight instruments (David): altitude, speed,
+ *  vertical speed, compass heading, attitude ball and a
+ *  collective/throttle bar with the hover point marked — always
+ *  on screen while flying, bottom-right clear of the controls. */
+function FlightHud({ drone }: { drone: HudState["drone"] }) {
+  const heli = isHeliAircraft(drone.aircraft);
+  const collPct = Math.round(drone.collective * 100);
+  const vsi = Math.round(drone.vsiFpm / 10) * 10;
+  const hdg = Math.round(drone.headingDeg) % 360;
+  const cardinal = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][
+    Math.round(hdg / 45) % 8] ?? "N";
+  const sinkWarn = !drone.landed && drone.aglFt < 25 && vsi < -450;
+  const cell = (label: string, value: string, unit: string,
+    warn = false) => (
+    <div className="min-w-0">
+      <div className="font-cond text-[9px] font-bold tracking-[0.18em] text-emerald-300/80">
+        {label}
+      </div>
+      <div className={`font-cond tnum text-[22px] leading-none font-extrabold sm:text-[26px] ${warn ? "text-red-400" : "text-white"}`}>
+        {value}
+        <span className="ml-0.5 text-[10px] font-bold text-emerald-200/70">
+          {unit}
+        </span>
+      </div>
+    </div>
+  );
+  return (
+    <div
+      aria-label={`Flight instruments: altitude ${Math.round(drone.aglFt)} feet, speed ${Math.round(drone.speedMph)} miles per hour, heading ${hdg} degrees`}
+      className="pb-safe pointer-events-none absolute right-2 bottom-4 z-20 sm:right-4 sm:bottom-6"
+    >
+      <div className="plate-sm flex items-stretch gap-2.5 border border-emerald-300/25 bg-black/70 px-3 py-2 backdrop-blur-sm sm:gap-3.5">
+        {/* attitude ball */}
+        <div className="flex flex-col items-center gap-1">
+          <div className="relative h-14 w-14 overflow-hidden rounded-full border border-emerald-300/40 sm:h-16 sm:w-16">
+            <div
+              className="absolute inset-[-40%]"
+              style={{
+                transform: `rotate(${-drone.rollDeg}deg) translateY(${Math.max(-18, Math.min(18, drone.pitchDeg * 0.55))}px)`,
+                background:
+                  "linear-gradient(to bottom, #1d4ed8 0%, #38bdf8 49%, #f8fafc 50%, #92400e 51%, #451a03 100%)",
+              }}
+            />
+            <div className="absolute top-1/2 left-1/2 h-0.5 w-7 -translate-x-1/2 -translate-y-1/2 bg-amber-300" />
+            <div className="absolute top-1/2 left-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-amber-300" />
+          </div>
+          <div className="font-cond tnum text-[10px] font-bold text-emerald-200/90">
+            {cardinal} {String(hdg).padStart(3, "0")}°
+          </div>
+        </div>
+        <div className="grid grid-cols-2 content-center gap-x-3 gap-y-1.5">
+          {cell("ALT AGL", String(Math.round(drone.aglFt)), "FT",
+            sinkWarn)}
+          {cell("SPEED", String(Math.round(drone.speedMph)), "MPH")}
+          {cell("VERT", `${vsi > 0 ? "▲" : vsi < 0 ? "▼" : "•"}${Math.abs(vsi)}`,
+            "FPM", sinkWarn)}
+          {cell(heli ? "ROTOR" : "PROP",
+            drone.aircraft === "quad" ? "—" : String(drone.rotorPct),
+            "%", heli && !drone.landed && drone.rotorPct < 70)}
+        </div>
+        {/* collective / throttle bar with hover marker */}
+        <div className="flex flex-col items-center gap-1">
+          <div className="font-cond text-[9px] font-bold tracking-[0.18em] text-emerald-300/80">
+            {heli ? "COLL" : "THR"}
+          </div>
+          <div className="relative h-16 w-3.5 flex-1 bg-white/12 sm:h-[4.5rem]">
+            <div
+              className={`absolute right-0 bottom-0 left-0 ${heli && !drone.engineOn ? "bg-red-500" : "bg-gradient-to-t from-[#ff6200] to-amber-300"}`}
+              style={{ height: `${collPct}%` }}
+            />
+            {drone.hover > 0 && (
+              <div
+                className="absolute right-[-3px] left-[-3px] h-0.5 bg-emerald-300"
+                style={{ bottom: `${drone.hover * 100}%` }}
+                title="Hover point"
+              />
+            )}
+          </div>
+          <div className="font-cond tnum text-[11px] font-extrabold text-white">
+            {collPct}%
+          </div>
+        </div>
+      </div>
+      {(drone.landed || (heli && !drone.engineOn) || sinkWarn) && (
+        <div className={`plate-sm font-cond mt-1 px-2 py-0.5 text-center text-[11px] font-extrabold tracking-[0.14em] backdrop-blur-sm ${sinkWarn || (heli && !drone.engineOn) ? "bg-red-700/85 text-white" : "bg-emerald-700/80 text-white"}`}>
+          {sinkWarn ? "⚠ SINK RATE"
+            : heli && !drone.engineOn ? "🪂 AUTOROTATION"
+            : drone.aircraft === "plane" ? "🛬 ON GEAR" : "🛬 LANDED"}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** Full HOTAS tuning panel — same panel in menu Settings and in
  *  the escape/pause menu (David: change HOTAS settings from the
  *  escape menu). Changes apply live + save automatically. */
@@ -409,15 +503,16 @@ function HotasPanel({
       <div className="text-[11.5px] leading-snug text-[var(--dim)]">
         Press <b className="text-white">N</b> in a shift
         to deploy the aircraft over wherever you are;
-        N again recalls it. All three helis are full
-        manual with realistic handling and nothing
-        extra — no torque yaw, no auto-hover, no
-        self-levelling. Cyclic commands rotation:
-        hold roll and she rolls all the way around,
-        centre the stick and she holds that attitude.
-        Collective is a position that stays put —
+        N again recalls it. All three helis fly
+        WARDOGS-style: the cyclic commands a lean —
+        push to lean and go that way, centre the
+        stick and she levels herself, bank into a
+        turn and the nose follows (Q/E pedals sharpen
+        it). Collective is a position that stays put —
         bottom is idle, hover is mid-travel, top is
-        full power. Little Bird is agile, the DG
+        full power. Altitude, speed, vertical speed,
+        heading and collective stay on screen while
+        you fly. Little Bird is agile, the DG
         Bubble is light and floaty, the UH-1Y is
         HEAVY with slow rates and big inertia. Kill
         the engine (K, remappable) and she
@@ -524,6 +619,51 @@ function HotasPanel({
         >
           Reset tuning
         </button>
+      </div>
+      {/* WARDOGS-style flight assists — live toggles, saved */}
+      <div className="mt-3 border-t border-white/10 pt-2.5">
+        <div className="font-cond text-[12px] font-extrabold tracking-[0.14em] text-emerald-300">
+          🛟 FLIGHT ASSISTS — WARDOGS STYLE
+        </div>
+        <div className="mt-1.5 space-y-1.5">
+          {([
+            ["assistLevel", "Self-level / lean command",
+              "Cyclic leans her, centre levels her. Off = full manual rate control, loops and all"],
+            ["assistTurn", "Turn coordination",
+              "Bank into a turn and the nose follows on its own"],
+            ["assistHover", "Hover / altitude hold",
+              "Collective parked at the hover point holds altitude for you"],
+            ["assistLanding", "Landing assist",
+              "Cushions the sink and levels her flat for touchdown"],
+          ] as Array<[keyof HotasSettings, string, string]>).map(
+            ([key, label, blurb]) => {
+              const on = hotas[key] === true;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  aria-pressed={on}
+                  aria-label={`${label}: ${on ? "on" : "off"} — ${blurb}`}
+                  onClick={() => changeHotas({
+                    [key]: !on,
+                  } as Partial<HotasSettings>)}
+                  className={`plate-sm flex w-full items-center gap-2.5 px-2.5 py-2 text-left ${on ? "bg-emerald-700/70" : "bg-white/8"}`}
+                >
+                  <span className={`font-cond shrink-0 px-1.5 py-0.5 text-[11px] font-extrabold ${on ? "bg-emerald-300 text-emerald-950" : "bg-white/15 text-white/60"}`}>
+                    {on ? "ON" : "OFF"}
+                  </span>
+                  <span className="min-w-0">
+                    <span className="block text-[12.5px] font-extrabold text-white">
+                      {label}
+                    </span>
+                    <span className="block text-[11px] leading-snug text-white/65">
+                      {blurb}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
+        </div>
       </div>
       <div className="mt-2.5 text-[11px] font-bold text-white/80">
         BIND BY INPUT — TAP BIND, THEN MOVE THE STICK /
@@ -779,10 +919,10 @@ export function App() {
     try {
       const raw = localStorage.getItem("forklift-hotas");
       if (raw) {
-        const merged = {
+        const merged = migrateHotas({
           ...DEFAULT_HOTAS,
           ...(JSON.parse(raw) as Partial<HotasSettings>),
-        };
+        });
         if (!AIRCRAFT_ORDER.includes(merged.aircraft)) {
           merged.aircraft = "quad";
         }
@@ -975,9 +1115,9 @@ export function App() {
     const str = (v: unknown, dflt: string) =>
       typeof v === "string" ? v : dflt;
     if (p.hotas && typeof p.hotas === "object") {
-      const next = {
+      const next = migrateHotas({
         ...DEFAULT_HOTAS, ...(p.hotas as Partial<HotasSettings>),
-      };
+      });
       if (!AIRCRAFT_ORDER.includes(next.aircraft)) next.aircraft = "quad";
       hotasRef.current = next;
       setHotas(next);
@@ -2375,18 +2515,11 @@ export function App() {
               {AIRCRAFT_INFO[hud.drone.aircraft].icon}{" "}
               {AIRCRAFT_INFO[hud.drone.aircraft].name.toUpperCase()}
               {" · "}{isHeliAircraft(hud.drone.aircraft)
-                ? hud.drone.engineOn ? "FULL MANUAL" : "🪂 ENGINE OFF"
+                ? hud.drone.engineOn ? "WARDOGS FLIGHT" : "🪂 ENGINE OFF"
                 : hud.drone.aircraft === "plane" ? "THROTTLE = SPEED"
                 : hud.drone.acro ? "🤸 ACRO" : "🧭 STABLE"}
-              {" · "}{hud.drone.altFt} ft
-              {isHeliAircraft(hud.drone.aircraft) && (
-                <>{" · "}COLL {Math.round(hud.drone.collective * 100)}%
-                {hud.drone.landed ? " · 🛬 LANDED" : ""}</>
-              )}
-              {hud.drone.aircraft === "plane" && (
-                <>{" · "}THR {Math.round(hud.drone.collective * 100)}%
-                {hud.drone.landed ? " · 🛬 ON GEAR" : ""}</>
-              )}
+              {/* alt/speed/collective live in the WARDOGS
+                  instrument cluster, bottom-right */}
               {hud.drone.gate && <>{" · "}🏁 {hud.drone.gate}</>}
               {" · "}{hud.drone.fpv
                 ? isHeliAircraft(hud.drone.aircraft)
@@ -2851,8 +2984,15 @@ export function App() {
         </div>
       )}
 
-      {/* ---------- touch / mouse controls ---------- */}
-      {phase === "playing" && hud && (
+      {/* WARDOGS flight instruments while flying */}
+      {phase === "playing" && hud?.drone.active && (
+        <FlightHud drone={hud.drone} />
+      )}
+
+      {/* ---------- touch / mouse controls (hidden while flying:
+          forklift buttons don't fly the aircraft and they buried
+          the flight instruments) ---------- */}
+      {phase === "playing" && hud && !hud.drone.active && (
         <div className="pb-safe absolute inset-x-0 bottom-0 z-20">
           {/* deck height slot picker while carrying bars */}
           {hud.deckChoice && (
@@ -3456,7 +3596,7 @@ export function App() {
                       tire tunnel, cardboard box tunnel, tape
                       roll over the pond. Walls, trailers and
                       roofs are solid, so mind the gaps. Helis
-                      are full manual (Little Bird agile, DG
+                      fly WARDOGS-style (Little Bird agile, DG
                       Bubble floaty, UH-1Y heavy), K kills the
                       engine for an autorotation glide, C sits
                       you in the cockpit, M swaps aircraft

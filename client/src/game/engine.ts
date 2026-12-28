@@ -290,6 +290,15 @@ export interface HudState {
     landed: boolean; // heli on her skids
     engineOn: boolean; // heli engine (off = autorotation)
     gate: string; // RC obstacle course progress ("" off-course)
+    // WARDOGS-style flight instruments (David)
+    speedMph: number; // ground speed
+    vsiFpm: number; // vertical speed ft/min (+ climb)
+    headingDeg: number; // compass 0..359
+    pitchDeg: number; // + nose up
+    rollDeg: number; // + bank right
+    aglFt: number; // height above the surface below
+    rotorPct: number; // heli rotor / plane prop 0..100
+    hover: number; // collective fraction that hovers (0 = n/a)
   };
 }
 
@@ -929,7 +938,7 @@ class LightTrail {
  *  inverts, and explicit device/axis mapping (-1 = auto-detect). */
 export interface HotasSettings {
   aircraft: AircraftKind;
-  acro: boolean; // drone only: full manual flips (heli always is)
+  acro: boolean; // drone only: full manual flips
   cockpit: boolean; // heli deploys into the cockpit seat
   sensitivity: number; // cyclic (pitch/roll) 0.3..2
   yawSensitivity: number;
@@ -948,6 +957,12 @@ export interface HotasSettings {
   camDev: number; camBtn: number; // -1 = stick button 1
   lookYawDev: number; lookYawAxis: number; // HOTAS camera look
   lookPitchDev: number; lookPitchAxis: number;
+  tuneV: number; // tuning-defaults version (one-time retune migration)
+  // WARDOGS-style flight assists (esc menu toggles, David)
+  assistLevel: boolean; // cyclic = lean angle, centre self-levels
+  assistTurn: boolean; // banking coordinates the turn
+  assistHover: boolean; // altitude hold at hover collective
+  assistLanding: boolean; // ground cushion + touchdown levelling
 }
 /** Every RC aircraft David can fly (M cycles in this order). */
 export type AircraftKind = "quad" | "heli" | "bubble" | "huey" | "plane";
@@ -981,19 +996,30 @@ const HELI_PARAMS: Record<"heli" | "bubble" | "huey", {
   maxSpeed: number; spoolUp: number; spoolDown: number;
   skidY: number; smooth: number; leverRate: number;
   collRate: number; rotorSpin: number; shake: number;
+  leanPitch: number; leanRoll: number; // WARDOGS max lean, rad
 }> = {
-  heli: { hover: 0.55, pitchRate: 1.95, rollRate: 2.5, yawRate: 1.35,
-    rateLag: 3.1, drag: 0.16, dragSpeed: 0.007, maxSpeed: 23,
-    spoolUp: 0.5, spoolDown: 0.22, skidY: 0.25, smooth: 9,
-    leverRate: 14, collRate: 0.55, rotorSpin: 47, shake: 1 },
-  bubble: { hover: 0.48, pitchRate: 1.45, rollRate: 1.9, yawRate: 1.1,
-    rateLag: 2.3, drag: 0.21, dragSpeed: 0.009, maxSpeed: 18,
-    spoolUp: 0.38, spoolDown: 0.18, skidY: 0.3, smooth: 7,
-    leverRate: 10, collRate: 0.45, rotorSpin: 34, shake: 0.8 },
-  huey: { hover: 0.62, pitchRate: 1.25, rollRate: 1.6, yawRate: 0.85,
-    rateLag: 1.7, drag: 0.12, dragSpeed: 0.005, maxSpeed: 27,
-    spoolUp: 0.3, spoolDown: 0.14, skidY: 0.34, smooth: 6,
-    leverRate: 7, collRate: 0.38, rotorSpin: 38, shake: 1.25 },
+  // rates retuned calmer (David: "super sensitive with inputs") —
+  // full throw still rolls her all the way around, just not twitchy;
+  // spoolUp faster + higher idle so a landing never feels like the
+  // controls died while the rotor winds back up
+  // drag up + top speed down (David: lean a bit and she goes SO
+  // fast that way) — a lean still moves her, it just settles at a
+  // sane speed instead of running away
+  heli: { hover: 0.55, pitchRate: 1.55, rollRate: 2.0, yawRate: 1.1,
+    rateLag: 2.6, drag: 0.28, dragSpeed: 0.016, maxSpeed: 17,
+    spoolUp: 0.85, spoolDown: 0.22, skidY: 0.25, smooth: 6,
+    leverRate: 9, collRate: 0.5, rotorSpin: 47, shake: 1,
+    leanPitch: 0.58, leanRoll: 0.72 },
+  bubble: { hover: 0.48, pitchRate: 1.15, rollRate: 1.5, yawRate: 0.9,
+    rateLag: 2.0, drag: 0.34, dragSpeed: 0.02, maxSpeed: 14,
+    spoolUp: 0.65, spoolDown: 0.18, skidY: 0.3, smooth: 5,
+    leverRate: 7, collRate: 0.42, rotorSpin: 34, shake: 0.8,
+    leanPitch: 0.5, leanRoll: 0.62 },
+  huey: { hover: 0.62, pitchRate: 1.0, rollRate: 1.3, yawRate: 0.75,
+    rateLag: 1.5, drag: 0.2, dragSpeed: 0.011, maxSpeed: 20,
+    spoolUp: 0.5, spoolDown: 0.14, skidY: 0.34, smooth: 4.5,
+    leverRate: 5.5, collRate: 0.36, rotorSpin: 38, shake: 1.25,
+    leanPitch: 0.45, leanRoll: 0.58 },
 };
 const heliParams = (a: AircraftKind) =>
   HELI_PARAMS[a === "bubble" || a === "huey" ? a : "heli"];
@@ -1031,8 +1057,10 @@ export const CUSTOM_COLORS: Array<{ name: string; hex: number; css: string }> = 
 
 export const DEFAULT_HOTAS: HotasSettings = {
   aircraft: "quad", acro: false, cockpit: false,
-  sensitivity: 1, yawSensitivity: 1, throttleSensitivity: 1,
-  deadzone: 0.08, expo: 0.35,
+  // calmer defaults (David: super sensitive) — softer centre,
+  // bigger deadzone, gentler gains; sliders can still crank it up
+  sensitivity: 0.7, yawSensitivity: 0.7, throttleSensitivity: 0.8,
+  deadzone: 0.1, expo: 0.55,
   invertPitch: false, invertRoll: false,
   invertYaw: false, invertThrottle: false,
   pitchDev: -1, pitchAxis: -1, rollDev: -1, rollAxis: -1,
@@ -1040,7 +1068,30 @@ export const DEFAULT_HOTAS: HotasSettings = {
   boostDev: -1, boostBtn: -1, camDev: -1, camBtn: -1,
   lookYawDev: -1, lookYawAxis: -1,
   lookPitchDev: -1, lookPitchAxis: -1,
+  tuneV: 2,
+  assistLevel: true, assistTurn: true,
+  assistHover: true, assistLanding: true,
 };
+
+/** One-time retune for saved settings from before the calmer
+ *  defaults: scale the gains down and soften the centre once,
+ *  then stamp tuneV so the player's own slider moves after that
+ *  are never touched again. Without this, David's saved profile
+ *  would keep overriding the new defaults forever. */
+export function migrateHotas(h: HotasSettings): HotasSettings {
+  if ((h.tuneV ?? 0) >= 2) return h;
+  const clamp = (v: number, lo: number, hi: number) =>
+    Math.min(hi, Math.max(lo, v));
+  return {
+    ...h,
+    sensitivity: clamp(h.sensitivity * 0.7, 0.4, 0.9),
+    yawSensitivity: clamp(h.yawSensitivity * 0.7, 0.4, 0.95),
+    throttleSensitivity: clamp(h.throttleSensitivity * 0.8, 0.45, 1),
+    deadzone: clamp(Math.max(h.deadzone, 0.1), 0, 0.3),
+    expo: clamp(Math.max(h.expo, 0.55), 0, 1),
+    tuneV: 2,
+  };
+}
 
 export class Game {
   touch = { drive: 0, steer: 0, fork: 0, tilt: 0, side: 0, drift: 0 };
@@ -4968,8 +5019,9 @@ export class Game {
     this.hudT -= dt;
     if (this.hudT <= 0) {
       // every emit re-renders the whole React tree; in the menu
-      // nothing on screen needs 8 updates a second
-      this.hudT = this.running ? 0.12 : 0.5;
+      // nothing on screen needs 8 updates a second. Flying gets
+      // 20Hz so the WARDOGS instruments move smoothly.
+      this.hudT = this.droneMode ? 0.05 : this.running ? 0.12 : 0.5;
       this.emitHud();
     }
   }
@@ -8112,10 +8164,10 @@ export class Game {
       return {
         text: isHeliKind(this.hotas.aircraft)
           ? (this.heliGrounded
-            ? `${AIRCRAFT_INFO[this.hotas.aircraft].icon} ${AIRCRAFT_INFO[this.hotas.aircraft].name} on her skids — raise collective past hover to lift off. ${this.binds.engine.toUpperCase()} engine on/off · C cockpit · M swap · N recall.`
+            ? `${AIRCRAFT_INFO[this.hotas.aircraft].icon} ${AIRCRAFT_INFO[this.hotas.aircraft].name} on her skids — cyclic leans her, pedals turn her, raise collective past hover to lift off. ${this.binds.engine.toUpperCase()} engine on/off · C cockpit · M swap · N recall.`
             : !this.heliEngineOn
               ? `🪂 ENGINE OFF — autorotating! Lower collective to keep rotor speed, glide her down, flare + pull collective at the bottom to cushion. ${this.binds.engine.toUpperCase()} restarts.`
-              : `${AIRCRAFT_INFO[this.hotas.aircraft].icon} ${AIRCRAFT_INFO[this.hotas.aircraft].name} — Shift/Ctrl collective (stays put), W/S+A/D cyclic (holds attitude), Q/E pedals, ${this.binds.engine.toUpperCase()} kills the engine (autorotate!). C cockpit, M swap, N recall.`)
+              : `${AIRCRAFT_INFO[this.hotas.aircraft].icon} ${AIRCRAFT_INFO[this.hotas.aircraft].name} — Shift/Ctrl collective (stays put), W/S+A/D cyclic lean (centre = level), Q/E pedals, ${this.binds.engine.toUpperCase()} kills the engine (autorotate!). C cockpit, M swap, N recall.`)
           : this.hotas.aircraft === "plane"
             ? (this.planeGrounded
               ? "✈ On the gear — throttle up (Shift), steer with Q/E, pull back at speed to lift off. M swap · N recall."
@@ -9395,7 +9447,7 @@ export class Game {
     this.heliCollective = grounded
       ? 0.08 : heliParams(this.hotas.aircraft).hover;
     this.heliAngVel.set(0, 0, 0);
-    this.heliRotor = grounded ? 0.16 : 1;
+    this.heliRotor = grounded ? 0.32 : 1;
     this.heliEngineOn = true;
     this.heliGrounded = grounded;
     this.heliCyclic.set(0, 0);
@@ -9488,7 +9540,7 @@ export class Game {
     }
     if (isHeliKind(this.hotas.aircraft)) {
       this.showToast(
-        `${AIRCRAFT_INFO[this.hotas.aircraft].icon} ${AIRCRAFT_INFO[this.hotas.aircraft].name} is always full-manual — hold cyclic to roll her all the way around, centre it to hold attitude. C for the cockpit, ${this.binds.engine.toUpperCase()} for engine off + autorotation.`,
+        `${AIRCRAFT_INFO[this.hotas.aircraft].icon} ${AIRCRAFT_INFO[this.hotas.aircraft].name} flies WARDOGS-style — cyclic leans her, centre levels her, bank to turn, Q/E pedals. C for the cockpit, ${this.binds.engine.toUpperCase()} for engine off + autorotation.`,
         false);
       return;
     }
@@ -9553,7 +9605,7 @@ export class Game {
     if (this.droneMode) this.poseAircraft(0, true);
     const swapMsg: Record<AircraftKind, string> = {
       quad: "🛸 Survey drone — stick flies, throttle climbs",
-      heli: `🚁 Little Bird — agile + full manual: cyclic holds attitude, collective stays put, C cockpit, ${this.binds.engine.toUpperCase()} engine off/autorotate`,
+      heli: `🚁 Little Bird — WARDOGS feel: cyclic leans, centre levels, bank turns, collective stays put, C cockpit, ${this.binds.engine.toUpperCase()} engine off/autorotate`,
       bubble: `🫧 DG Bubble — light + floaty, gentle rates, big glass nose. C cockpit, ${this.binds.engine.toUpperCase()} engine off/autorotate`,
       huey: `🚁 UH-1Y Venom — HEAVY: slow rates, big inertia, strong thrust. Plan your moves. C cockpit, ${this.binds.engine.toUpperCase()} engine off/autorotate`,
       plane: "✈ Tiny plane — throttle is speed, bank to turn, land on any strip. Shift/Ctrl throttle on keys",
@@ -9739,9 +9791,18 @@ export class Game {
     // stick forward (axis -1) = nose down / fly forward
     out.pitch = this.shapeAxis(rawPitch, h.sensitivity, !h.invertPitch);
     out.yaw = this.shapeAxis(rawYaw, h.yawSensitivity, h.invertYaw);
-    // throttle forward (axis -1 on most units) = climb/collective up
-    out.throttle = this.shapeAxis(
-      rawThr, h.throttleSensitivity, !h.invertThrottle);
+    // throttle forward (axis -1 on most units) = climb/collective up.
+    // Heli/plane/acro: the lever is a POSITION, so it maps 1:1 —
+    // shaping it with sensitivity used to cap collective below full
+    // (and above idle) and distort hover. Throttle sensitivity now
+    // sets how fast the lever slews instead (see updateHeli/Plane).
+    // Quad-stable throttle is a climb RATE, so it keeps the shaping.
+    const leverCraft = isHeliKind(h.aircraft) ||
+      h.aircraft === "plane" || h.acro;
+    out.throttle = leverCraft
+      ? THREE.MathUtils.clamp(
+          rawThr * (h.invertThrottle ? 1 : -1), -1, 1)
+      : this.shapeAxis(rawThr, h.throttleSensitivity, !h.invertThrottle);
     const btn = (dev: number, b: number, autoB: number) =>
       !!pads[dev >= 0 ? dev : stickIdx]
         ?.buttons[b >= 0 ? b : autoB]?.pressed;
@@ -9752,13 +9813,13 @@ export class Game {
     if (h.lookYawAxis >= 0 || h.lookPitchAxis >= 0) {
       out.lookBound = true;
       out.lookX = this.shapeAxis(
-        pick(h.lookYawDev, h.lookYawAxis, stickIdx, 0), 1, false);
+        pick(h.lookYawDev, h.lookYawAxis, stickIdx, 0), 0.75, false);
       out.lookY = this.shapeAxis(
-        pick(h.lookPitchDev, h.lookPitchAxis, stickIdx, 1), 1, false);
+        pick(h.lookPitchDev, h.lookPitchAxis, stickIdx, 1), 0.75, false);
     } else if (standardPad) {
       out.lookBound = true;
-      out.lookX = this.shapeAxis(axis(0, 2), 1, false);
-      out.lookY = this.shapeAxis(axis(0, 3), 1, false);
+      out.lookX = this.shapeAxis(axis(0, 2), 0.75, false);
+      out.lookY = this.shapeAxis(axis(0, 3), 0.75, false);
     }
     // camera button toggles FPV/chase on the press edge
     const camBtn = btn(h.camDev, h.camBtn, 1);
@@ -9775,8 +9836,13 @@ export class Game {
    *  the arch beam she's flying under. */
   private surfaceY(x: number, z: number): number {
     let y = groundY(x, z);
+    // a top counts when the skids/gear are at or above it — the
+    // old fixed 0.25 meant the plane (gear offset 0.16) sitting ON
+    // a raised pad/roof never saw that surface and fell through it
+    // in a bounce loop, killing the rollout
     const consider = (top: number) => {
-      if (top <= this.dronePos.y - 0.25 && top > y) y = top;
+      if (top <= this.dronePos.y - this.groundOffset() + 0.03 &&
+          top > y) y = top;
     };
     if (this.rcMode) {
       for (const s of this.rcSolids) {
@@ -9979,6 +10045,14 @@ export class Game {
       let bestLabel = "";
       let bestDepth = 0;
       for (const b of solids) {
+        // standing/landing ON a top is not a wall hit: if the
+        // skids/gear started this frame at or above the box top,
+        // it's a landing surface (pad, crate, roof, trailer) —
+        // colliding with it used to shove the aircraft sideways
+        // and eat velocity/inputs the whole time she sat on it
+        if (start.y - this.groundOffset() >= b.cy + b.hy - 0.06) {
+          continue;
+        }
         // segment into the box's local frame
         const ox = start.x - b.cx;
         const oz = start.z - b.cz;
@@ -10564,12 +10638,16 @@ export class Game {
         }
       }
     }
-    // solid obstacles: push out sideways, bleed the speed
+    // solid obstacles: push out sideways, bleed the speed — but
+    // never when she's standing on top of one (landed on a crate
+    // stack / raised pad): that used to eject her sideways off
+    // the pad and fight every input while she sat there
     const r = AIRCRAFT_INFO[this.hotas.aircraft].radius + 0.1;
     for (const s of this.rcSolids) {
       if (pos.x < s.minX - r || pos.x > s.maxX + r ||
           pos.z < s.minZ - r || pos.z > s.maxZ + r) continue;
-      if (pos.y >= s.top + 0.4 || pos.y < s.bottom - 0.4) continue;
+      if (pos.y - this.groundOffset() >= s.top - 0.06 ||
+          pos.y < s.bottom - 0.4) continue;
       const pushL = pos.x - (s.minX - r);
       const pushR = (s.maxX + r) - pos.x;
       const pushN = pos.z - (s.minZ - r);
@@ -10685,10 +10763,12 @@ export class Game {
       }
     }
     const k = this.keys;
-    // keyboard blends with HOTAS (whichever is pushed harder wins)
-    const kbPitch = (k.has("w") ? 1 : 0) + (k.has("s") ? -1 : 0);
-    const kbRoll = (k.has("d") ? 1 : 0) + (k.has("a") ? -1 : 0);
-    const kbYaw = (k.has("e") ? 1 : 0) + (k.has("q") ? -1 : 0);
+    // keyboard blends with HOTAS (whichever is pushed harder
+    // wins); keys are on/off switches, so they command a strong
+    // but not full-throw deflection — full 1.0 steps felt twitchy
+    const kbPitch = ((k.has("w") ? 1 : 0) + (k.has("s") ? -1 : 0)) * 0.85;
+    const kbRoll = ((k.has("d") ? 1 : 0) + (k.has("a") ? -1 : 0)) * 0.85;
+    const kbYaw = ((k.has("e") ? 1 : 0) + (k.has("q") ? -1 : 0)) * 0.85;
     // WARDOGS Little Bird layout on keys for the heli: Shift/Ctrl
     // collective, W/S + A/D cyclic, Q/E yaw. R/F still work too.
     const kbThr = (k.has(this.binds.liftUp) ? 1 : 0) +
@@ -10706,9 +10786,8 @@ export class Game {
     const boost = pad.boost || (!heli && !plane && k.has("shift"));
     this.rcPrevPos.copy(this.dronePos);
     if (heli) {
-      // The Little Bird is always full-manual (David: realistic
-      // handling, roll all the way around, land her — no torque
-      // or other extra effects). ACRO/STABLE is a drone setting.
+      // Helis fly WARDOGS-style (lean-command + self-level +
+      // coordinated turns). ACRO/STABLE is a drone setting.
       this.updateHeli(dt, pad.present,
         pitch, roll, yawIn, throttle, kbThr, boost);
     } else if (plane) {
@@ -10730,15 +10809,14 @@ export class Game {
     this.speed = 0;
   }
 
-  /** Little Bird flight model (David 2026-12-27): realistic core,
-   *  nothing extra. Cyclic commands rotation RATE with inertia —
-   *  hold roll and she rolls all the way around, centre the stick
-   *  and she holds that attitude (no self-levelling, no auto-hover,
-   *  no torque yaw, no vortex ring). Collective is a position that
-   *  stays where you put it: bottom = idle, ~55% = hover, top =
-   *  full power, thrust along the mast against gravity and drag,
-   *  so banking/flaring/settling all come out of the physics.
-   *  Skids touch, settle, slide, spool down to idle, and lift off
+  /** Heli flight model — WARDOGS feel (David 2026-12-27): cyclic
+   *  commands a capped lean angle with inertia, centre stick
+   *  self-levels, banking coordinates the turn, pedals yaw on
+   *  top. Collective is a position that stays where you put it:
+   *  bottom = idle, ~55% = hover, top = full power, thrust along
+   *  the mast against gravity and drag, so flaring/settling/
+   *  autorotation still come out of the physics. Skids touch,
+   *  settle, slide with inputs live, spool to idle, lift off
    *  again when collective + rotor speed say so. */
   private updateHeli(
     dt: number, padPresent: boolean,
@@ -10760,15 +10838,18 @@ export class Game {
     yawIn = this.heliSmooth.z;
     this.heliCyclic.set(pitch, roll);
     this.heliYawIn = yawIn;
-    // ---- collective: lever position on HOTAS, walk-and-stay on keys
+    // ---- collective: lever position on HOTAS (1:1, throttle
+    // sensitivity = slew speed), walk-and-stay on keys
+    const thrSens = this.hotas.throttleSensitivity;
     if (padPresent && kbThr === 0) {
       const lever = THREE.MathUtils.clamp((throttle + 1) / 2, 0, 1);
       this.heliCollective += (lever - this.heliCollective) *
-        Math.min(1, dt * P.leverRate);
+        Math.min(1, dt * P.leverRate * thrSens);
     } else if (kbThr !== 0) {
       this.heliCollective = THREE.MathUtils.clamp(
         this.heliCollective +
-          THREE.MathUtils.clamp(kbThr, -1, 1) * dt * P.collRate, 0, 1);
+          THREE.MathUtils.clamp(kbThr, -1, 1) * dt * P.collRate *
+            thrSens, 0, 1);
     }
     // ---- rotor spool: governed in flight, idles down on the skids
     // with the collective on the floor, spools back up to lift off.
@@ -10794,36 +10875,91 @@ export class Game {
       }
     } else {
       rotorTarget =
-        this.heliGrounded && this.heliCollective < 0.12 ? 0.16 : 1;
+        this.heliGrounded && this.heliCollective < 0.12 ? 0.32 : 1;
       spoolRate = rotorTarget > this.heliRotor
         ? P.spoolUp : P.spoolDown;
     }
     this.heliRotor += THREE.MathUtils.clamp(
       rotorTarget - this.heliRotor, -spoolRate * dt, spoolRate * dt);
-    const thrust = (this.propBroken ? 0 : G * (this.heliCollective / HOVER)) *
+    let thrust = (this.propBroken ? 0 : G * (this.heliCollective / HOVER)) *
       this.heliRotor * this.heliRotor *
       (boost && this.heliEngineOn ? 1.15 : 1) *
       // ground-effect cushion: flare/J-hook bite near the surface
       (this.dronePos.y - this.surfaceY(this.dronePos.x, this.dronePos.z) < 1.6
         ? 1.12 : 1);
+    // ---- flight assists (esc menu, WARDOGS-style) ----
+    const aglNow = this.dronePos.y -
+      this.surfaceY(this.dronePos.x, this.dronePos.z) - P.skidY;
+    if (!this.heliGrounded && this.heliEngineOn && !this.propBroken) {
+      // hover assist: collective parked at the hover point holds
+      // altitude — vertical speed is damped out for you; move the
+      // collective away from hover and she climbs/sinks normally
+      if (this.hotas.assistHover &&
+          Math.abs(this.heliCollective - HOVER) < 0.05) {
+        thrust += THREE.MathUtils.clamp(
+          -this.droneVel.y * 1.5, -2.6, 2.6);
+      }
+      // landing assist: cushion the last bit of sink so she
+      // settles onto the skids instead of thumping in
+      if (this.hotas.assistLanding && aglNow < 2.5 &&
+          this.droneVel.y < -1.1) {
+        thrust += Math.min(3.4, (-this.droneVel.y - 1.1) * 1.15) *
+          (1 - Math.max(0, aglNow) / 2.5);
+      }
+    }
 
-    // ---- attitude: cyclic/pedals -> body rates with inertia.
-    // On the skids the airframe can't pitch/roll; pedals only bite
-    // when she's light (collective up toward hover).
+    // ---- attitude: WARDOGS-style (David: "flying to feel like
+    // WARDOGS as close as I can"). The cyclic commands a LEAN
+    // ANGLE, not a rotation rate: push forward = nose-down lean
+    // proportional to stick, centre = she eases herself level,
+    // lean is capped (no runaway lean, no loops), and banking
+    // coordinates the turn. Pedals yaw on top, collective is
+    // height. Landing does NOT stop the inputs either: on the
+    // skids the cyclic still leans her (more as she gets light),
+    // pedals always yaw her, and light-on-skids she slides/taxis
+    // where the cyclic points.
     const lightOnSkids = THREE.MathUtils.clamp(
       (this.heliCollective - 0.2) / 0.35, 0, 1);
     // cyclic authority fades with rotor speed: engine-off at low
     // rpm she answers mushy — keep the rotor alive to keep control
     const authority = THREE.MathUtils.clamp(
       0.35 + this.heliRotor * 0.75, 0.35, 1.1);
+    const att = new THREE.Euler()
+      .setFromQuaternion(this.droneQuat, "YXZ");
+    const hsNow = Math.hypot(this.droneVel.x, this.droneVel.z);
+    // lean error -> rate, capped: heavy birds answer slower.
+    // Self-level assist OFF = old full-manual rate command (hold
+    // the stick and she keeps rotating, centre holds attitude).
+    const leanGain = P.rateLag * 0.95 * authority;
+    // landing assist also eases the lean out near the ground so
+    // she touches down flat instead of on one skid
+    const touchLevel = this.hotas.assistLanding && !this.heliGrounded &&
+      aglNow < 1.4 ? 0.45 : 1;
+    const wantPitch = -pitch * P.leanPitch * touchLevel;
+    const wantRoll = -roll * P.leanRoll * touchLevel;
     const targetRate = new THREE.Vector3(
-      this.heliGrounded ? 0 : -pitch * P.pitchRate * authority,
-      -yawIn * P.yawRate * authority * (this.heliGrounded ? 1 : 1 + Math.min(0.55, Math.hypot(this.droneVel.x, this.droneVel.z) * 0.035)) *
-        (this.heliGrounded ? lightOnSkids : 1),
-      this.heliGrounded ? 0 : -roll * P.rollRate * authority,
+      // grounded pitch/roll come from the lean target below
+      this.heliGrounded ? 0 : this.hotas.assistLevel
+        ? THREE.MathUtils.clamp(
+            (wantPitch - att.x) * leanGain,
+            -P.pitchRate, P.pitchRate)
+        : -pitch * P.pitchRate * authority,
+      -yawIn * P.yawRate * authority *
+        (this.heliGrounded
+          ? 0.45 + 0.55 * lightOnSkids
+          : 1 + Math.min(0.55, hsNow * 0.035)) +
+        // coordinated turn assist: bank into it and the nose
+        // follows, WARDOGS-style — pedals sharpen or flatten it
+        (this.heliGrounded || !this.hotas.assistTurn ? 0
+          : att.z * 0.6 * Math.min(1, hsNow / 7)),
+      this.heliGrounded ? 0 : this.hotas.assistLevel
+        ? THREE.MathUtils.clamp(
+            (wantRoll - att.z) * leanGain,
+            -P.rollRate, P.rollRate)
+        : -roll * P.rollRate * authority,
     );
     const rateLag = 1 - Math.exp(
-      -dt * (this.heliGrounded ? 7 : P.rateLag));
+      -dt * (this.heliGrounded ? 5 : P.rateLag));
     this.heliAngVel.lerp(targetRate, rateLag);
 
     const steps = Math.max(1, Math.ceil(dt / 0.0083));
@@ -10836,14 +10972,37 @@ export class Game {
       this.droneQuat.multiply(dq).normalize();
 
       if (this.heliGrounded) {
-        // settle level on the skids (heading kept), skid friction
-        // holds her unless she's light, then she can slide/taxi
-        const level = new THREE.Quaternion().setFromEuler(
-          new THREE.Euler(0, this.droneYaw, 0, "YXZ"));
-        this.droneQuat.slerp(level, Math.min(1, h * 6));
+        // lean where the cyclic points (heading kept from the
+        // airframe itself so pedal yaw is never fought): a rock
+        // at idle, a proper lean/lift-a-skid when she's light.
+        // No input = settles level, same as before.
+        const noseG = new THREE.Vector3(0, 0, -1)
+          .applyQuaternion(this.droneQuat);
+        const headingG = Math.hypot(noseG.x, noseG.z) > 0.2
+          ? Math.atan2(-noseG.x, -noseG.z) : this.droneYaw;
+        const lean = (0.14 + 0.3 * lightOnSkids) *
+          (0.3 + 0.7 * this.heliRotor);
+        const leanQ = new THREE.Quaternion().setFromEuler(
+          new THREE.Euler(
+            -pitch * lean, headingG, -roll * lean, "YXZ"));
+        this.droneQuat.slerp(leanQ, Math.min(1, h * 5));
+        // light on the skids, the tilted thrust shoves her across
+        // the ground where the cyclic points — slide/taxi/touch-
+        // and-go stay under your hand instead of locking up
+        if (lightOnSkids > 0.02 && thrust > 0) {
+          const upG = new THREE.Vector3(0, 1, 0)
+            .applyQuaternion(this.droneQuat);
+          // shove fades as ground speed builds — a lean taxis/
+          // slides her, it doesn't launch her across the dock
+          const hsG = Math.hypot(this.droneVel.x, this.droneVel.z);
+          const shove = thrust * lightOnSkids *
+            Math.max(0, 1 - hsG / 13) * h;
+          this.droneVel.x += upG.x * shove;
+          this.droneVel.z += upG.z * shove;
+        }
         // sliding landings: light on collective = long skid slide,
-        // collective down = brakes. Pedals steer while light.
-        const friction = 8.5 - lightOnSkids * 7.3;
+        // collective down = brakes. Pedals steer the whole time.
+        const friction = 6.5 - lightOnSkids * 5.6;
         const hs = Math.hypot(this.droneVel.x, this.droneVel.z);
         if (hs > 0) {
           const drop = Math.min(hs, friction * h);
@@ -10862,8 +11021,10 @@ export class Game {
         } else {
           this.dronePos.y = surf;
         }
-        // lift off when thrust beats weight with the rotor up
-        if (thrust > G * 1.03 && this.heliRotor > 0.82) {
+        // lift off when thrust beats weight with the rotor up —
+        // threshold low enough that raising collective after a
+        // landing answers right away, no dead spool-up wait
+        if (thrust > G * 1.02 && this.heliRotor > 0.7) {
           this.heliGrounded = false;
           this.droneVel.y = 0.35;
           this.showToast("🚁 Lifted off — she's yours", false);
@@ -11016,8 +11177,10 @@ export class Game {
     if (up.y > 0.78 && sink < 4.2 && hs < 14) {
       this.heliGrounded = true;
       this.droneVel.y = 0;
-      this.heliAngVel.x = 0;
-      this.heliAngVel.z = 0;
+      // keep some body rate through touchdown — inputs stay
+      // continuous into the slide instead of snapping dead
+      this.heliAngVel.x *= 0.35;
+      this.heliAngVel.z *= 0.35;
       if (this.elapsed - this.heliLandToastAt > 6) {
         this.heliLandToastAt = this.elapsed;
         this.showToast(
@@ -11032,11 +11195,12 @@ export class Game {
       }
       return;
     }
-    // hard arrival: bounce off the skids, keep flying (or not)
+    // hard arrival: bounce off the skids, keep flying (or not) —
+    // bleed some speed, never kill the controls outright
     this.droneVel.y = Math.min(2.6, sink * 0.32);
-    this.droneVel.x *= 0.55;
-    this.droneVel.z *= 0.55;
-    this.heliAngVel.multiplyScalar(0.4);
+    this.droneVel.x *= 0.72;
+    this.droneVel.z *= 0.72;
+    this.heliAngVel.multiplyScalar(0.6);
     if (this.elapsed - this.heliLandToastAt > 4) {
       this.heliLandToastAt = this.elapsed;
       this.showToast(
@@ -11060,7 +11224,7 @@ export class Game {
   ) {
     const G = 9.8;
     // smoothed controls, same anti-shake low-pass as the heli
-    const smoothK = 1 - Math.exp(-dt * 9);
+    const smoothK = 1 - Math.exp(-dt * 6);
     this.heliSmooth.x += (pitch - this.heliSmooth.x) * smoothK;
     this.heliSmooth.y += (roll - this.heliSmooth.y) * smoothK;
     this.heliSmooth.z += (yawIn - this.heliSmooth.z) * smoothK;
@@ -11068,15 +11232,18 @@ export class Game {
     roll = this.heliSmooth.y;
     yawIn = this.heliSmooth.z;
     this.planeControls.set(pitch, roll, yawIn);
-    // throttle: lever position on HOTAS, walk-and-stay on keys
+    // throttle: lever position 1:1 on HOTAS (sensitivity = slew),
+    // walk-and-stay on keys
+    const thrSens = this.hotas.throttleSensitivity;
     if (padPresent && kbThr === 0) {
       const lever = THREE.MathUtils.clamp((throttle + 1) / 2, 0, 1);
       this.planeThrottle += (lever - this.planeThrottle) *
-        Math.min(1, dt * 14);
+        Math.min(1, dt * 9 * thrSens);
     } else if (kbThr !== 0) {
       this.planeThrottle = THREE.MathUtils.clamp(
         this.planeThrottle +
-          THREE.MathUtils.clamp(kbThr, -1, 1) * dt * 0.6, 0, 1);
+          THREE.MathUtils.clamp(kbThr, -1, 1) * dt * 0.55 *
+            thrSens, 0, 1);
     }
     const propTarget = this.planeGrounded && this.planeThrottle < 0.06
       ? 0.12 : 0.25 + this.planeThrottle * 0.75;
@@ -11087,17 +11254,20 @@ export class Game {
       .applyQuaternion(this.droneQuat);
     const fwdSpeed0 = this.droneVel.dot(nose0);
     // control authority grows with airspeed; on the gear the
-    // rudder steers and the elevator only bites near liftoff
+    // rudder steers and elevator/ailerons stay ALIVE (David:
+    // landing must not stop the inputs) — they lean her on the
+    // gear below and bite harder as speed builds to liftoff
     const authority = this.planeGrounded
       ? THREE.MathUtils.clamp(fwdSpeed0 / 10, 0.12, 1)
       : THREE.MathUtils.clamp(Math.abs(fwdSpeed0) / 11, 0.25, 1.15);
     const targetRate = new THREE.Vector3(
-      this.planeGrounded && fwdSpeed0 < 7.5 ? 0 : -pitch * 1.8 * authority,
-      -yawIn * (this.planeGrounded ? 0.85 : 1.05) *
+      // grounded pitch/roll come from the lean target below
+      this.planeGrounded ? 0 : -pitch * 1.35 * authority,
+      -yawIn * (this.planeGrounded ? 0.75 : 0.85) *
         (this.planeGrounded ? 1 : authority),
-      this.planeGrounded ? 0 : -roll * 2.6 * authority,
+      this.planeGrounded ? 0 : -roll * 1.9 * authority,
     );
-    const rateLag = 1 - Math.exp(-dt * 4.4);
+    const rateLag = 1 - Math.exp(-dt * 3.4);
     this.heliAngVel.lerp(targetRate, rateLag);
     // stall: slow + nose-high drops the nose and she sinks
     const stalled = !this.planeGrounded && fwdSpeed0 < 6.5 &&
@@ -11118,19 +11288,35 @@ export class Game {
         .applyQuaternion(this.droneQuat);
       const fwdSpeed = this.droneVel.dot(nose);
       if (this.planeGrounded) {
-        // settle level on the gear (heading kept), roll along nose
-        const level = new THREE.Quaternion().setFromEuler(
-          new THREE.Euler(0, this.droneYaw, 0, "YXZ"));
-        this.droneQuat.slerp(level, Math.min(1, h * 7));
+        // lean on the gear where the stick points (elevator raises
+        // the nose, ailerons rock the wings — more with speed),
+        // heading from the airframe so rudder yaw is never fought.
+        // No input = settles level. Landing keeps every input live.
+        const headingP = Math.hypot(nose.x, nose.z) > 0.2
+          ? Math.atan2(-nose.x, -nose.z) : this.droneYaw;
+        const authF = THREE.MathUtils.clamp(
+          Math.abs(fwdSpeed) / 9, 0.25, 1);
+        const leanQ = new THREE.Quaternion().setFromEuler(
+          new THREE.Euler(
+            -pitch * 0.16 * authF, headingP,
+            -roll * 0.22 * authF, "YXZ"));
+        this.droneQuat.slerp(leanQ, Math.min(1, h * 5));
         const flatNose = new THREE.Vector3(
-          -Math.sin(this.droneYaw), 0, -Math.cos(this.droneYaw));
+          -Math.sin(headingP), 0, -Math.cos(headingP));
         const thrust = this.planeThrottle * this.planeProp * 11 *
           (boost ? 1.25 : 1);
         let speed = this.droneVel.dot(flatNose);
         speed += (thrust - speed * 0.32 -
           (this.planeThrottle < 0.05 ? 2.2 : 0)) * h;
         if (speed < 0) speed = 0;
-        this.droneVel.copy(flatNose).multiplyScalar(speed);
+        // keep the sideways drift from touchdown, scrubbing off
+        // through the gear — not an instant dead stop sideways
+        const lat = new THREE.Vector3(
+          this.droneVel.x - flatNose.x * this.droneVel.dot(flatNose),
+          0,
+          this.droneVel.z - flatNose.z * this.droneVel.dot(flatNose));
+        lat.multiplyScalar(Math.exp(-2.6 * h));
+        this.droneVel.copy(flatNose).multiplyScalar(speed).add(lat);
         this.dronePos.x += this.droneVel.x * h;
         this.dronePos.z += this.droneVel.z * h;
         const surf = this.surfaceY(this.dronePos.x, this.dronePos.z) + 0.16;
@@ -11140,8 +11326,11 @@ export class Game {
         } else {
           this.dronePos.y = surf;
         }
-        // liftoff: flying speed + pull (or just plenty of speed)
-        if (speed > 9 && (pitch > 0.25 || speed > 13)) {
+        // liftoff: flying speed + PULL BACK (pitch input is
+        // negative pulling back — this check had the sign flipped,
+        // so pulling back on the rollout did nothing) or plenty
+        // of speed on its own
+        if (speed > 8.5 && (pitch < -0.2 || speed > 12.5)) {
           this.planeGrounded = false;
           this.droneVel.y = 1.1;
           this.showToast("✈ Airborne! Bank to turn, throttle is speed.", false);
@@ -11157,7 +11346,9 @@ export class Game {
         this.droneVel.addScaledVector(up, lift * h);
         this.droneVel.y -= G * h;
         const spd = this.droneVel.length();
-        const drag = Math.exp(-(0.075 + 0.0085 * spd) * h);
+        // drag up + top speed down: a bank/lean shouldn't turn
+        // into runaway speed that way (David)
+        const drag = Math.exp(-(0.11 + 0.013 * spd) * h);
         this.droneVel.multiplyScalar(drag);
         // weathervane: velocity eases toward where the nose points
         // (that's what makes banked turns carve instead of skid)
@@ -11165,7 +11356,7 @@ export class Game {
           const want = nose.clone().multiplyScalar(spd);
           this.droneVel.lerp(want, Math.min(1, h * 1.9));
         }
-        if (spd > 26) this.droneVel.multiplyScalar(26 / spd);
+        if (spd > 20) this.droneVel.multiplyScalar(20 / spd);
         this.dronePos.addScaledVector(this.droneVel, h);
         this.touchDownPlane(up, fwdSpeed);
       }
@@ -11208,8 +11399,8 @@ export class Game {
     if (up.y > 0.8 && sink < 3.6) {
       this.planeGrounded = true;
       this.droneVel.y = 0;
-      this.heliAngVel.x = 0;
-      this.heliAngVel.z = 0;
+      this.heliAngVel.x *= 0.35;
+      this.heliAngVel.z *= 0.35;
       if (this.elapsed - this.planeLandToastAt > 6) {
         this.planeLandToastAt = this.elapsed;
         this.showToast(
@@ -11221,8 +11412,9 @@ export class Game {
       return;
     }
     this.droneVel.y = Math.min(2.2, sink * 0.3);
-    this.droneVel.multiplyScalar(0.72);
-    this.heliAngVel.multiplyScalar(0.4);
+    this.droneVel.x *= 0.78;
+    this.droneVel.z *= 0.78;
+    this.heliAngVel.multiplyScalar(0.6);
     if (this.elapsed - this.planeLandToastAt > 4) {
       this.planeLandToastAt = this.elapsed;
       this.showToast(
@@ -11241,13 +11433,14 @@ export class Game {
       -Math.sin(this.droneYaw), -Math.cos(this.droneYaw));
     const right = new THREE.Vector2(
       Math.cos(this.droneYaw), -Math.sin(this.droneYaw));
-    this.droneYaw -= yawIn * 1.9 * dt;
-    const tiltAmt = 0.5;
+    this.droneYaw -= yawIn * 1.4 * dt;
+    // gentler lean + thrust: tilting shouldn't rocket her that way
+    const tiltAmt = 0.36;
     this.dronePitch += ((pitch * tiltAmt) - this.dronePitch) *
-      Math.min(1, dt * 6);
+      Math.min(1, dt * 4.5);
     this.droneRoll += ((-roll * tiltAmt) - this.droneRoll) *
-      Math.min(1, dt * 6);
-    const thrust = 19 * (boost ? 1.6 : 1);
+      Math.min(1, dt * 4.5);
+    const thrust = 14 * (boost ? 1.6 : 1);
     this.droneVel.x +=
       (fwd.x * this.dronePitch - right.x * this.droneRoll) * thrust * dt;
     this.droneVel.z +=
@@ -11255,13 +11448,13 @@ export class Game {
     const damp = Math.exp(-1.35 * dt);
     this.droneVel.x *= damp;
     this.droneVel.z *= damp;
-    const maxSpeed = 12 * (boost ? 1.45 : 1);
+    const maxSpeed = 9.5 * (boost ? 1.45 : 1);
     const hSpeed = Math.hypot(this.droneVel.x, this.droneVel.z);
     if (hSpeed > maxSpeed) {
       this.droneVel.x *= maxSpeed / hSpeed;
       this.droneVel.z *= maxSpeed / hSpeed;
     }
-    const climbTarget = throttle * 6 * (boost ? 1.4 : 1);
+    const climbTarget = throttle * 4.5 * (boost ? 1.4 : 1);
     this.droneVel.y += (climbTarget - this.droneVel.y) *
       Math.min(1, dt * 3.5);
     this.dronePos.addScaledVector(this.droneVel, dt);
@@ -11284,8 +11477,17 @@ export class Game {
     pitch: number, roll: number, yawIn: number,
     throttle: number, kbThr: number, boost: boolean,
   ) {
-    const rate = 5.6; // rad/s at full stick
-    const yawRate = 3.6;
+    // same anti-shake smoothing as the helis (acro had none — raw
+    // stick straight to rotation rate, the twitchiest of the lot)
+    const smoothK = 1 - Math.exp(-dt * 7);
+    this.heliSmooth.x += (pitch - this.heliSmooth.x) * smoothK;
+    this.heliSmooth.y += (roll - this.heliSmooth.y) * smoothK;
+    this.heliSmooth.z += (yawIn - this.heliSmooth.z) * smoothK;
+    pitch = this.heliSmooth.x;
+    roll = this.heliSmooth.y;
+    yawIn = this.heliSmooth.z;
+    const rate = 3.8; // rad/s at full stick
+    const yawRate = 2.4;
     const omega = new THREE.Vector3(
       -pitch * rate, -yawIn * yawRate, -roll * rate);
     const steps = Math.max(1, Math.ceil(dt / 0.008));
@@ -11312,9 +11514,9 @@ export class Game {
     if (this.propBroken) thrust = 0; // props gone: she falls
     this.droneVel.addScaledVector(up, thrust * dt);
     this.droneVel.y -= G * dt;
-    const drag = Math.exp(-0.28 * dt);
+    const drag = Math.exp(-0.38 * dt);
     this.droneVel.multiplyScalar(drag);
-    const maxSpeed = 22 * (boost ? 1.3 : 1);
+    const maxSpeed = 17 * (boost ? 1.3 : 1);
     const spd = this.droneVel.length();
     if (spd > maxSpeed) {
       this.droneVel.multiplyScalar(maxSpeed / spd);
@@ -13869,6 +14071,27 @@ export class Game {
         engineOn: this.heliEngineOn,
         gate: this.rcMode && this.droneMode
           ? `GATE ${this.rcGateIdx + 1}/${this.rcGates.length}` : "",
+        speedMph: Math.hypot(this.droneVel.x, this.droneVel.z) * 2.237,
+        vsiFpm: this.droneVel.y * 196.85,
+        headingDeg: ((-THREE.MathUtils.radToDeg(this.droneYaw)) % 360 + 360) % 360,
+        pitchDeg: this.hotas.aircraft === "quad" && !this.hotas.acro
+          ? -THREE.MathUtils.radToDeg(this.dronePitch)
+          : THREE.MathUtils.radToDeg(Math.asin(THREE.MathUtils.clamp(
+              new THREE.Vector3(0, 0, -1)
+                .applyQuaternion(this.droneQuat).y, -1, 1))),
+        rollDeg: this.hotas.aircraft === "quad" && !this.hotas.acro
+          ? -THREE.MathUtils.radToDeg(this.droneRoll)
+          : -THREE.MathUtils.radToDeg(Math.asin(THREE.MathUtils.clamp(
+              new THREE.Vector3(1, 0, 0)
+                .applyQuaternion(this.droneQuat).y, -1, 1))),
+        aglFt: Math.max(0, (this.dronePos.y -
+          this.surfaceY(this.dronePos.x, this.dronePos.z) -
+          this.groundOffset()) * 3.281),
+        rotorPct: Math.round((isHeliKind(this.hotas.aircraft)
+          ? this.heliRotor
+          : this.hotas.aircraft === "plane" ? this.planeProp : 1) * 100),
+        hover: isHeliKind(this.hotas.aircraft)
+          ? heliParams(this.hotas.aircraft).hover : 0,
       },
       forkInches: Math.max(0, this.forkH * 39.37),
       sideShiftInches: this.sideShift * 39.37,
