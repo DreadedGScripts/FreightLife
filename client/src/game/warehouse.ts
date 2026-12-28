@@ -4,7 +4,7 @@
 import * as THREE from "three";
 import {
   MAT, ball, box, buildHead, canvasTex, contactShadow, cyl, glowSprite,
-  hash01, hose, mat,
+  hash01, hose, isLowDetail, mat,
   mergeStaticMeshes, rbox, rodBetween, rr, rnd, pick, signTexture,
   woodMaterial, type CharacterLook,
 } from "./builders";
@@ -197,11 +197,15 @@ export interface WarehouseRig {
   puddleMats: THREE.MeshStandardMaterial[];
 }
 
+let concreteCache: THREE.CanvasTexture | null = null;
 function concreteFloor(): THREE.CanvasTexture {
-  return canvasTex(1024, 1024, (g, w, h) => {
+  // one 2K canvas shared by hall floor + yard apron (clones carry
+  // their own repeat) instead of generating it twice
+  if (concreteCache) return concreteCache;
+  concreteCache = canvasTex(2048, 2048, (g, w, h) => {
     g.fillStyle = "#686a6e";
     g.fillRect(0, 0, w, h);
-    for (let i = 0; i < 9000; i++) {
+    for (let i = 0; i < 26000; i++) {
       const v = 105 + Math.floor(rnd() * 55);
       g.fillStyle = `rgba(${v},${v},${v + 4},0.5)`;
       g.fillRect(rnd() * w, rnd() * h, 2.5, 2.5);
@@ -300,11 +304,15 @@ function concreteFloor(): THREE.CanvasTexture {
     g.moveTo(0, 2); g.lineTo(w, 2);
     g.moveTo(2, 0); g.lineTo(2, h);
     g.stroke();
-  }, [10, 7]);
+  }, [12, 8]);
+  return concreteCache;
 }
 
 function corrugated(base: string, stripe: string): THREE.CanvasTexture {
-  return canvasTex(512, 512, (g, w, h) => {
+  return canvasTex(1024, 1024, (g) => {
+    g.scale(2, 2); // drawn in 512-space, rendered at 1024
+    const w = 512;
+    const h = 512;
     g.fillStyle = base;
     g.fillRect(0, 0, w, h);
     for (let x = 0; x < w; x += 32) {
@@ -348,8 +356,12 @@ function wallMaterial(
   tex.repeat.set(faceW / 3, h / texH);
   tex.offset.set(0, yBottom / texH);
   tex.needsUpdate = true;
+  const bump = tex.clone();
+  bump.colorSpace = THREE.NoColorSpace;
+  bump.needsUpdate = true;
   const m = new THREE.MeshStandardMaterial({
-    map: tex, roughness: 0.7, metalness: 0.35,
+    map: tex, roughness: 0.6, metalness: 0.42, envMapIntensity: 0.95,
+    ...(isLowDetail() ? {} : { bumpMap: bump, bumpScale: 0.7 }),
   });
   wallMatCache.set(key, m);
   return m;
@@ -400,7 +412,10 @@ function makeRollupDoorTex(num: number): THREE.CanvasTexture {
 }
 
 function trailerSideTex(): THREE.CanvasTexture {
-  return canvasTex(1024, 256, (g, w, h) => {
+  return canvasTex(2048, 512, (g) => {
+    g.scale(2, 2); // drawn in 1024x256-space, rendered at 2x
+    const w = 1024;
+    const h = 256;
     g.fillStyle = "#eceae6";
     g.fillRect(0, 0, w, h);
     // vertical logistic-post ribs: light/shade pair per post so the
@@ -879,9 +894,17 @@ export function buildWarehouse(): WarehouseRig {
   const doors: DoorRig[] = [];
 
   // ---- floor
+  const floorTex = concreteFloor();
+  const floorBump = floorTex.clone();
+  floorBump.colorSpace = THREE.NoColorSpace;
+  floorBump.needsUpdate = true;
   const floor = new THREE.Mesh(
     new THREE.PlaneGeometry(BUILDING.east - BUILDING.west, HALL.south - HALL.north),
-    new THREE.MeshStandardMaterial({ map: concreteFloor(), roughness: 0.72, metalness: 0.05 }),
+    new THREE.MeshStandardMaterial({
+      map: floorTex, roughness: 0.6, metalness: 0.04,
+      envMapIntensity: 0.9, // polished-by-tires sheen streaking the lights
+      ...(isLowDetail() ? {} : { bumpMap: floorBump, bumpScale: 0.35 }),
+    }),
   );
   floor.rotation.x = -Math.PI / 2;
   floor.position.set((BUILDING.west + BUILDING.east) / 2, 0, 0);
@@ -1245,8 +1268,14 @@ export function buildWarehouse(): WarehouseRig {
   }
 
   // ---- dock doors + trailers
+  const trailerTex = trailerSideTex();
+  const trailerBump = trailerTex.clone();
+  trailerBump.colorSpace = THREE.NoColorSpace;
+  trailerBump.needsUpdate = true;
   const trailerSide = new THREE.MeshStandardMaterial({
-    map: trailerSideTex(), roughness: 0.55, metalness: 0.25,
+    map: trailerTex, roughness: 0.46, metalness: 0.3,
+    envMapIntensity: 1.05,
+    ...(isLowDetail() ? {} : { bumpMap: trailerBump, bumpScale: 0.45 }),
   });
   const trailerInner = new THREE.MeshStandardMaterial({
     color: 0xd8d5cd, roughness: 0.75, metalness: 0.2, side: THREE.DoubleSide,
@@ -3135,8 +3164,16 @@ function buildTerminalSite(group: THREE.Group, airSolids: AirSolid[]) {
   ground.receiveShadow = true;
   group.add(ground);
   // concrete apron spans fence to fence: x -94..124, z -98..86
+  const apronTex = concreteFloor().clone();
+  apronTex.repeat.set(24, 28); // same slab scale as the hall floor
+  apronTex.needsUpdate = true;
+  const apronBump = apronTex.clone();
+  apronBump.colorSpace = THREE.NoColorSpace;
+  apronBump.needsUpdate = true;
   const apron = box(218, 0.1, 184, new THREE.MeshStandardMaterial({
-    map: concreteFloor(), roughness: 0.85,
+    map: apronTex, roughness: 0.7, metalness: 0.03,
+    envMapIntensity: 0.75,
+    ...(isLowDetail() ? {} : { bumpMap: apronBump, bumpScale: 0.3 }),
   }), 15, yardY - 0.03, -6);
   apron.castShadow = false;
   group.add(apron);

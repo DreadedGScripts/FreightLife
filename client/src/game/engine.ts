@@ -2,7 +2,11 @@
 // flow (pick -> weigh/dimension scan -> dock lock -> decking bars -> load),
 // OSHA violation tracking, AI teammates, pedestrian, barking supervisor.
 import * as THREE from "three";
-import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+import {
+  GRAPHICS_MODE_STEP, PostPipeline, QUALITY_STEPS,
+  makeDuskEnvironment, type GraphicsMode,
+} from "./graphics";
+export type { GraphicsMode };
 import {
   FANCY_LIFT, LIFT_COLORS, MAT, NOAH_LOOK, ball, box, buildCarTrailer,
   ACCESSORIES, ACCESSORY_SETS, buildAccessories, buildBubbleHeli, buildDrone,
@@ -10,11 +14,11 @@ import {
   buildFreight, buildHeli, buildHuey,
   buildPlane,
   buildOperator, buildPickup, buildRcPilotGear, canvasTex, cyl, mat,
-  nameSprite, pick, rbox, rodBetween,
-  rr, rnd, setSeed,
+  nameSprite, pick, playerMarker, rbox, rodBetween,
+  rr, rnd, setLowDetail, setSeed,
   type CharacterLook, type CustomerRig, type DroneRig, type FancyTrim,
   type ForkliftRig, type FreightKind, type HeliRig, type PlaneRig,
-  type RcPilotGear,
+  type PlayerMarker, type RcPilotGear,
 } from "./builders";
 export { ACCESSORIES, ACCESSORY_SETS, FANCY_LIFT, LIFT_COLORS };
 import {
@@ -279,6 +283,10 @@ export interface HudState {
   osha: boolean;
   fancyLift: boolean; // admin troll lift equipped (touch DRIFT btn)
   rcMode: boolean; // clear-dock RC mode: no NPCs, no clock, just fly
+  // spectating a teammate (David): name/mode of who the camera is
+  // riding with, plus how many remote flyers there are to watch
+  spectate: { name: string; mode: string } | null;
+  flyers: number;
   drone: {
     active: boolean;
     altFt: number;
@@ -380,7 +388,13 @@ interface AiDriver {
 }
 
 interface RemotePlayer {
+  id: string;
   name: string;
+  marker: PlayerMarker; // overhead name/distance indicator
+  activeGroup: THREE.Group | null; // rig currently shown (spectate cam)
+  lastStamp: number; // server stamp of last applied transform
+  lastSyncDt: number; // seconds between the last two transforms
+  prevQuat: THREE.Quaternion; // attitude before targetQuat (prediction)
   rig: ForkliftRig;
   lift: number; // paint index, FANCY_LIFT for the admin troll lift
   trim: FancyTrim | null;
@@ -1442,6 +1456,7 @@ export class Game {
     speed: number; trailer: YardTrailer | null; spotIdx: number;
     pauseT: number; honkCd: number; reverse: boolean;
     backDist: number; mirrorT: number;
+    stuckT: number; stuckX: number; stuckZ: number; phaseT: number;
   }> = [];
   private trafficT = 32; // first road semi ~half a minute in
   private remoteTraffic: Array<{
@@ -1557,7 +1572,20 @@ export class Game {
   private lastTris = 0;
   private qualityStep = 0;
   private qualityT = 0;
-  private qualityLabel = "High";
+  private qualityGoodWindows = 0; // sustained-good count before stepping up
+  // spectate (David): ride along with a teammate, Tab cycles
+  private spectateId: string | null = null;
+  private spectateDist = 7;
+  private shadowFocus = new THREE.Vector3(1e9, 0, 1e9);
+  // scratch objects for per-frame paths (no GC churn = steady frames)
+  private tmpV1 = new THREE.Vector3();
+  private tmpV2 = new THREE.Vector3();
+  private tmpQ1 = new THREE.Quaternion();
+  private qualityLabel = "Ultra";
+  // HDR post chain (GTAO/bloom/grade); null on software GL, which
+  // keeps the direct renderer so audit VMs stay responsive
+  private pipeline: PostPipeline | null = null;
+  private graphicsMode: GraphicsMode = "auto";
   // menu/pause perf mode: lower internal resolution + shadow map
   // refreshed a few times a second instead of every frame, so the
   // character preview can render every frame smoothly instead of
@@ -1627,30 +1655,55 @@ export class Game {
 
   constructor(canvas: HTMLCanvasElement, events: GameEvents) {
     this.events = events;
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: "high-performance" });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
     // Software GL (audit VMs, old laptops) saturates the main thread
-    // rendering this scene at full res with shadows — detect it and
-    // drop shadows + internal resolution so the page stays responsive.
+    // rendering this scene at full res with shadows/MSAA — probe it
+    // on a throwaway context first (antialias is creation-time), then
+    // build the real renderer: MSAA + full res on a real GPU (the
+    // models read crisp, no shimmering edges), lean on software GL.
     try {
-      const gl = this.renderer.getContext();
-      const ext = gl.getExtension("WEBGL_debug_renderer_info");
-      const name = ext
-        ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL))
-        : "";
-      this.softwareGL = /swiftshader|llvmpipe|software|angle \(google/i.test(name);
+      const probe = document.createElement("canvas")
+        .getContext("webgl2") as WebGL2RenderingContext | null;
+      if (probe) {
+        const ext = probe.getExtension("WEBGL_debug_renderer_info");
+        const name = ext
+          ? String(probe.getParameter(ext.UNMASKED_RENDERER_WEBGL))
+          : "";
+        this.softwareGL =
+          /swiftshader|llvmpipe|software|angle \(google/i.test(name);
+        probe.getExtension("WEBGL_lose_context")?.loseContext();
+      }
     } catch { this.softwareGL = false; }
+    // software GL gets the lean geometry/material path (see
+    // builders.setLowDetail) so its main thread stays responsive
+    setLowDetail(this.softwareGL);
+    this.renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: !this.softwareGL,
+      powerPreference: "high-performance",
+      stencil: false,
+    });
+    this.renderer.setPixelRatio(
+      Math.min(window.devicePixelRatio, this.softwareGL ? 1 : 2));
     this.renderer.shadowMap.enabled = !this.softwareGL;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.16;
+    this.renderer.toneMappingExposure = 1.08;
+    // the post chain renders the scene several times per frame;
+    // accumulate draw stats across all of it for the perf readout
+    this.renderer.info.autoReset = false;
     this.scene.background = new THREE.Color(0x232038);
-    this.scene.fog = new THREE.Fog(0x2a2438, 80, 380);
+    this.scene.fog = new THREE.Fog(0x2e2742, 95, 520);
     this.camera = new THREE.PerspectiveCamera(56, 1, 0.05, 900);
 
-    const pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    this.scene.environmentIntensity = 0.32;
+    // image-based lighting from a dusk terminal (ember west,
+    // high-bay strips overhead) so paint/glass/floor reflections
+    // match the scene instead of a generic studio room
+    this.scene.environment = makeDuskEnvironment(this.renderer);
+    this.scene.environmentIntensity = 0.52;
+    if (!this.softwareGL) {
+      this.pipeline = new PostPipeline(
+        this.renderer, this.scene, this.camera);
+    }
 
     // ---- dusk sky: gradient dome (ember west -> deep blue east),
     // early stars, a low moon. One shader draw + one Points draw.
@@ -1660,6 +1713,7 @@ export class Game {
         new THREE.ShaderMaterial({
           side: THREE.BackSide, depthWrite: false, fog: false,
           uniforms: {
+            uDetail: { value: this.softwareGL ? 0 : 1 },
             top: { value: new THREE.Color(0x1b2340) },
             mid: { value: new THREE.Color(0x4a3a5e) },
             horizon: { value: new THREE.Color(0xd96a35) },
@@ -1673,15 +1727,64 @@ export class Game {
                 vec4(position, 1.0);
             }`,
           fragmentShader: `
+            uniform float uDetail;
             uniform vec3 top; uniform vec3 mid;
             uniform vec3 horizon; uniform vec3 ground;
             varying vec3 vDir;
+            float hash(vec2 p) {
+              return fract(sin(dot(p, vec2(127.1, 311.7))) *
+                43758.5453);
+            }
+            float noise(vec2 p) {
+              vec2 i = floor(p);
+              vec2 f = fract(p);
+              f = f * f * (3.0 - 2.0 * f);
+              return mix(
+                mix(hash(i), hash(i + vec2(1.0, 0.0)), f.x),
+                mix(hash(i + vec2(0.0, 1.0)),
+                  hash(i + vec2(1.0, 1.0)), f.x), f.y);
+            }
+            float fbm(vec2 p) {
+              float v = 0.0;
+              float a = 0.55;
+              for (int i = 0; i < 4; i++) {
+                v += a * noise(p);
+                p = p * 2.13 + vec2(17.3, 9.1);
+                a *= 0.5;
+              }
+              return v;
+            }
             void main() {
-              float h = clamp(vDir.y, -1.0, 1.0);
-              float west = clamp(-vDir.x * 0.5 + 0.5, 0.0, 1.0);
+              vec3 dir = normalize(vDir);
+              float h = clamp(dir.y, -1.0, 1.0);
+              float west = clamp(-dir.x * 0.5 + 0.5, 0.0, 1.0);
               vec3 col = mix(mid, top, smoothstep(0.08, 0.65, h));
-              float glow = pow(1.0 - abs(h), 5.0) * (0.35 + 0.65 * west);
+              float glow = pow(1.0 - abs(h), 5.0) *
+                (0.35 + 0.65 * west);
               col = mix(col, horizon, clamp(glow, 0.0, 1.0));
+              // low sun west-northwest, matching the key light:
+              // hot core (blooms) inside a wide ember halo
+              vec3 sunDir = normalize(vec3(-0.82, 0.055, -0.34));
+              float sunAmt = max(dot(dir, sunDir), 0.0);
+              col += vec3(1.35, 0.52, 0.16) * pow(sunAmt, 90.0) * 1.6;
+              col += vec3(0.85, 0.34, 0.12) * pow(sunAmt, 7.0) * 0.55;
+              // dusk cloud deck: fbm banks lit ember from the west,
+              // deep purple in shadow — one shader, no textures
+              if (uDetail > 0.5 && h > 0.015) {
+                vec2 cp = dir.xz / (dir.y + 0.28) * 1.35;
+                float cov = fbm(cp + vec2(3.7, 8.2));
+                float bank = smoothstep(0.5, 0.78, cov) *
+                  smoothstep(0.015, 0.14, h) *
+                  (1.0 - smoothstep(0.42, 0.85, h));
+                float lit = clamp(west * 0.85 +
+                  pow(sunAmt, 3.0) * 0.6, 0.0, 1.0);
+                vec3 cloudCol = mix(
+                  vec3(0.16, 0.13, 0.26),
+                  vec3(0.98, 0.44, 0.22), lit * 0.75);
+                cloudCol = mix(cloudCol, vec3(0.42, 0.3, 0.48),
+                  smoothstep(0.2, 0.6, h) * 0.5);
+                col = mix(col, cloudCol, bank * 0.82);
+              }
               col = mix(col, ground, smoothstep(-0.02, -0.3, h));
               gl_FragColor = vec4(col, 1.0);
             }`,
@@ -1704,13 +1807,15 @@ export class Game {
         new THREE.BufferAttribute(starPos, 3));
       const stars = new THREE.Points(starGeo, new THREE.PointsMaterial({
         color: 0xdfe6ff, size: 1.6, sizeAttenuation: false,
-        transparent: true, opacity: 0.75, depthWrite: false, fog: false,
+        transparent: true, opacity: 0.65, depthWrite: false, fog: false,
       }));
       stars.renderOrder = -9;
       this.scene.add(stars);
       const moon = new THREE.Mesh(
         new THREE.CircleGeometry(13, 28),
-        new THREE.MeshBasicMaterial({ color: 0xf2ecdc, fog: false }),
+        new THREE.MeshBasicMaterial({
+          color: new THREE.Color(1.25, 1.18, 1.02), fog: false,
+        }),
       );
       moon.position.set(265, 205, -295);
       moon.lookAt(0, 0, 0);
@@ -1729,23 +1834,24 @@ export class Game {
 
     // lights: dusk-blue hemisphere over warm ground bounce, low
     // amber key from the west (long shadows), cool moon fill east
-    this.hemiLight = new THREE.HemisphereLight(0x8a94c4, 0x4a3826, 0.92);
+    this.hemiLight = new THREE.HemisphereLight(0x8a94c4, 0x4a3826, 0.85);
     this.scene.add(this.hemiLight);
-    const key = new THREE.DirectionalLight(0xffb37a, 2.35);
+    const key = new THREE.DirectionalLight(0xffb37a, 2.55);
     key.position.set(-34, 30, -14);
     key.castShadow = true;
-    key.shadow.mapSize.set(2048, 2048);
-    key.shadow.camera.left = -52;
-    key.shadow.camera.right = 52;
-    key.shadow.camera.top = 40;
-    key.shadow.camera.bottom = -40;
+    key.shadow.mapSize.set(3072, 3072);
+    key.shadow.camera.left = -42;
+    key.shadow.camera.right = 42;
+    key.shadow.camera.top = 33;
+    key.shadow.camera.bottom = -33;
     key.shadow.camera.far = 110;
     key.shadow.bias = -0.0003;
     key.shadow.normalBias = 0.025;
     key.shadow.radius = 4;
     this.scene.add(key);
+    this.scene.add(key.target);
     this.keyLight = key;
-    const fill = new THREE.DirectionalLight(0x9db4dd, 0.42);
+    const fill = new THREE.DirectionalLight(0x9db4dd, 0.5);
     fill.position.set(30, 22, 18);
     this.scene.add(fill);
     // (No hall point lights: hemisphere + key/fill carry the interior, and
@@ -2131,16 +2237,66 @@ export class Game {
     const parent = canvas.parentElement;
     const w = parent?.clientWidth ?? window.innerWidth;
     const h = parent?.clientHeight ?? window.innerHeight;
-    const maxW = this.softwareGL ? 640 : 1440;
-    const maxH = this.softwareGL ? 400 : 900;
-    const scale = Math.min(1, maxW / Math.max(1, w), maxH / Math.max(1, h));
-    this.renderer.setSize(
-      Math.max(320, Math.round(w * scale)),
-      Math.max(240, Math.round(h * scale)), false,
-    );
+    if (this.softwareGL) {
+      const scale = Math.min(1, 640 / Math.max(1, w), 400 / Math.max(1, h));
+      this.renderer.setSize(
+        Math.max(320, Math.round(w * scale)),
+        Math.max(240, Math.round(h * scale)), false,
+      );
+    } else {
+      const step = QUALITY_STEPS[this.qualityStep];
+      const menu = this.perfMenu ?? true;
+      // menu preview caps lower (it shares the screen with the
+      // panel and was the historical lag spot); gameplay gets the
+      // full ladder ceiling — up to a 2560x1440 buffer on Ultra
+      const maxW = menu ? Math.min(step?.maxW ?? 1920, 1920)
+        : step?.maxW ?? 1920;
+      const maxH = menu ? Math.min(step?.maxH ?? 1080, 1080)
+        : step?.maxH ?? 1080;
+      const prCap = menu ? Math.min(step?.prCap ?? 1.5, 1.25)
+        : step?.prCap ?? 1.5;
+      const pr = Math.max(0.5, Math.min(
+        window.devicePixelRatio || 1, prCap,
+        maxW / Math.max(1, w), maxH / Math.max(1, h)));
+      this.renderer.setPixelRatio(pr);
+      this.renderer.setSize(w, h, false);
+      this.pipeline?.resize(w, h, pr);
+    }
     this.camera.aspect = w / Math.max(1, h);
     this.camera.updateProjectionMatrix();
   };
+
+  /** Push the current ladder step into shadow size, post chain
+   *  and resolution. One place, so Auto stepping, a fixed
+   *  Graphics setting and menu<->gameplay transitions agree. */
+  private applyQuality() {
+    const step = QUALITY_STEPS[this.qualityStep];
+    if (!step) return;
+    this.qualityLabel = step.label;
+    const key = this.keyLight;
+    if (key && key.shadow.mapSize.x !== step.shadow) {
+      key.shadow.mapSize.set(step.shadow, step.shadow);
+      if (key.shadow.map) {
+        key.shadow.map.dispose();
+        key.shadow.map = null;
+      }
+      this.renderer.shadowMap.needsUpdate = true;
+    }
+    this.pipeline?.setQuality(step, this.perfMenu ?? true);
+    this.resize();
+  }
+
+  /** Settings -> Graphics. Auto walks the ladder to hold frame
+   *  rate; a fixed mode pins its step (Ultra = GTAO + bloom at up
+   *  to 1440p, Low = grade only for weak GPUs). */
+  setGraphicsMode(mode: GraphicsMode) {
+    this.graphicsMode = mode;
+    if (mode !== "auto") {
+      this.qualityStep = GRAPHICS_MODE_STEP[mode];
+    }
+    this.qualityGoodWindows = 0;
+    this.applyQuality();
+  }
 
   dispose() {
     this.disposed = true;
@@ -2163,6 +2319,8 @@ export class Game {
     window.removeEventListener("gamepadconnected", this.onPadConnected);
     window.removeEventListener("gamepaddisconnected", this.onPadGone);
     document.removeEventListener("visibilitychange", this.onVisibility);
+    this.pipeline?.dispose();
+    this.pipeline = null;
     this.renderer.dispose();
   }
 
@@ -2204,6 +2362,20 @@ export class Game {
     }
     if (e.repeat) return;
     this.keys.add(k);
+    if (k === "tab") {
+      e.preventDefault();
+      if (this.running) this.cycleSpectate(e.shiftKey ? -1 : 1);
+      return;
+    }
+    if (this.spectateId) {
+      // watching a teammate: N hands control back (and recalls),
+      // everything else waits until you're back in your own seat
+      if (k === "n") {
+        this.spectateId = null;
+        this.toggleDrone();
+      }
+      return;
+    }
     if (k === "h" && this.mode === "drive" && !this.droneMode) this.horn();
     if (k === "n") this.toggleDrone();
     if (k === "m" && this.running) this.swapAircraft();
@@ -2984,9 +3156,9 @@ export class Game {
     }
     const fog = this.scene.fog as THREE.Fog | null;
     if (mode === "clear") {
-      if (fog) { fog.color.setHex(0x2a2438); fog.near = 110; fog.far = 560; }
-      if (this.hemiLight) this.hemiLight.intensity = 0.92;
-      if (this.keyLight) this.keyLight.intensity = 2.35;
+      if (fog) { fog.color.setHex(0x2e2742); fog.near = 95; fog.far = 520; }
+      if (this.hemiLight) this.hemiLight.intensity = 0.85;
+      if (this.keyLight) this.keyLight.intensity = 2.55;
       for (const m of this.warehouse.puddleMats) m.opacity = 0.42;
       return;
     }
@@ -3214,9 +3386,15 @@ export class Game {
       if (a && b) {
         const d = Math.hypot(a.x - b.x, a.y - b.y);
         if (this.camPinch > 0) {
-          this.camDist = THREE.MathUtils.clamp(
-            this.camDist * (this.camPinch / Math.max(20, d)), 4.5, 20,
-          );
+          if (this.spectateId) {
+            this.spectateDist = THREE.MathUtils.clamp(
+              this.spectateDist * (this.camPinch / Math.max(20, d)),
+              3, 26);
+          } else {
+            this.camDist = THREE.MathUtils.clamp(
+              this.camDist * (this.camPinch / Math.max(20, d)), 4.5, 20,
+            );
+          }
         }
         this.camPinch = d;
       }
@@ -3229,6 +3407,12 @@ export class Game {
       this.camDrag = { id: e.pointerId, x: e.clientX, y: e.clientY };
       if (!this.running && this.ended === "") {
         this.previewSpin += dx * 0.012; // drag spins the preview
+        return;
+      }
+      if (this.spectateId) {
+        this.camYaw -= dx * 0.006;
+        this.camPitch = THREE.MathUtils.clamp(
+          this.camPitch + dy * 0.004, -0.15, 1.1);
         return;
       }
       if (this.droneMode && this.droneFpv) {
@@ -3314,6 +3498,11 @@ export class Game {
           this.mode === "drive"))) {
       this.focusZoom = THREE.MathUtils.clamp(
         this.focusZoom - dy * 0.0016, -1, 1);
+      return;
+    }
+    if (this.spectateId) {
+      this.spectateDist = THREE.MathUtils.clamp(
+        this.spectateDist * Math.exp(dy * 0.0011), 3, 26);
       return;
     }
     this.camDist = THREE.MathUtils.clamp(
@@ -3673,6 +3862,7 @@ export class Game {
       character?: string; vest?: number; lift?: number;
       mode?: string; emote?: string;
       door?: number; // their own outbound door (0 = hostler)
+      stamp?: number; // server ms; older-than-applied updates drop
     }>,
   ) {
     const seen = new Set<string>();
@@ -3680,7 +3870,9 @@ export class Game {
       seen.add(p.id);
       const character = p.character ?? "noah";
       let remote = this.remotes.get(p.id);
+      let fresh = false;
       if (!remote || remote.character !== character) {
+        fresh = true;
         if (remote) {
           this.scene.remove(remote.rig.group);
           this.scene.remove(remote.hostlerRig.group);
@@ -3691,6 +3883,8 @@ export class Game {
           this.scene.remove(remote.bubbleRig.group);
           this.scene.remove(remote.hueyRig.group);
           this.scene.remove(remote.planeRig.group);
+          this.scene.remove(remote.marker.sprite);
+          this.scene.remove(remote.emoteSprite);
           for (const t of remote.trails) this.scene.remove(t.mesh);
         }
         const look = characterLook(character, p.vest ?? 0);
@@ -3707,38 +3901,24 @@ export class Game {
         });
         rig.beaconLight.visible = false;
         rig.cupCan.visible = character === "bryant";
-        const label = nameSprite(p.name, "#7fd0ff");
-        label.position.y = 2.85;
-        rig.group.add(label);
-        const droneRig = buildDrone();
+        // one overhead marker per player (name + mode + distance,
+        // through walls) instead of a label buried in each rig
+        const marker = playerMarker();
+        this.scene.add(marker.sprite);
+        const droneRig = buildDrone({ spot: false });
         droneRig.group.visible = false;
-        const dlabel = nameSprite(p.name, "#7fd0ff");
-        dlabel.position.y = 0.8;
-        droneRig.group.add(dlabel);
         this.scene.add(droneRig.group);
         const heliRig = buildHeli();
         heliRig.group.visible = false;
-        const hlabel = nameSprite(p.name, "#7fd0ff");
-        hlabel.position.y = 0.95;
-        heliRig.group.add(hlabel);
         this.scene.add(heliRig.group);
         const bubbleRig = buildBubbleHeli();
         bubbleRig.group.visible = false;
-        const blabel = nameSprite(p.name, "#7fd0ff");
-        blabel.position.y = 1.0;
-        bubbleRig.group.add(blabel);
         this.scene.add(bubbleRig.group);
         const hueyRig = buildHuey();
         hueyRig.group.visible = false;
-        const ylabel = nameSprite(p.name, "#7fd0ff");
-        ylabel.position.y = 1.1;
-        hueyRig.group.add(ylabel);
         this.scene.add(hueyRig.group);
         const planeRig = buildPlane();
         planeRig.group.visible = false;
-        const plabel = nameSprite(p.name, "#7fd0ff");
-        plabel.position.y = 0.6;
-        planeRig.group.add(plabel);
         this.scene.add(planeRig.group);
         const hostlerRig = buildHostler(look, p.name.toUpperCase());
         hostlerRig.group.visible = false;
@@ -3748,11 +3928,9 @@ export class Game {
           budLight: character === "bryant",
           hoodie: character === "bryant",
         });
-        const wlabel = nameSprite(p.name, "#7fd0ff");
-        wlabel.position.y = 2.15;
-        walker.group.add(wlabel);
         walker.group.visible = false;
         this.scene.add(walker.group);
+        // (walker label removed too — the marker covers every mode)
         const pilotGear = buildRcPilotGear();
         walker.group.add(pilotGear.group);
         const palletProp = buildFreight("boxes", 1.15);
@@ -3781,7 +3959,13 @@ export class Game {
         emoteSprite.visible = false;
         this.scene.add(emoteSprite);
         remote = {
+          id: p.id,
           name: p.name,
+          marker,
+          activeGroup: null,
+          lastStamp: p.stamp ?? 0,
+          lastSyncDt: 0.12,
+          prevQuat: new THREE.Quaternion(),
           rig, lift: liftIdx, trim: null, trails: [], droneRig, heliRig,
           bubbleRig, hueyRig, planeRig,
           hostlerRig, walker, pilotGear, character,
@@ -3820,11 +4004,24 @@ export class Game {
           for (const t of remote.trails) t.clear();
         }
       }
+      // Stale-drop: the fast lane (~11Hz) and the room poll (2Hz)
+      // both feed this; a poll snapshot older than the last fast
+      // transform must never drag a teammate backwards.
+      if (!fresh && p.stamp && remote.lastStamp &&
+          p.stamp <= remote.lastStamp) {
+        continue;
+      }
       // estimate velocity from the sync delta so updateRemotes can
-      // extrapolate between polls instead of rubber-banding to a
-      // stale target (the multiplayer "lag" feel)
+      // extrapolate between updates instead of rubber-banding to a
+      // stale target (the multiplayer "lag" feel). Server stamps
+      // give the true publish interval, arrival times include
+      // network jitter — prefer stamps when we have them.
       const nowMs = performance.now();
-      const dtSync = (nowMs - remote.lastSyncAt) / 1000;
+      const dtSync = p.stamp && remote.lastStamp &&
+          p.stamp > remote.lastStamp
+        ? (p.stamp - remote.lastStamp) / 1000
+        : (nowMs - remote.lastSyncAt) / 1000;
+      if (dtSync > 0.03 && dtSync < 2) remote.lastSyncDt = dtSync;
       const jump = Math.hypot(p.x - remote.target.x, p.z - remote.target.z);
       const flyingNow = ["drone", "heli", "bubble", "huey", "plane"].includes(p.mode ?? "") ||
         ["drone", "heli", "bubble", "huey", "plane"].includes(remote.mode);
@@ -3869,6 +4066,7 @@ export class Game {
           p.x, Math.max(p.forkH, 0.4), p.z);
       }
       remote.lastSyncAt = nowMs;
+      if (p.stamp) remote.lastStamp = Math.max(remote.lastStamp, p.stamp);
       remote.target.set(p.x,
         ["drone", "heli", "bubble", "huey", "plane"].includes(p.mode ?? "")
           ? Math.max(p.forkH, 0.55)
@@ -3884,6 +4082,7 @@ export class Game {
       if (kind.startsWith("q:")) {
         const parts = kind.slice(2).split(",").map(Number);
         if (parts.length === 4 && parts.every(Number.isFinite)) {
+          if (remote.hasQuat) remote.prevQuat.copy(remote.targetQuat);
           remote.targetQuat.set(
             parts[0] ?? 0, parts[1] ?? 0,
             parts[2] ?? 0, parts[3] ?? 1).normalize();
@@ -3928,11 +4127,59 @@ export class Game {
         this.scene.remove(remote.bubbleRig.group);
         this.scene.remove(remote.hueyRig.group);
         this.scene.remove(remote.planeRig.group);
+        this.scene.remove(remote.marker.sprite);
         for (const t of remote.trails) this.scene.remove(t.mesh);
         this.remotes.delete(id);
+        if (this.spectateId === id) {
+          this.spectateId = null;
+          this.showToast("Spectate ended — they left the session", false);
+          this.emitHud();
+        }
       }
     }
     this.assignDoors();
+  }
+
+  /** Spectate (David): ride along with another player — flyers
+   *  first. Tab cycles through the crew and back to yourself;
+   *  drag orbits, wheel zooms. Your own aircraft holds position
+   *  (hover/parked) and your truck stays put while you watch. */
+  cycleSpectate(dir: 1 | -1 = 1) {
+    if (!this.running) return;
+    const flyingModes = ["drone", "heli", "bubble", "huey", "plane"];
+    const cands = [...this.remotes.values()].sort((a, b) => {
+      const fa = flyingModes.includes(a.mode) ? 0 : 1;
+      const fb = flyingModes.includes(b.mode) ? 0 : 1;
+      return fa - fb || a.name.localeCompare(b.name);
+    });
+    if (!cands.length) {
+      this.showToast(
+        "👁 Nobody to spectate yet — friends join by room code", false);
+      return;
+    }
+    const seq: Array<string | null> = [null, ...cands.map((c) => c.id)];
+    const cur = seq.indexOf(this.spectateId);
+    const next = seq[(cur + dir + seq.length) % seq.length] ?? null;
+    this.spectatePlayer(next);
+  }
+
+  spectatePlayer(id: string | null) {
+    if (id && !this.remotes.has(id)) return;
+    this.spectateId = id;
+    this.camYaw = 0;
+    this.camPitch = 0.32;
+    if (id) {
+      const r = this.remotes.get(id);
+      const flying = r && ["drone", "heli", "bubble", "huey", "plane"]
+        .includes(r.mode);
+      this.spectateDist = flying ? 6.5 : 9;
+      this.showToast(
+        `👁 Spectating ${r?.name ?? "teammate"} — drag to orbit, ` +
+        "wheel zooms, Tab for next / back to you", false);
+    } else {
+      this.showToast("👁 Back to your own view", false);
+    }
+    this.emitHud();
   }
 
   pressAction() {
@@ -4654,28 +4901,57 @@ export class Game {
   }
 
   // ------------------------------------------------------------------- loop
-  // Adaptive quality: step internal resolution down/up to hold
-  // smooth FPS on whatever GPU the player has.
+  // Adaptive quality (Graphics: Auto): walk the ladder down/up
+  // to hold smooth FPS on whatever GPU the player has. Effects
+  // shed first (GTAO, then bloom), resolution after.
   private adaptQuality(rawDt: number) {
-    if (this.softwareGL) return;
+    if (this.softwareGL || this.graphicsMode !== "auto") return;
     // menu fps says nothing about gameplay fps — don't let the cheap
     // menu render step quality up, then hitch when the shift starts
     if (!this.running || this.paused) return;
     this.qualityT += Math.min(rawDt, 0.1);
-    if (this.qualityT < 2) return;
+    if (this.qualityT < 1.4) return;
     this.qualityT = 0;
-    const ladder = [1.5, 1.25, 1, 0.85, 0.7];
-    const labels = ["High", "High", "Medium", "Medium", "Low"];
-    if (this.fpsEma < 45 && this.qualityStep < ladder.length - 1) {
+    if (this.fpsEma < 47 && this.qualityStep < QUALITY_STEPS.length - 1) {
       this.qualityStep++;
-    } else if (this.fpsEma > 58 && this.qualityStep > 0) {
+      this.qualityGoodWindows = 0;
+    } else if (this.fpsEma > 59 && this.qualityStep > 0) {
+      // only step back up after two sustained-good windows, so a
+      // quiet corner doesn't bounce the resolution (and hitch)
+      this.qualityGoodWindows++;
+      if (this.qualityGoodWindows < 2) return;
+      this.qualityGoodWindows = 0;
       this.qualityStep--;
-    } else return;
-    const ratio = Math.min(
-      window.devicePixelRatio, ladder[this.qualityStep] ?? 1);
-    this.renderer.setPixelRatio(ratio);
-    this.qualityLabel = labels[this.qualityStep] ?? "Medium";
-    this.resize();
+    } else {
+      this.qualityGoodWindows = 0;
+      return;
+    }
+    this.applyQuality();
+  }
+
+  /** Keep the shadow camera centred on the action (you, your
+   *  aircraft, or who you're spectating) instead of the dock
+   *  origin — crisp contact shadows wherever the flying happens,
+   *  snapped to a 1m grid so edges don't crawl. */
+  private followShadow() {
+    const key = this.keyLight;
+    if (!key || this.softwareGL) return;
+    const spec = this.spectateId
+      ? this.remotes.get(this.spectateId) : undefined;
+    const focus = spec?.activeGroup
+      ? spec.activeGroup.position
+      : this.droneMode
+        ? this.dronePos
+        : this.tmpV2.set(
+          this.playerSpot().x, 0, this.playerSpot().z);
+    const fx = Math.round(focus.x);
+    const fz = Math.round(focus.z);
+    if (Math.abs(fx - this.shadowFocus.x) < 1 &&
+        Math.abs(fz - this.shadowFocus.z) < 1) return;
+    this.shadowFocus.set(fx, 0, fz);
+    key.position.set(fx - 38, 34, fz - 16);
+    key.target.position.set(fx, 0, fz);
+    key.target.updateMatrixWorld();
   }
 
   private loop = () => {
@@ -4697,17 +4973,13 @@ export class Game {
       const menuPerf = !this.running || this.paused;
       if (menuPerf !== this.perfMenu) {
         this.perfMenu = menuPerf;
-        // menu: cap internal res at 1x and stop re-rendering the
-        // shadow map every frame (refreshed below at 4Hz — plenty
-        // for a slowly turning preview). Gameplay restores both.
-        const ladder = [1.5, 1.25, 1, 0.85, 0.7];
-        this.renderer.setPixelRatio(menuPerf
-          ? Math.min(window.devicePixelRatio, 1)
-          : Math.min(window.devicePixelRatio,
-              ladder[this.qualityStep] ?? 1));
+        // menu: lower buffer ceiling, no GTAO, and stop
+        // re-rendering the shadow map every frame (refreshed
+        // below at 4Hz — plenty for a slowly turning preview).
+        // Gameplay restores the full ladder step.
         this.renderer.shadowMap.autoUpdate = !menuPerf;
         this.renderer.shadowMap.needsUpdate = true;
-        this.resize();
+        this.applyQuality();
       }
       if (menuPerf) {
         // one update per frame is plenty for the preview; no
@@ -4730,9 +5002,12 @@ export class Game {
       // preview a 15fps slideshow); software GL keeps the throttle
       // so audit VMs / ancient laptops stay responsive
       this.uprightBeerCans();
+      this.followShadow();
       if (now - this.lastRenderT >= (this.softwareGL && menuPerf ? 66 : 0)) {
         this.lastRenderT = now;
-        this.renderer.render(this.scene, this.camera);
+        this.renderer.info.reset();
+        if (this.pipeline) this.pipeline.render(now / 1000);
+        else this.renderer.render(this.scene, this.camera);
         this.lastDrawCalls = this.renderer.info.render.calls;
         this.lastTris = this.renderer.info.render.triangles;
       }
@@ -4989,6 +5264,10 @@ export class Game {
       if (this.droneMode) {
         this.updateDrone(dt);
         this.updatePlayerVisuals(dt); // parked truck stays posed
+      } else if (this.spectateId) {
+        // spectating from the ground: truck/feet stay where they are
+        this.speed = 0;
+        this.updatePlayerVisuals(dt);
       } else if (this.gameMode === "hostler") {
         this.updateHostler(dt);
         this.speed = this.hostler.speed;
@@ -5000,7 +5279,8 @@ export class Game {
       } else {
         this.updatePlayer(dt);
       }
-      if (this.gameMode !== "hostler" && !this.rcMode) {
+      if (this.gameMode !== "hostler" && !this.rcMode &&
+          !this.spectateId) {
         this.updateFreight(dt);
         this.updateAction(dt);
         this.updateCustomer(dt);
@@ -8026,6 +8306,7 @@ export class Game {
           : onFoot
             ? remote.walker.group
             : remote.rig.group;
+      remote.activeGroup = active;
       remote.rig.group.visible = remote.mode === "drive";
       remote.hostlerRig.group.visible = remote.mode === "hostler";
       remote.walker.group.visible = onFoot || flying;
@@ -8059,28 +8340,38 @@ export class Game {
       }
       remote.boardProp.visible = remote.mode === "foot-board";
       remote.barsProp.visible = remote.mode === "foot-bars";
-      // extrapolate up to 0.3s past the last sync, then ease in —
-      // teammates glide at their real speed between polls
+      // extrapolate past the last sync (capped), then ease in with
+      // frame-rate-independent smoothing — teammates glide at their
+      // real speed between updates at any refresh rate
       const age = Math.min(
-        (performance.now() - remote.lastSyncAt) / 1000, 0.3);
+        (performance.now() - remote.lastSyncAt) / 1000, 0.35);
       const px2 = remote.target.x + remote.vel.x * age;
       const pz2 = remote.target.z + remote.vel.z * age;
-      const predicted = new THREE.Vector3(
+      const predicted = this.tmpV1.set(
         px2,
         flying
           ? Math.max(0.55, remote.target.y + remote.vel.y * age)
           : groundY(px2, pz2),
         pz2);
-      active.position.lerp(predicted, Math.min(1, dt * (flying ? 14 : 10)));
+      const posK = 1 - Math.exp(-dt * (flying ? 16 : 11));
+      active.position.lerp(predicted, posK);
       let diff = (remote.heading + remote.headingVel * age) -
         active.rotation.y;
       while (diff > Math.PI) diff -= Math.PI * 2;
       while (diff < -Math.PI) diff += Math.PI * 2;
-      const newYaw = active.rotation.y + diff * Math.min(1, dt * 10);
+      const newYaw = active.rotation.y +
+        diff * (1 - Math.exp(-dt * 11));
       if (flying && remote.hasQuat) {
-        // full attitude: their loops/rolls/inverted flight as-is
+        // full attitude with prediction: extrapolate the last
+        // attitude delta by the sync age so loops/rolls don't
+        // trail a beat behind the pilot's hands
+        const ahead = remote.lastSyncDt > 0.03
+          ? 1 + Math.min(age, 0.25) / remote.lastSyncDt
+          : 1;
+        this.tmpQ1.copy(remote.prevQuat)
+          .slerp(remote.targetQuat, Math.min(ahead, 2.2));
         active.quaternion.slerp(
-          remote.targetQuat, Math.min(1, dt * 14));
+          this.tmpQ1, 1 - Math.exp(-dt * 18));
       } else if (flying) {
         // bank + nose into travel exactly like the local aircraft:
         // tilt = forward pitch amount, sideShift = roll
@@ -8098,9 +8389,8 @@ export class Game {
         // RC = pilot line along the south wall, shift = beside
         // their parked lift. Head tracks their aircraft.
         const stand = this.rcMode
-          ? new THREE.Vector3(
-              -28 + (remoteIdx % 8) * 8, 0, 22.6)
-          : new THREE.Vector3(
+          ? this.tmpV2.set(-28 + (remoteIdx % 8) * 8, 0, 22.6)
+          : this.tmpV2.set(
               remote.rig.group.position.x + 2.1,
               groundY(remote.rig.group.position.x + 2.1,
                 remote.rig.group.position.z),
@@ -8123,10 +8413,39 @@ export class Game {
         );
         remote.palletProp.rotation.y = h;
       }
-      if (remote.emoteSprite.visible) {
-        remote.emoteSprite.position.set(
-          active.position.x, active.position.y + 3.3, active.position.z,
-        );
+      // overhead indicator: name + mode + distance, scaled with
+      // distance so it reads across the yard, faded up close so it
+      // never blocks your cockpit, hidden on who you're spectating
+      {
+        const anchorY = active.position.y +
+          (flying ? 1.05 : remote.mode === "hostler" ? 4.35
+            : onFoot ? 2.2 : 2.95);
+        const m = remote.marker;
+        const dist = this.camera.position.distanceTo(active.position);
+        m.sprite.visible = this.running &&
+          this.spectateId !== remote.id;
+        if (m.sprite.visible) {
+          m.sprite.position.set(
+            active.position.x, anchorY, active.position.z);
+          const w = THREE.MathUtils.clamp(dist * 0.16, 1.5, 9);
+          m.sprite.scale.set(w, w * (176 / 512), 1);
+          (m.sprite.material as THREE.SpriteMaterial).opacity =
+            THREE.MathUtils.clamp((dist - 2.5) / 4, 0.18, 1);
+          const modeLabel = flying
+            ? remote.mode === "drone" ? "🛸 DRONE"
+              : remote.mode === "plane" ? "✈ PLANE"
+              : remote.mode === "bubble" ? "🫧 BUBBLE"
+              : remote.mode === "huey" ? "🚁 UH-1Y" : "🚁 LITTLE BIRD"
+            : remote.mode === "hostler" ? "🚛 HOSTLER"
+            : onFoot ? "🚶 ON FOOT" : "🚜 LIFT";
+          m.set(remote.name, dist, modeLabel,
+            flying ? "#ffb35c" : "#7fd0ff");
+        }
+        if (remote.emoteSprite.visible) {
+          remote.emoteSprite.position.set(
+            active.position.x, anchorY + 1.15, active.position.z,
+          );
+        }
       }
       if (remote.lift === FANCY_LIFT && remote.trim) {
         const spd = Math.hypot(remote.vel.x, remote.vel.z);
@@ -8619,10 +8938,38 @@ export class Game {
       }
       return;
     }
+    if (this.spectateId) {
+      const r = this.remotes.get(this.spectateId);
+      if (r?.activeGroup) {
+        if (Math.abs(this.camera.fov - 56) > 0.1) {
+          this.camera.fov += (56 - this.camera.fov) *
+            Math.min(1, dt * 7);
+          this.camera.updateProjectionMatrix();
+        }
+        const target = r.activeGroup.position;
+        // chase behind their heading (full attitude for flyers),
+        // drag-orbit offsets on top, eased so sync steps never jerk
+        this.tmpV1.set(0, 0, -1)
+          .applyQuaternion(r.activeGroup.quaternion);
+        const yaw = Math.atan2(-this.tmpV1.x, -this.tmpV1.z) +
+          this.camYaw;
+        const dist = this.spectateDist;
+        const desired = this.tmpV2.set(
+          target.x + Math.sin(yaw) * dist * Math.cos(this.camPitch),
+          target.y + 0.6 + Math.sin(this.camPitch) * dist,
+          target.z + Math.cos(yaw) * dist * Math.cos(this.camPitch));
+        if (desired.y < 0.5) desired.y = 0.5;
+        const gap = this.camera.position.distanceTo(desired);
+        const k = gap > 45 ? 1 : 1 - Math.exp(-dt * 5.5);
+        this.camera.position.lerp(desired, k);
+        this.camera.lookAt(target.x, target.y + 0.25, target.z);
+        return;
+      }
+    }
     if (this.droneMode) {
       // wider lens in the seat so panel/frame/limbs read
       const wantFov = this.droneFpv &&
-        isHeliKind(this.hotas.aircraft) ? 84 : 56;
+        isHeliKind(this.hotas.aircraft) ? 78 : 56;
       if (Math.abs(this.camera.fov - wantFov) > 0.1) {
         this.camera.fov += (wantFov - this.camera.fov) *
           Math.min(1, dt * 7);
@@ -8641,14 +8988,14 @@ export class Game {
           (0.6 + this.heliCollective * 0.5) *
           heliParams(this.hotas.aircraft).shake;
         const [ex, ey, ez] = AIRCRAFT_INFO[this.hotas.aircraft].eye;
-        const eye = new THREE.Vector3(
+        const eye = this.tmpV1.set(
           ex + Math.sin(this.elapsed * 29) * shake,
           ey + Math.sin(this.elapsed * 34) * shake,
           ez).applyQuaternion(this.droneQuat);
         this.camera.position.copy(this.dronePos).add(eye);
         this.camera.quaternion.copy(this.droneQuat).multiply(
-          new THREE.Quaternion().setFromEuler(new THREE.Euler(
-            -0.04 + this.headPitch, this.headYaw, 0, "YXZ")));
+          this.tmpQ1.setFromEuler(new THREE.Euler(
+            -0.05 + this.headPitch, this.headYaw, 0, "YXZ")));
       } else if (this.droneFpv && this.hotas.aircraft === "plane") {
         // nose cam on the tiny plane: prop arc + horizon
         const nose = new THREE.Vector3(0, 0.09, -0.3)
@@ -10744,6 +11091,15 @@ export class Game {
   }
 
   private updateDrone(dt: number) {
+    if (this.spectateId) {
+      // watching a teammate: your aircraft holds position (rotor
+      // still turning, pose still live), inputs wait for your return
+      this.droneVel.multiplyScalar(Math.exp(-dt * 2.5));
+      this.poseAircraft(dt, true);
+      this.poseLocalPilot();
+      this.speed = 0;
+      return;
+    }
     const heli = isHeliKind(this.hotas.aircraft);
     const plane = this.hotas.aircraft === "plane";
     const pad = this.readHotas();
@@ -11645,8 +12001,12 @@ export class Game {
             up.y)
         : 0;
       // your torso/head would block the lens in the seat; limbs,
-      // panel and frame stay — that's the sitting-in-it feel
-      rig.pilotBody.visible = !(flying && this.droneFpv);
+      // panel and frame stay — that's the sitting-in-it feel.
+      // The canopy glass hides too: looking through a double-layer
+      // bubble hazes everything (David: can't see out the windows)
+      const inSeat = flying && this.droneFpv && !this.spectateId;
+      rig.pilotBody.visible = !inSeat;
+      for (const g of rig.glassParts) g.visible = !inSeat;
     }
     if (this.hotas.aircraft === "plane" && this.planeRig) {
       const rig = this.planeRig;
@@ -13375,8 +13735,11 @@ export class Game {
   }
   private updateAiHostler(dt: number) {
     if (!this.aiHostlerOn) return;
-    // AI David works the north apron loop in the semi so the yard feels
-    // alive; a human hostler takes over the role (AI drops out).
+    // AI David works the north apron loop in the semi so the yard
+    // feels alive; a human hostler takes over (AI drops out).
+    // He YIELDS (David): stops short for you and for road drivers,
+    // steers around only while rolling, and slows into turns so
+    // the waypoint pursuit can't orbit/spin in circles.
     const a = this.aiHostlerState;
     a.t += dt;
     const waypoints: Array<[number, number]> = [
@@ -13387,12 +13750,46 @@ export class Game {
     const dx = wp[0] - a.x;
     const dz = wp[1] - a.z;
     const dist = Math.hypot(dx, dz);
-    if (dist < 4.2) {
+    if (dist < Math.max(4.2, a.speed * 1.7)) {
       a.leg += 1;
       a.pauseT = rr(1.2, 3.4);
       a.jx = rr(-5, 5); // never the same loop twice
       a.jz = rr(-2.5, 2.5);
     }
+    // yield check: player + active road drivers in his path
+    const fx = -Math.sin(a.heading);
+    const fz = -Math.cos(a.heading);
+    const rx = Math.cos(a.heading);
+    const rz = -Math.sin(a.heading);
+    let cap = 3.2;
+    let steerBias = 0;
+    const spot = this.playerSpot();
+    const hazards: Array<{ x: number; z: number; player?: boolean }> = [
+      { x: spot.x, z: spot.z, player: true },
+    ];
+    if (this.gameMode === "hostler" && this.hostler.coupled) {
+      const hv = this.hostler.coupled;
+      for (const off of [-5.5, 0, 5.5]) {
+        hazards.push({
+          x: hv.x - Math.sin(hv.heading) * off,
+          z: hv.z - Math.cos(hv.heading) * off, player: true,
+        });
+      }
+    }
+    for (const tr of this.traffic) {
+      if (tr.active) hazards.push({ x: tr.x, z: tr.z });
+    }
+    for (const hz of hazards) {
+      const ox = hz.x - a.x;
+      const oz = hz.z - a.z;
+      const ahead = ox * fx + oz * fz;
+      const lat = ox * rx + oz * rz;
+      const range = hz.player ? 17 : 15;
+      if (ahead < 0.5 || ahead > range || Math.abs(lat) > 4.4) continue;
+      steerBias += Math.sign(lat || 1) * ((range - ahead) / range) * 0.45;
+      cap = Math.min(cap, ahead < 11 ? 0 : ahead < 14 ? 1 : 2);
+    }
+    if (Math.hypot(spot.x - a.x, spot.z - a.z) < 6.5) cap = 0;
     if (a.pauseT > 0) {
       a.pauseT -= dt;
       a.speed = Math.max(0, a.speed - dt * 2.4);
@@ -13401,11 +13798,18 @@ export class Game {
       let dh = targetHeading - a.heading;
       while (dh > Math.PI) dh -= Math.PI * 2;
       while (dh < -Math.PI) dh += Math.PI * 2;
+      let cruise = cap * THREE.MathUtils.clamp(
+        1 - Math.abs(dh) / 1.3, 0.3, 1);
+      cruise = Math.min(cruise, Math.max(0.9, dist * 0.45));
+      if (cap === 0) cruise = 0;
+      a.speed += THREE.MathUtils.clamp(
+        cruise - a.speed, -dt * 2.6, dt * 1.1);
+      if (a.speed < 0.02 && cruise === 0) a.speed = 0;
+      // steer only while rolling — never rotate in place
+      const rollK = THREE.MathUtils.clamp(
+        Math.max(a.speed, cruise > 0 ? 0.5 : 0) / 2.2, 0, 1);
       a.heading += THREE.MathUtils.clamp(
-        dh * Math.min(1, dt * 1.1), -dt * 0.4, dt * 0.4);
-      const cruise = 3.2 * THREE.MathUtils.clamp(
-        1 - Math.abs(dh) * 0.5, 0.35, 1);
-      a.speed += THREE.MathUtils.clamp(cruise - a.speed, -dt * 1.8, dt * 1.1);
+        dh + steerBias, -1, 1) * 0.42 * rollK * dt;
     }
     a.x += -Math.sin(a.heading) * a.speed * dt;
     a.z += -Math.cos(a.heading) * a.speed * dt;
@@ -13597,6 +14001,7 @@ export class Game {
         x: -52, z: 108, heading: 0, speed: 0, trailer: null,
         spotIdx: 5, pauseT: 0, honkCd: 0, reverse: false,
         backDist: 0, mirrorT: 0,
+        stuckT: 0, stuckX: 0, stuckZ: 0, phaseT: 0,
       });
     }
   }
@@ -13662,19 +14067,25 @@ export class Game {
   private trafficDrive(
     tr: (typeof this.traffic)[number], dt: number,
     tx: number, tz: number, maxSpeed: number,
+    arriveR = 2.6,
   ): boolean {
     const dx = tx - tr.x;
     const dz = tz - tr.z;
     const dist = Math.hypot(dx, dz);
-    if (dist < 2.2) return true;
+    if (dist < arriveR) return true;
     const targetHeading = Math.atan2(-dx, -dz);
     let dh = targetHeading - tr.heading;
     while (dh > Math.PI) dh -= Math.PI * 2;
     while (dh < -Math.PI) dh += Math.PI * 2;
-    tr.heading += THREE.MathUtils.clamp(dh, -dt * 0.5, dt * 0.5);
-    // avoidance (David): road drivers watch for trailers AND you —
-    // slow, steer around, stop + honk rather than drive through
+    // avoidance + yield (David: they get in your way — they should
+    // yield for you and avoid you): the player gets a wide bubble
+    // and a full stop; static vans get steered around at a creep.
+    // Steering only happens while rolling — a stopped truck must
+    // never rotate in place like a turret (the spinning-in-circles
+    // bug: avoidance + pursuit both turned the heading at 0 speed).
     let cap = maxSpeed;
+    let steerBias = 0;
+    let yielding = false;
     {
       const fx = -Math.sin(tr.heading);
       const fz = -Math.cos(tr.heading);
@@ -13695,47 +14106,75 @@ export class Game {
           obstacles.push({ x: other.x, z: other.z });
         }
       }
-      if (this.gameMode === "hostler") {
-        obstacles.push({ x: this.hostler.x, z: this.hostler.z, player: true });
+      // the AI hostler yields too
+      if (this.aiHostlerOn) {
+        obstacles.push({
+          x: this.aiHostlerState.x, z: this.aiHostlerState.z,
+        });
+      }
+      const spot = this.playerSpot();
+      obstacles.push({ x: spot.x, z: spot.z, player: true });
+      if (this.gameMode === "hostler" && this.hostler.coupled) {
         const hv = this.hostler.coupled;
-        if (hv) {
-          for (const off of [-5.5, 0, 5.5]) {
-            obstacles.push({
-              x: hv.x - Math.sin(hv.heading) * off,
-              z: hv.z - Math.cos(hv.heading) * off, player: true,
-            });
-          }
+        for (const off of [-5.5, 0, 5.5]) {
+          obstacles.push({
+            x: hv.x - Math.sin(hv.heading) * off,
+            z: hv.z - Math.cos(hv.heading) * off, player: true,
+          });
         }
-      } else if (this.mode === "foot") {
-        obstacles.push({ x: this.footPos.x, z: this.footPos.z, player: true });
-      } else {
-        obstacles.push({ x: this.pos.x, z: this.pos.z, player: true });
       }
       for (const o of obstacles) {
         const ox = o.x - tr.x;
         const oz = o.z - tr.z;
         const ahead = ox * fx + oz * fz;
         const lat = ox * rx + oz * rz;
-        if (ahead < 1.5 || ahead > 17 || Math.abs(lat) > 3.6) continue;
-        // steer around it (heading+ turns left, away from a
-        // right-side obstacle) and scrub speed as it closes
-        const urgency = (17 - ahead) / 17;
-        tr.heading += Math.sign(lat || 1) * urgency * dt * 0.55;
-        cap = Math.min(cap, ahead < 7.5 ? 0 : ahead < 11 ? 1.1 : 2.4);
-        if (o.player && ahead < 12) {
-          tr.honkCd -= dt;
-          if (tr.honkCd <= 0) {
-            tr.honkCd = 4;
-            this.audio.airHorn();
-            this.showToast(
-              "Road driver on the air horn — you're in his lane",
-              false);
+        const range = o.player ? 16 : 15;
+        if (ahead < 0.5 || ahead > range ||
+            Math.abs(lat) > (o.player ? 4.6 : 3.6)) continue;
+        const urgency = (range - ahead) / range;
+        steerBias += Math.sign(lat || 1) * urgency * 0.5;
+        if (o.player) {
+          // full yield: stop well short, wait for you to clear
+          cap = Math.min(cap,
+            ahead < 11 ? 0 : ahead < 13.5 ? 0.9 : 2);
+          if (ahead < 11) yielding = true;
+          if (ahead < 12) {
+            tr.honkCd -= dt;
+            if (tr.honkCd <= 0) {
+              tr.honkCd = 5;
+              this.audio.airHorn();
+              this.showToast(
+                "Road driver yielding — he's waiting on you", false);
+            }
           }
+        } else {
+          cap = Math.min(cap,
+            ahead < 4 ? 0 : ahead < 8 ? 0.9 : 2.2);
         }
       }
+      // player anywhere close (side/behind): just stop and wait
+      const pd = Math.hypot(spot.x - tr.x, spot.z - tr.z);
+      if (pd < 6) {
+        cap = 0;
+        yielding = true;
+      }
     }
-    const want = Math.min(cap, Math.max(1.1, dist * 0.55));
-    tr.speed += THREE.MathUtils.clamp(want - tr.speed, -dt * 3, dt * 1.6);
+    // speed: slow for the target, slow for big heading error, and
+    // never faster than the turn radius can actually make the
+    // corner (pure pursuit at speed orbits the waypoint forever)
+    let want = Math.min(cap, Math.max(0.9, dist * 0.5));
+    want *= THREE.MathUtils.clamp(1 - Math.abs(dh) / 1.4, 0.3, 1);
+    if (yielding) want = 0;
+    tr.speed += THREE.MathUtils.clamp(
+      want - tr.speed, -dt * 3.2, dt * 1.5);
+    if (tr.speed < 0.02 && want === 0) tr.speed = 0;
+    // steer only while rolling (plus a whisper to get rolling
+    // toward the target when starting from a stop, unblocked)
+    const rollK = THREE.MathUtils.clamp(
+      Math.max(tr.speed, want > 0 ? 0.55 : 0) / 2.4, 0, 1);
+    const steer = THREE.MathUtils.clamp(
+      dh + steerBias, -1, 1) * 0.5 * rollK;
+    tr.heading += steer * dt;
     tr.x += -Math.sin(tr.heading) * tr.speed * dt;
     tr.z += -Math.cos(tr.heading) * tr.speed * dt;
     return false;
@@ -13795,7 +14234,8 @@ export class Game {
     const rearZ = tr.trailer && tr.trailer.coupled
       ? tr.trailer.z - Math.cos(tr.trailer.heading) * VAN.halfLen
       : tr.z - Math.cos(tr.heading) * 4;
-    if (Math.hypot(px - rearX, pz - rearZ) < 6.5) {
+    if (Math.hypot(px - rearX, pz - rearZ) < 7 ||
+        Math.hypot(px - tr.x, pz - tr.z) < 5.5) {
       tr.speed = 0;
       tr.honkCd -= dt;
       if (tr.honkCd <= 0) {
@@ -13819,6 +14259,41 @@ export class Game {
     for (const tr of this.traffic) {
       if (!tr.active) continue;
       const spotX = SITE.northRowX[tr.spotIdx] ?? 35;
+      // stuck watchdog: if a driving phase makes no progress for
+      // 7s (blocked, orbiting, wedged), reset to the aisle setup
+      // and try again properly instead of spinning forever.
+      // Yielding to the player doesn't count as stuck.
+      {
+        const driving = !["goal", "hook", "drop", "idle"]
+          .includes(tr.phase);
+        const spot = this.playerSpot();
+        const playerNear =
+          Math.hypot(spot.x - tr.x, spot.z - tr.z) < 15;
+        if (driving && !playerNear) {
+          tr.stuckT += dt;
+          if (tr.stuckT > 7) {
+            const moved = Math.hypot(
+              tr.x - tr.stuckX, tr.z - tr.stuckZ);
+            tr.stuckT = 0;
+            tr.stuckX = tr.x;
+            tr.stuckZ = tr.z;
+            if (moved < 2.5) {
+              tr.phase = tr.phase.startsWith("exit") ||
+                  tr.phase === "gate" || tr.phase === "pullOut"
+                ? "exitEast" : "aisle";
+              tr.reverse = false;
+              tr.speed = 0;
+              this.showToast(
+                "Road driver reset his setup — coming around again",
+                false);
+            }
+          }
+        } else {
+          tr.stuckT = 0;
+          tr.stuckX = tr.x;
+          tr.stuckZ = tr.z;
+        }
+      }
       const t = tr.trailer;
       switch (tr.phase) {
         case "enter": // gate -> south apron -> east end -> north aisle
@@ -13837,7 +14312,7 @@ export class Game {
           }
           break;
         case "align": { // swing square, nose south, in front of the spot
-          if (this.trafficDrive(tr, dt, spotX, -61, 2.6)) {
+          if (this.trafficDrive(tr, dt, spotX, -61, 2.4, 1.7)) {
             tr.phase = "goal";
             tr.pauseT = 1.7; // G.O.A.L. — get out and look
             tr.speed = 0;
@@ -13875,12 +14350,32 @@ export class Game {
           if (this.trafficMirrorPause(tr, dt)) break;
           tr.speed = -1.05;
           tr.backDist += 1.05 * dt;
-          tr.heading += THREE.MathUtils.clamp(
-            (spotX - tr.x) * 0.05, -dt * 0.12, dt * 0.12);
+          // steer the fifth wheel onto the kingpin line: backing
+          // north with nose south, heading past pi drifts the rig
+          // WEST — so the correction sign is negative (it was
+          // positive: every correction drove him further off line
+          // until he jackknifed/spun instead of hooking up)
+          const wantH = Math.PI - THREE.MathUtils.clamp(
+            (spotX - tr.x) * 0.07, -0.16, 0.16);
+          let dhU = wantH - tr.heading;
+          while (dhU > Math.PI) dhU -= Math.PI * 2;
+          while (dhU < -Math.PI) dhU += Math.PI * 2;
+          tr.heading += THREE.MathUtils.clamp(dhU, -dt * 0.16, dt * 0.16);
           tr.z += -Math.cos(tr.heading) * tr.speed * dt;
           tr.x += -Math.sin(tr.heading) * tr.speed * dt;
           const kp = t ? this.trailerKingpin(t) : { x: spotX, z: -73.1 };
           const fwZ = tr.z + Math.cos(tr.heading) * SEMI.fifthWheelZ;
+          const fwX = tr.x + Math.sin(tr.heading) * SEMI.fifthWheelZ;
+          if (fwZ <= kp.z + 0.6 && Math.abs(fwX - kp.x) > 0.85) {
+            // missed the kingpin line — pull up and set up again
+            // instead of forcing it / spinning under the van
+            tr.phase = "pullUp";
+            tr.reverse = false;
+            tr.speed = 0;
+            this.showToast(
+              "Road driver missed his line — pulling up to reset", false);
+            break;
+          }
           if (fwZ <= kp.z + 0.1) {
             tr.speed = 0;
             tr.phase = "hook";
@@ -13916,8 +14411,14 @@ export class Game {
           if (this.trafficMirrorPause(tr, dt)) break;
           tr.speed = -1.05;
           tr.backDist += 1.05 * dt;
+          if (t && Math.abs(t.x - spotX) > 2.4) {
+            tr.phase = "pullUp"; // drifting off the spot — reset
+            tr.reverse = false;
+            break;
+          }
           // steer the trailer toward the spot centre, gently
-          const wantH = Math.PI + THREE.MathUtils.clamp(
+          // (negative sign, same backing geometry as backUnder)
+          const wantH = Math.PI - THREE.MathUtils.clamp(
             (spotX - (t?.x ?? spotX)) * 0.045, -0.17, 0.17);
           let dh2 = wantH - tr.heading;
           while (dh2 > Math.PI) dh2 -= Math.PI * 2;
@@ -14057,6 +14558,15 @@ export class Game {
       speedMph: Math.abs(this.speed) * 2.237,
       fancyLift: this.fancy,
       rcMode: this.rcMode,
+      spectate: this.spectateId
+        ? {
+            name: this.remotes.get(this.spectateId)?.name ?? "",
+            mode: this.remotes.get(this.spectateId)?.mode ?? "",
+          }
+        : null,
+      flyers: [...this.remotes.values()].filter((r) =>
+        ["drone", "heli", "bubble", "huey", "plane"].includes(r.mode),
+      ).length,
       drone: {
         active: this.droneMode,
         altFt: Math.round(this.dronePos.y * 3.281),

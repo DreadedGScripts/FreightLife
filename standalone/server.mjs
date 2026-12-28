@@ -116,7 +116,7 @@ const actions = {
     return {
       players: [...players.values()]
         .filter((p) => p.updatedAt >= since)
-        .map(({ updatedAt, ...p }) => p),
+        .map(({ updatedAt, ...p }) => ({ ...p, stamp: updatedAt })),
       teamLoads: shift.teamLoads,
       goal: shift.goal,
       scores: scores.slice(-8).reverse(),
@@ -131,7 +131,13 @@ const actions = {
       carryingKind: a.carryingKind ?? "",
       updatedAt: now(),
     });
-    return { id: a.clientId };
+    const since = now() - 20000;
+    return {
+      id: a.clientId,
+      players: [...players.values()]
+        .filter((p) => p.id !== a.clientId && p.updatedAt >= since)
+        .map(({ updatedAt, ...p }) => ({ ...p, stamp: updatedAt })),
+    };
   },
   completeLoad() {
     shift.teamLoads += 1;
@@ -282,7 +288,7 @@ const actions = {
       serverNowMs: now(),
       players: [...room.players.values()].map(
         ({ updatedAt, secret, ...p }) => ({
-          ...p, active: now() - updatedAt < 15000,
+          ...p, active: now() - updatedAt < 15000, stamp: updatedAt,
         })),
       pallets: [...room.pallets.values()].map(
         ({ updatedAt, ...p }) => p),
@@ -337,6 +343,45 @@ const actions = {
       });
     }
     return { ok: true };
+  },
+  // Fast lane (mirrors server/src/actions.ts syncRoomFast): publish
+  // my transform + return everyone's in one round trip.
+  syncRoomFast(a) {
+    const room = roomOrNull(a.code);
+    if (!room) {
+      return {
+        found: false, state: "", mode: "shift", hostId: "",
+        teamLoads: 0, serverNowMs: now(), players: [], world: [],
+      };
+    }
+    if (verifyPlayer(room, a)) {
+      const p = room.players.get(a.clientId);
+      if (p) {
+        const { code, clientId, token, adminToken, lift, wantWorld,
+          ...rest } = a;
+        if (rest.worldState === undefined) delete rest.worldState;
+        Object.assign(p, rest, { updatedAt: now() });
+      }
+    }
+    const all = [...room.players.values()];
+    return {
+      found: true, state: room.state, mode: room.mode ?? "shift",
+      hostId: room.hostId, teamLoads: room.teamLoads,
+      serverNowMs: now(),
+      players: all.map((p) => ({
+        playerId: p.playerId, name: p.name, character: p.character,
+        role: p.role, vest: p.vest, lift: p.lift ?? 0,
+        x: p.x, z: p.z, heading: p.heading, forkH: p.forkH,
+        tilt: p.tilt, sideShift: p.sideShift ?? 0, mode: p.mode,
+        carrying: p.carrying, carryingH: p.carryingH ?? 0,
+        emote: p.emote, emoteAt: p.emoteAt,
+        active: now() - p.updatedAt < 15000, stamp: p.updatedAt,
+      })),
+      world: a.wantWorld
+        ? all.filter((p) => p.worldState)
+          .map((p) => ({ playerId: p.playerId, worldState: p.worldState }))
+        : [],
+    };
   },
   claimPallet(a) {
     const room = roomOrNull(a.code);

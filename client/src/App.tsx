@@ -9,7 +9,7 @@ import {
   DEFAULT_BINDS, DEFAULT_CUSTOMIZATION, DEFAULT_HOTAS,
   FANCY_LIFT, LIFT_COLORS, RADIO_STATIONS, migrateHotas,
   type AircraftKind, type CustomVehicle, type Customization,
-  type HotasSettings, type HudState, type Keybinds,
+  type GraphicsMode, type HotasSettings, type HudState, type Keybinds,
 } from "./game/engine";
 
 const AIRCRAFT_BUTTONS: Array<{
@@ -28,6 +28,19 @@ const AIRCRAFT_BUTTONS: Array<{
 ];
 const isHeliAircraft = (a: AircraftKind) =>
   a === "heli" || a === "bubble" || a === "huey";
+
+const GRAPHICS_OPTIONS: Array<{
+  id: GraphicsMode; label: string; blurb: string;
+}> = [
+  { id: "auto", label: "Auto", blurb: "holds smooth frames" },
+  { id: "ultra", label: "Ultra", blurb: "GTAO + bloom, 1440p" },
+  { id: "high", label: "High", blurb: "GTAO + bloom, 1080p+" },
+  { id: "medium", label: "Medium", blurb: "bloom, 900p" },
+  { id: "low", label: "Low", blurb: "weak GPUs" },
+];
+const isGraphicsMode = (v: unknown): v is GraphicsMode =>
+  v === "auto" || v === "ultra" || v === "high" ||
+  v === "medium" || v === "low";
 
 const FIELDS = actionFields<typeof Actions>();
 import { BARK_CLIPS } from "./game/barks";
@@ -152,6 +165,7 @@ function ControlsList({ binds, compact, fancy }: {
       <ControlItem keys={["Q", "E"]} label="Aircraft yaw (pedals)" />
       <ControlItem keys={["R", "F"]} label="Aircraft climb / descend" />
       <ControlItem keys={["C"]} label="Camera — in a heli: cockpit seat ↔ chase (drag = look around)" />
+      <ControlItem keys={["Tab"]} label="Spectate a teammate (flyers first) — Tab again for next / back to you, drag orbits, wheel zooms" />
       <ControlItem keys={["←", "→", "↑", "↓"]} label="Arrows: camera orbit / height" />
       <ControlItem keys={["V"]} label="Reset camera" />
       <ControlItem keys={["B"]} label="Seatbelt" />
@@ -856,6 +870,12 @@ export function App() {
       return w === "rain" || w === "snow" ? w : "clear";
     } catch { return "clear"; }
   });
+  const [graphics, setGraphics] = useState<GraphicsMode>(() => {
+    try {
+      const g = localStorage.getItem("forklift-graphics");
+      return isGraphicsMode(g) ? g : "auto";
+    } catch { return "auto"; }
+  });
   const [localTeam, setLocalTeam] = useState(0);
   // co-op room lobby
   const [character, setCharacter] = useState(() => {
@@ -1088,7 +1108,7 @@ export function App() {
     hotas: hotasRef.current,
     customization: customizationRef.current,
     binds, name, character, vest, lift, role,
-    goalSel, minsSel, coopMode, weather,
+    goalSel, minsSel, coopMode, weather, graphics,
     osha, autoFp, ghostLift, forkHl, reverseLook,
     voiceOn, voiceVol, radioStation, radioVol,
     musicMuted,
@@ -1172,6 +1192,10 @@ export function App() {
       ? p.weather : "clear";
     setWeather(w);
     game?.setWeather(w);
+    const gfx = isGraphicsMode(p.graphics) ? p.graphics : "auto";
+    setGraphics(gfx);
+    try { localStorage.setItem("forklift-graphics", gfx); } catch { /* noop */ }
+    game?.setGraphicsMode(gfx);
     const toggles: Array<[
       string, (v: boolean) => void, string,
       ((v: boolean) => void) | undefined,
@@ -1271,8 +1295,8 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     hotas, binds, name, character, vest, lift, role, goalSel,
-    minsSel, coopMode, weather, osha, autoFp, ghostLift, forkHl,
-    reverseLook, voiceOn, voiceVol, radioStation, radioVol,
+    minsSel, coopMode, weather, graphics, osha, autoFp, ghostLift,
+    forkHl, reverseLook, voiceOn, voiceVol, radioStation, radioVol,
     musicMuted,
   ]);
   const activityRef = useRef<LogActivity>("menu");
@@ -1436,20 +1460,13 @@ export function App() {
     onSettled: invalidate,
     onError: () => {},
   });
-  const syncPlayer = useMutation({
-    mutationFn: (args: {
-      clientId: string; name: string; x: number; z: number;
-      heading: number; forkH: number; carrying: boolean; loads: number;
-      mode: string; tilt: number; sideShift: number;
-      carryingKind: string;
-    }) => api.syncPlayer(args),
-    onError: () => {},
-  });
   const room = useQuery({
     queryKey: ["room", roomCode],
     queryFn: () => api.getRoom({ code: roomCode }),
     enabled: roomCode.length >= 4,
-    refetchInterval: 220, // ~4.5x/sec room state; engine extrapolates between polls
+    // room state (pallets/doors/events/lobby) at 2Hz — player
+    // transforms ride the fast lane below, not this poll
+    refetchInterval: 500,
   });
   const roomName = () =>
     (nameRef.current || characterRef.current).slice(0, 24);
@@ -1699,6 +1716,8 @@ export function App() {
       game.setOsha(localStorage.getItem("forklift-osha") !== "off");
       const w = localStorage.getItem("forklift-weather");
       game.setWeather(w === "rain" || w === "snow" ? w : "clear");
+      const gfx = localStorage.getItem("forklift-graphics");
+      game.setGraphicsMode(isGraphicsMode(gfx) ? gfx : "auto");
     } catch {
       game.setAutoFirstPerson(true); game.setGhostLift(true);
       game.setReverseLook(true);
@@ -1724,7 +1743,7 @@ export function App() {
     if (roomCode) return;
     const players = (shift.data?.players ?? []).filter((p) => !myIds.has(p.id));
     gameRef.current?.setRemotePlayers(players.map((p, i) => ({
-      ...p, door: [43, 47, 41, 49][i] ?? 0,
+      ...p, door: [43, 47, 41, 49][i] ?? 0, stamp: p.stamp,
     })));
   }, [shift.data, myIds, roomCode]);
 
@@ -1751,7 +1770,7 @@ export function App() {
         carryingH: p.carryingH, character: p.character,
         vest: p.vest, lift: p.lift, mode: p.mode,
         emote: Date.now() - p.emoteAt < 6000 ? p.emote : "",
-        door: 0,
+        door: 0, stamp: p.stamp,
       })));
       game.setAiCount(0);
       game.setAiHostler(false);
@@ -1804,6 +1823,7 @@ export function App() {
       door: p.role === "hostler" ? 0
         : [41, 43, 45, 47, 49][dockCrewAll.findIndex(
             (q) => q.playerId === p.playerId)] ?? 0,
+      stamp: p.stamp,
     })));
     // AI dockhands drop out as humans join; AI David only with no human hostler
     game.setAiCount(Math.max(0, 2 - others.length));
@@ -1910,49 +1930,154 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [room.data, roomCode, myPlayerId]);
 
-  // room presence + position sync (~1.5x/sec polling sync)
+  // Fast lane (David: lag between players): one self-clocked
+  // round trip publishes my transform AND returns everyone
+  // else's, ~11x/sec with no request pile-up on a slow link.
+  // The heavy authority worldState rides every 8th tick; the
+  // 2Hz room poll still owns pallets/doors/events/lobby.
   useEffect(() => {
     if (!roomCode) return;
-    const id = window.setInterval(() => {
+    let stopped = false;
+    let timer = 0;
+    let tick = 0;
+    const loop = async () => {
+      if (stopped) return;
+      const t0 = performance.now();
       const game = gameRef.current;
-      if (!game) return;
-      const st = game.syncState();
-      const emote = Date.now() - emoteRef.current.at < 6000
-        ? emoteRef.current.text : "";
-      void api.syncRoomPlayer({
-        code: roomCode, clientId: clientIdRef.current,
-        x: st.x, z: st.z, heading: st.heading, forkH: st.forkH,
-        tilt: st.tilt, mode: st.mode, carrying: st.carryingKind,
-        emote, emoteAt: emoteRef.current.at,
-        loads: st.loads, flips: st.flips, decks: st.decks,
-        straps: st.straps, scans: st.scans,
-        hostlerMoves: st.hostlerMoves, brendonHits: st.brendonHits,
-        safety: st.safety, worldState: st.worldState,
-        sideShift: st.sideShift, carryingH: st.carryingH,
-      }).catch(() => {});
-    }, 180); // ~5.5 position updates/sec + client-side extrapolation
-    return () => window.clearInterval(id);
+      let delay = 90;
+      if (game) {
+        tick++;
+        const worldTick = tick % 8 === 1;
+        const st = game.syncState();
+        const emote = Date.now() - emoteRef.current.at < 6000
+          ? emoteRef.current.text : "";
+        const payload = {
+          code: roomCode, clientId: clientIdRef.current,
+          x: st.x, z: st.z, heading: st.heading, forkH: st.forkH,
+          tilt: st.tilt, mode: st.mode, carrying: st.carryingKind,
+          emote, emoteAt: emoteRef.current.at,
+          loads: st.loads, flips: st.flips, decks: st.decks,
+          straps: st.straps, scans: st.scans,
+          hostlerMoves: st.hostlerMoves, brendonHits: st.brendonHits,
+          safety: st.safety,
+          sideShift: st.sideShift, carryingH: st.carryingH,
+        };
+        try {
+          const r = await api.syncRoomFast({
+            ...payload,
+            ...(worldTick
+              ? { worldState: st.worldState, wantWorld: true }
+              : {}),
+          });
+          if (!stopped && r.found) {
+            const me = myPlayerIdRef.current;
+            const others = r.players.filter(
+              (pl) => pl.playerId !== me && pl.active);
+            const dockCrewAll = r.players.filter(
+              (pl) => pl.role !== "hostler");
+            game.setRemotePlayers(others.map((pl) => ({
+              id: pl.playerId, name: pl.name, x: pl.x, z: pl.z,
+              heading: pl.heading, forkH: pl.forkH, tilt: pl.tilt,
+              sideShift: pl.sideShift,
+              carrying: pl.carrying !== "" &&
+                !pl.carrying.startsWith("q:"),
+              carryingKind: pl.carrying,
+              carryingH: pl.carryingH, character: pl.character,
+              vest: pl.vest, lift: pl.lift, mode: pl.mode,
+              emote: Date.now() - pl.emoteAt < 6000 ? pl.emote : "",
+              door: r.mode === "rc" || pl.role === "hostler" ? 0
+                : [41, 43, 45, 47, 49][dockCrewAll.findIndex(
+                    (q) => q.playerId === pl.playerId)] ?? 0,
+              stamp: pl.stamp,
+            })));
+            // authority world (NPCs/yard) on the slow tick
+            if (worldTick && r.world.length && r.mode !== "rc") {
+              const active = r.players.filter((pl) => pl.active);
+              const hostRow = active.find(
+                (pl) => pl.playerId === r.hostId);
+              const authorityRow = hostRow && hostRow.role !== "hostler"
+                ? hostRow
+                : active.find((pl) => pl.role !== "hostler") ?? hostRow;
+              const hostlerRow = active.find(
+                (pl) => pl.role === "hostler");
+              const humanHostler = !!hostlerRow;
+              for (const w of r.world) {
+                if (w.playerId === me) continue;
+                if (authorityRow && w.playerId === authorityRow.playerId) {
+                  game.applyWorldState(w.worldState, {
+                    npcs: true, yard: !humanHostler,
+                    traffic: !humanHostler,
+                  });
+                } else if (hostlerRow &&
+                    w.playerId === hostlerRow.playerId) {
+                  game.applyWorldState(w.worldState, {
+                    npcs: false, yard: true, traffic: true,
+                  });
+                }
+              }
+            }
+          }
+        } catch {
+          // older server without the fast lane: publish the old way
+          delay = 300;
+          void api.syncRoomPlayer({
+            ...payload, worldState: st.worldState,
+          }).catch(() => {});
+        }
+      }
+      if (!stopped) {
+        timer = window.setTimeout(
+          () => void loop(),
+          Math.max(0, delay - (performance.now() - t0)));
+      }
+    };
+    void loop();
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
   }, [roomCode]);
 
-  // publish my position while on shift
+  // publish my position while on shift (legacy shared dock):
+  // syncPlayer returns everyone else in the same round trip
   const running = hud?.running ?? false;
   useEffect(() => {
-    if (!running || roomCode) return; // room sync already publishes us
-    const id = window.setInterval(() => {
+    if (!running || roomCode) return; // room fast lane publishes us
+    let stopped = false;
+    let timer = 0;
+    const loop = async () => {
+      if (stopped) return;
+      const t0 = performance.now();
       const game = gameRef.current;
-      if (!game) return;
-      const s = game.syncState();
-      syncPlayer.mutate({
-        clientId: clientIdRef.current,
-        name: nameRef.current.slice(0, 24),
-        x: s.x, z: s.z, heading: s.heading,
-        forkH: s.forkH, carrying: s.carrying, loads: s.loads,
-        mode: s.mode, tilt: s.tilt, sideShift: s.sideShift,
-        carryingKind: s.carryingKind,
-      });
-    }, 300);
-    return () => window.clearInterval(id);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+      if (game) {
+        const st = game.syncState();
+        try {
+          const r = await api.syncPlayer({
+            clientId: clientIdRef.current,
+            name: nameRef.current.slice(0, 24),
+            x: st.x, z: st.z, heading: st.heading,
+            forkH: st.forkH, carrying: st.carrying, loads: st.loads,
+            mode: st.mode, tilt: st.tilt, sideShift: st.sideShift,
+            carryingKind: st.carryingKind,
+          });
+          if (!stopped) {
+            game.setRemotePlayers(r.players.map((pl, i) => ({
+              ...pl, door: [43, 47, 41, 49][i] ?? 0, stamp: pl.stamp,
+            })));
+          }
+        } catch { /* next tick retries */ }
+      }
+      if (!stopped) {
+        timer = window.setTimeout(
+          () => void loop(),
+          Math.max(0, 200 - (performance.now() - t0)));
+      }
+    };
+    void loop();
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
   }, [running, roomCode]);
 
   // team goal reached -> end shift (and close the room for everyone)
@@ -2103,6 +2228,12 @@ export function App() {
     setWeather(w);
     try { localStorage.setItem("forklift-weather", w); } catch { /* noop */ }
     gameRef.current?.setWeather(w);
+  };
+
+  const changeGraphics = (g: GraphicsMode) => {
+    setGraphics(g);
+    try { localStorage.setItem("forklift-graphics", g); } catch { /* noop */ }
+    gameRef.current?.setGraphicsMode(g);
   };
 
   const toggleMute = () => {
@@ -2375,6 +2506,26 @@ export function App() {
                         : weather === "rain" ? "🌧 RAIN" : "🌨 SNOW"}
                     </span>
                   </button>
+                  <button
+                    type="button"
+                    aria-label={`Graphics quality: ${graphics}. Tap to change`}
+                    onClick={() => {
+                      const idx = GRAPHICS_OPTIONS.findIndex(
+                        (o) => o.id === graphics);
+                      const next = GRAPHICS_OPTIONS[
+                        (idx + 1) % GRAPHICS_OPTIONS.length];
+                      if (next) changeGraphics(next.id);
+                    }}
+                    className="flex items-center justify-between bg-white/5 px-3 py-2 font-semibold"
+                  >
+                    <span>Graphics</span>
+                    <span className="text-amber-300">
+                      ✨ {graphics.toUpperCase()}
+                      {graphics === "auto" && hud
+                        ? ` · ${hud.perf.quality.toUpperCase()}`
+                        : ""}
+                    </span>
+                  </button>
                 </div>
               )}
               <button
@@ -2606,6 +2757,33 @@ export function App() {
           </div>
         )}
 
+        {/* spectating a teammate (Tab cycles, drag orbits) */}
+        {phase === "playing" && hud?.spectate && (
+          <div className="pointer-events-auto mx-2 mt-1.5 flex flex-wrap items-center gap-1.5 sm:mx-3">
+            <span className="plate-sm bg-[#0e7490]/90 px-2.5 py-1 text-[12px] font-extrabold text-white backdrop-blur-sm">
+              👁 SPECTATING {hud.spectate.name.toUpperCase()}
+              {hud.spectate.mode ? ` · ${hud.spectate.mode.toUpperCase()}` : ""}
+              {" — drag to orbit · wheel zooms"}
+            </span>
+            <button
+              type="button"
+              aria-label="Spectate next player"
+              onClick={() => gameRef.current?.cycleSpectate(1)}
+              className="plate-sm bg-black/75 px-2.5 py-1 text-[12px] font-extrabold text-cyan-300 backdrop-blur-sm"
+            >
+              NEXT [Tab]
+            </button>
+            <button
+              type="button"
+              aria-label="Stop spectating, back to your own view"
+              onClick={() => gameRef.current?.spectatePlayer(null)}
+              className="plate-sm bg-[#ff6200] px-2.5 py-1 text-[12px] font-extrabold text-white"
+            >
+              ✕ BACK TO ME
+            </button>
+          </div>
+        )}
+
         {/* panel toggles: small chips, one panel open at a time */}
         {phase === "playing" && (
           <div className="pointer-events-auto mx-2 mt-1.5 flex flex-wrap gap-1.5 sm:mx-3">
@@ -2629,6 +2807,16 @@ export function App() {
                 {label} {hudPanel === id ? "▾" : "▸"}
               </button>
             ))}
+            {(hud?.flyers ?? 0) > 0 && !hud?.spectate && (
+              <button
+                type="button"
+                aria-label="Spectate another flyer"
+                onClick={() => gameRef.current?.cycleSpectate(1)}
+                className="plate-sm bg-black/60 px-2 py-1 font-cond text-[11px] font-bold tracking-[0.12em] text-cyan-300 backdrop-blur-sm"
+              >
+                👁 SPECTATE [Tab]
+              </button>
+            )}
             {!hud?.drone.active && (
               <button
                 type="button"
@@ -2744,6 +2932,27 @@ export function App() {
                     {hud?.rcMode ? "In the air: " : "On the dock: "}
                     {presentNames.join(" · ")}
                   </div>
+                  {roomCode && room.data?.found && (
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {room.data.players
+                        .filter((pl) => pl.active &&
+                          pl.playerId !== myPlayerId)
+                        .map((pl) => (
+                          <button
+                            key={pl.playerId}
+                            type="button"
+                            aria-label={`Spectate ${pl.name}`}
+                            onClick={() =>
+                              gameRef.current?.spectatePlayer(pl.playerId)}
+                            className="plate-sm bg-black/70 px-2 py-1 text-[11px] font-extrabold text-cyan-300"
+                          >
+                            👁 {pl.name.toUpperCase()}
+                            {["drone", "heli", "bubble", "huey", "plane"]
+                              .includes(pl.mode) ? " ✈" : ""}
+                          </button>
+                        ))}
+                    </div>
+                  )}
                   {hud?.rcMode && roomCode && (
                     <div className="mt-0.5 text-[var(--dim)]">
                       Room code <b className="text-amber-300">{roomCode}</b> —
@@ -4247,6 +4456,39 @@ export function App() {
                       onToggle={() => flipSetting(reverseLook, setReverseLook, "forklift-reverse-look",
                         (v) => gameRef.current?.setReverseLook(v))}
                     />
+                    <div className="bg-white/5 px-3 py-2">
+                      <div className="text-[13px] font-bold text-white">
+                        ✨ Graphics quality
+                      </div>
+                      <div className="text-[11.5px] leading-snug text-[var(--dim)]">
+                        Modern render chain: contact occlusion (GTAO),
+                        bloom on lamps and beacons, filmic grade, up
+                        to a 1440p buffer. Auto sheds effects before
+                        resolution to hold smooth frames on your GPU.
+                        {hud ? ` Running: ${hud.perf.quality} · ${hud.perf.fps} fps.` : ""}
+                      </div>
+                      <div className="mt-2 flex gap-1.5" role="group" aria-label="Graphics quality">
+                        {GRAPHICS_OPTIONS.map((o) => (
+                          <button
+                            key={o.id}
+                            type="button"
+                            aria-pressed={graphics === o.id}
+                            aria-label={`Graphics: ${o.label} — ${o.blurb}`}
+                            onClick={() => changeGraphics(o.id)}
+                            className={`plate-sm flex-1 px-1 py-2 text-[12px] font-extrabold ${
+                              graphics === o.id
+                                ? "bg-[#ff6200] text-white"
+                                : "bg-white/10 text-white/70"
+                            }`}
+                          >
+                            {o.label}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="mt-1 text-[11px] text-[var(--dim)]">
+                        {GRAPHICS_OPTIONS.find((o) => o.id === graphics)?.blurb}
+                      </div>
+                    </div>
                     <div className="bg-white/5 px-3 py-2">
                       <div className="text-[13px] font-bold text-white">
                         🌆 Yard weather — dusk shift

@@ -6,7 +6,7 @@
 import * as THREE from "three";
 import {
   MAT, ball, box, buildOperator, canvasTex, contactShadow, cyl, glowSprite,
-  headlightCone, mat,
+  headlightCone, mat, paintMat,
   mergeStaticMeshes, nameSprite, rbox, rodBetween, type CharacterLook,
 } from "./builders";
 import { RAMP } from "./warehouse";
@@ -80,14 +80,15 @@ function semiWheel(r: number, w: number, dual: boolean): THREE.Group {
  */
 export function buildHostler(look: CharacterLook, label: string): HostlerRig {
   const g = new THREE.Group();
-  const white = mat(0xf2f0ea, 0.32, 0.12);
-  const purple = mat(0x4d148c, 0.38, 0.15);
-  const orange = mat(0xff6200, 0.42, 0.12);
+  const white = paintMat(0xf2f0ea, 0.3);
+  const purple = paintMat(0x4d148c, 0.34);
+  const orange = paintMat(0xff6200, 0.38);
   const dark = mat(0x23262b, 0.7, 0.3);
   // tinted but SEE-THROUGH glass (David: first person must see out
   // the window) — opaque glass made the cab view blind
   const glass = new THREE.MeshStandardMaterial({
-    color: 0x33506b, roughness: 0.08, metalness: 0.25,
+    color: 0x33506b, roughness: 0.05, metalness: 0.25,
+    envMapIntensity: 1.8,
     transparent: true, opacity: 0.34, depthWrite: false,
   });
 

@@ -108,7 +108,7 @@ export function canvasTex(
   if (g) draw(g, w, h);
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = THREE.SRGBColorSpace;
-  t.anisotropy = 8; // grazing-angle walls/floor shimmer without it
+  t.anisotropy = lowDetail ? 2 : 16; // grazing-angle shimmer without it
   if (repeat) {
     t.wrapS = THREE.RepeatWrapping;
     t.wrapT = THREE.RepeatWrapping;
@@ -132,43 +132,274 @@ export function pick<T>(arr: readonly T[]): T {
   return v ?? arr[0] as T;
 }
 
+/**
+ * Software-GL lean mode: the audit VM / ancient-laptop renderer
+ * pays CPU for every triangle and texture sample, so the modern
+ * detail (chamfers, bump maps, clearcoat, dense curves) would
+ * saturate its main thread. The engine flips this on before
+ * building the world when it detects software GL; a real GPU
+ * never sees it.
+ */
+let lowDetail = false;
+export function isLowDetail(): boolean { return lowDetail; }
+export function setLowDetail(v: boolean): void {
+  lowDetail = v;
+  if (!v) return;
+  // MAT was built at import, before the engine could probe the
+  // GPU — strip its detail maps/clearcoat before first render
+  for (const m of Object.values(MAT)) {
+    const sm = m as THREE.MeshStandardMaterial;
+    sm.bumpMap = null;
+    sm.roughnessMap = null;
+    const pm = m as THREE.MeshPhysicalMaterial;
+    if ("clearcoat" in pm) pm.clearcoat = 0;
+    sm.needsUpdate = true;
+  }
+}
+
+/**
+ * Shared micro-detail maps: one procedural noise pair (bump +
+ * roughness variation) reused by every flat-colour material, so
+ * paint/metal/rubber/cloth stop reading as perfectly smooth CG
+ * plastic under the dock lights. Two extra texture samples per
+ * material, no extra draw calls, no external assets.
+ */
+let microCache:
+  | { bump: THREE.CanvasTexture; rough: THREE.CanvasTexture }
+  | null
+  | undefined;
+function microDetail() {
+  if (microCache !== undefined) return microCache;
+  if (typeof document === "undefined") {
+    microCache = null;
+    return null;
+  }
+  const make = (base: number, amp: number) => {
+    const t = canvasTex(256, 256, (g, w, h) => {
+      g.fillStyle = `rgb(${base},${base},${base})`;
+      g.fillRect(0, 0, w, h);
+      // fbm-ish octaves of soft blotches (wrapped copies keep the
+      // tile seamless at the repeat edges)
+      for (const [cell, alpha] of [
+        [64, 0.16], [32, 0.14], [16, 0.12], [8, 0.1], [4, 0.08],
+      ] as const) {
+        for (let y = 0; y < h; y += cell) {
+          for (let x = 0; x < w; x += cell) {
+            const v = Math.round(
+              base + (hash01(x * 3.1 + y * 7.7 + cell) - 0.5) * 2 * amp);
+            g.fillStyle = `rgba(${v},${v},${v},${alpha})`;
+            for (const ox of [-w, 0, w]) {
+              for (const oy of [-h, 0, h]) {
+                g.fillRect(x + ox, y + oy, cell, cell);
+              }
+            }
+          }
+        }
+      }
+      for (let i = 0; i < 5000; i++) {
+        const v = Math.round(base + (hash01(i * 1.3) - 0.5) * 2 * amp);
+        g.fillStyle = `rgba(${v},${v},${v},0.35)`;
+        g.fillRect(hash01(i * 2.9) * w, hash01(i * 4.1) * h, 1.6, 1.6);
+      }
+    }, [4, 4]);
+    t.colorSpace = THREE.NoColorSpace; // data map, not colour
+    return t;
+  };
+  microCache = { bump: make(128, 46), rough: make(232, 26) };
+  return microCache;
+}
+/** Spread into a material's params for micro bump + roughness breakup. */
+export function detailMaps(bumpScale = 0.1): {
+  bumpMap?: THREE.Texture; bumpScale?: number;
+  roughnessMap?: THREE.Texture;
+} {
+  if (lowDetail) return {};
+  const m = microDetail();
+  return m
+    ? { bumpMap: m.bump, bumpScale, roughnessMap: m.rough }
+    : {};
+}
+
+/** Vehicle paint: clearcoat over colour, like real enamel — the
+ *  highlight rolls across the panel instead of sitting flat on it. */
+export function paintMat(
+  color: number, roughness = 0.38,
+): THREE.MeshStandardMaterial {
+  if (lowDetail) {
+    return new THREE.MeshStandardMaterial({
+      color, roughness, metalness: 0.12,
+    });
+  }
+  return new THREE.MeshPhysicalMaterial({
+    color, roughness, metalness: 0.12,
+    clearcoat: 0.65, clearcoatRoughness: 0.26,
+    envMapIntensity: 1.15, ...detailMaps(0.035),
+  });
+}
+
 export const MAT = {
-  steel: new THREE.MeshStandardMaterial({ color: 0x3a3f46, roughness: 0.45, metalness: 0.85 }),
-  darkSteel: new THREE.MeshStandardMaterial({ color: 0x22252a, roughness: 0.55, metalness: 0.7 }),
-  chrome: new THREE.MeshStandardMaterial({ color: 0xc9ced4, roughness: 0.18, metalness: 1 }),
-  rubber: new THREE.MeshStandardMaterial({ color: 0x17181a, roughness: 0.95, metalness: 0 }),
-  yellowPaint: new THREE.MeshStandardMaterial({ color: 0xf2a007, roughness: 0.42, metalness: 0.15 }),
-  orangePaint: new THREE.MeshStandardMaterial({ color: 0xe85d04, roughness: 0.42, metalness: 0.15 }),
-  purplePaint: new THREE.MeshStandardMaterial({ color: 0x4d148c, roughness: 0.45, metalness: 0.1 }),
-  whitePaint: new THREE.MeshStandardMaterial({ color: 0xe9e7e2, roughness: 0.5, metalness: 0.05 }),
-  blackPlastic: new THREE.MeshStandardMaterial({ color: 0x1c1d20, roughness: 0.8, metalness: 0 }),
-  seatVinyl: new THREE.MeshStandardMaterial({ color: 0x2b2e33, roughness: 0.9, metalness: 0 }),
-  wood: new THREE.MeshStandardMaterial({ color: 0xb08a56, roughness: 0.9, metalness: 0 }),
-  woodDark: new THREE.MeshStandardMaterial({ color: 0x8a6a40, roughness: 0.92, metalness: 0 }),
-  hivis: new THREE.MeshStandardMaterial({ color: 0xd7e021, roughness: 0.85, metalness: 0 }),
-  skin: new THREE.MeshStandardMaterial({ color: 0xc98e64, roughness: 0.7, metalness: 0 }),
-  denim: new THREE.MeshStandardMaterial({ color: 0x2e4057, roughness: 0.95, metalness: 0 }),
+  steel: new THREE.MeshStandardMaterial({ color: 0x3a3f46, roughness: 0.42, metalness: 0.85, envMapIntensity: 1.1, ...detailMaps(0.08) }),
+  darkSteel: new THREE.MeshStandardMaterial({ color: 0x22252a, roughness: 0.52, metalness: 0.7, envMapIntensity: 1.0, ...detailMaps(0.1) }),
+  chrome: new THREE.MeshStandardMaterial({ color: 0xc9ced4, roughness: 0.14, metalness: 1, envMapIntensity: 1.45 }),
+  rubber: new THREE.MeshStandardMaterial({ color: 0x17181a, roughness: 0.94, metalness: 0, ...detailMaps(0.3) }),
+  yellowPaint: paintMat(0xf2a007),
+  orangePaint: paintMat(0xe85d04),
+  purplePaint: paintMat(0x4d148c, 0.4),
+  whitePaint: paintMat(0xe9e7e2, 0.42),
+  blackPlastic: new THREE.MeshStandardMaterial({ color: 0x1c1d20, roughness: 0.78, metalness: 0, ...detailMaps(0.14) }),
+  seatVinyl: new THREE.MeshStandardMaterial({ color: 0x2b2e33, roughness: 0.88, metalness: 0, ...detailMaps(0.16) }),
+  wood: new THREE.MeshStandardMaterial({ color: 0xb08a56, roughness: 0.9, metalness: 0, ...detailMaps(0.18) }),
+  woodDark: new THREE.MeshStandardMaterial({ color: 0x8a6a40, roughness: 0.92, metalness: 0, ...detailMaps(0.18) }),
+  hivis: new THREE.MeshStandardMaterial({
+    color: 0xd7e021, roughness: 0.85, metalness: 0,
+    emissive: 0xd7e021, emissiveIntensity: 0.1, ...detailMaps(0.1),
+  }),
+  skin: new THREE.MeshStandardMaterial({ color: 0xc98e64, roughness: 0.66, metalness: 0, ...detailMaps(0.04) }),
+  denim: new THREE.MeshStandardMaterial({ color: 0x2e4057, roughness: 0.95, metalness: 0, ...detailMaps(0.14) }),
   amberBeacon: new THREE.MeshStandardMaterial({
-    color: 0xffa200, emissive: 0xff8c00, emissiveIntensity: 1.6,
+    color: 0xffa200, emissive: 0xff8c00, emissiveIntensity: 2.1,
     roughness: 0.3, transparent: true, opacity: 0.92,
   }),
   headlamp: new THREE.MeshStandardMaterial({
-    color: 0xfff3cf, emissive: 0xffe9a8, emissiveIntensity: 2.2, roughness: 0.25,
+    color: 0xfff3cf, emissive: 0xffe9a8, emissiveIntensity: 2.8, roughness: 0.25,
   }),
   redLamp: new THREE.MeshStandardMaterial({
-    color: 0xaa1111, emissive: 0xdd2222, emissiveIntensity: 1.2, roughness: 0.3,
+    color: 0xaa1111, emissive: 0xdd2222, emissiveIntensity: 1.7, roughness: 0.3,
   }),
   greenLamp: new THREE.MeshStandardMaterial({
-    color: 0x117733, emissive: 0x22cc66, emissiveIntensity: 1.4, roughness: 0.3,
+    color: 0x117733, emissive: 0x22cc66, emissiveIntensity: 1.9, roughness: 0.3,
   }),
 };
+
+/**
+ * Chamfered box: the de-blockifier. A plain BoxGeometry's razor
+ * 90° edges are the #1 "old game" tell — real crates, panels,
+ * machine housings and wall segments all have a small bevel that
+ * catches a highlight line. This builds the 6 inset faces + 12
+ * edge bevels + 8 corner facets (44 tris vs the rounded box's
+ * 108+, so thousands of merged static boxes stay cheap), with
+ * BoxGeometry-compatible UVs so existing textures land unchanged.
+ */
+export function chamferBoxGeometry(
+  w: number, h: number, d: number, r: number,
+): THREE.BufferGeometry {
+  const half = [w / 2, h / 2, d / 2];
+  const pos: number[] = [];
+  const nor: number[] = [];
+  const uv: number[] = [];
+  type P = [number, number, number];
+  const uvFor = (axis: number, sign: number, p: P): [number, number] => {
+    const fx = p[0] / w + 0.5;
+    const fy = p[1] / h + 0.5;
+    const fz = p[2] / d + 0.5;
+    if (axis === 2) return [sign > 0 ? fx : 1 - fx, fy];
+    if (axis === 0) return [sign > 0 ? 1 - fz : fz, fy];
+    return [fx, sign > 0 ? 1 - fz : fz];
+  };
+  const tri = (a: P, b: P, c: P, outward: P, uvAxis: number, uvSign: number) => {
+    // wind so the face normal points outward, whatever order the
+    // caller produced — one less class of inside-out bevel bug
+    const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+    const vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+    let nx = uy * vz - uz * vy;
+    let ny = uz * vx - ux * vz;
+    let nz = ux * vy - uy * vx;
+    const len = Math.hypot(nx, ny, nz) || 1;
+    nx /= len; ny /= len; nz /= len;
+    const flip = nx * outward[0] + ny * outward[1] + nz * outward[2] < 0;
+    if (flip) { nx = -nx; ny = -ny; nz = -nz; }
+    const pts = flip ? [a, c, b] : [a, b, c];
+    for (const p of pts) {
+      pos.push(p[0], p[1], p[2]);
+      nor.push(nx, ny, nz);
+      const [u, v] = uvFor(uvAxis, uvSign, p);
+      uv.push(u, v);
+    }
+  };
+  const quad = (
+    a: P, b: P, c: P, e: P, outward: P, uvAxis: number, uvSign: number,
+  ) => {
+    tri(a, b, c, outward, uvAxis, uvSign);
+    tri(a, c, e, outward, uvAxis, uvSign);
+  };
+  const pt = (axis: number, sign: number, uAxis: number, su: number,
+    vAxis: number, sv: number, insetU: boolean, insetV: boolean): P => {
+    const p: P = [0, 0, 0];
+    p[axis] = sign * (half[axis] ?? 0);
+    p[uAxis] = su * ((half[uAxis] ?? 0) - (insetU ? r : 0));
+    p[vAxis] = sv * ((half[vAxis] ?? 0) - (insetV ? r : 0));
+    return p;
+  };
+  // 6 inset faces
+  for (let axis = 0; axis < 3; axis++) {
+    const uAxis = (axis + 1) % 3;
+    const vAxis = (axis + 2) % 3;
+    for (const sign of [-1, 1]) {
+      const outward: P = [0, 0, 0];
+      outward[axis] = sign;
+      quad(
+        pt(axis, sign, uAxis, -1, vAxis, -1, true, true),
+        pt(axis, sign, uAxis, 1, vAxis, -1, true, true),
+        pt(axis, sign, uAxis, 1, vAxis, 1, true, true),
+        pt(axis, sign, uAxis, -1, vAxis, 1, true, true),
+        outward, axis, sign,
+      );
+    }
+  }
+  // 12 edge bevels
+  for (let a = 0; a < 3; a++) {
+    for (let b = a + 1; b < 3; b++) {
+      const c = 3 - a - b;
+      for (const sa of [-1, 1]) {
+        for (const sb of [-1, 1]) {
+          const outward: P = [0, 0, 0];
+          outward[a] = sa;
+          outward[b] = sb;
+          const mk = (onA: boolean, sc: number): P => {
+            const p: P = [0, 0, 0];
+            p[a] = sa * ((half[a] ?? 0) - (onA ? 0 : r));
+            p[b] = sb * ((half[b] ?? 0) - (onA ? r : 0));
+            p[c] = sc * ((half[c] ?? 0) - r);
+            return p;
+          };
+          quad(mk(true, -1), mk(false, -1), mk(false, 1), mk(true, 1),
+            outward, a, sa);
+        }
+      }
+    }
+  }
+  // 8 corner facets
+  for (const sx of [-1, 1]) {
+    for (const sy of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        tri(
+          [sx * (half[0] ?? 0), sy * ((half[1] ?? 0) - r), sz * ((half[2] ?? 0) - r)],
+          [sx * ((half[0] ?? 0) - r), sy * (half[1] ?? 0), sz * ((half[2] ?? 0) - r)],
+          [sx * ((half[0] ?? 0) - r), sy * ((half[1] ?? 0) - r), sz * (half[2] ?? 0)],
+          [sx, sy, sz], 2, sz,
+        );
+      }
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute("normal", new THREE.Float32BufferAttribute(nor, 3));
+  geo.setAttribute("uv", new THREE.Float32BufferAttribute(uv, 2));
+  return geo;
+}
 
 export function box(
   w: number, h: number, d: number,
   mat: THREE.Material,
   x = 0, y = 0, z = 0,
 ): THREE.Mesh {
-  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+  // bevel anything chunky enough to read; thin panels/signs/fork
+  // blades stay razor-flat like the real sheet metal they are
+  const minDim = Math.min(w, h, d);
+  const geo = !lowDetail && minDim >= 0.07
+    ? chamferBoxGeometry(w, h, d, Math.min(0.035, minDim * 0.24))
+    : new THREE.BoxGeometry(w, h, d);
+  const m = new THREE.Mesh(geo, mat);
   m.position.set(x, y, z);
   m.castShadow = true;
   m.receiveShadow = true;
@@ -178,17 +409,28 @@ export function box(
 export function cyl(
   rTop: number, rBot: number, h: number,
   mat: THREE.Material,
-  x = 0, y = 0, z = 0, seg = 18,
+  x = 0, y = 0, z = 0, seg = 22,
 ): THREE.Mesh {
-  const m = new THREE.Mesh(new THREE.CylinderGeometry(rTop, rBot, h, Math.min(seg, 14)), mat);
+  // was capped at 14 segments — drums, wheels and tanks read as
+  // faceted prisms; honour the caller's count up to a smooth 28
+  const m = new THREE.Mesh(
+    new THREE.CylinderGeometry(
+      rTop, rBot, h,
+      lowDetail ? Math.min(seg, 14)
+        : Math.max(12, Math.min(seg, 28))), mat);
   m.position.set(x, y, z);
   m.castShadow = true;
   m.receiveShadow = true;
   return m;
 }
 
-export function mat(color: number, roughness = 0.8, metalness = 0): THREE.MeshStandardMaterial {
-  return new THREE.MeshStandardMaterial({ color, roughness, metalness });
+export function mat(
+  color: number, roughness = 0.8, metalness = 0, bump = 0.07,
+): THREE.MeshStandardMaterial {
+  return new THREE.MeshStandardMaterial({
+    color, roughness, metalness, envMapIntensity: 1.05,
+    ...detailMaps(bump),
+  });
 }
 
 /** Rounded box — bevelled edges catch light like real cast / moulded parts. */
@@ -198,7 +440,7 @@ export function rbox(
   x = 0, y = 0, z = 0, radius = 0.025,
 ): THREE.Mesh {
   const r = Math.min(radius, w / 2 - 0.001, h / 2 - 0.001, d / 2 - 0.001);
-  const m = new THREE.Mesh(new RoundedBoxGeometry(w, h, d, 2, Math.max(0.004, r)), material);
+  const m = new THREE.Mesh(new RoundedBoxGeometry(w, h, d, lowDetail ? 1 : 2, Math.max(0.004, r)), material);
   m.position.set(x, y, z);
   m.castShadow = true;
   m.receiveShadow = true;
@@ -209,7 +451,7 @@ export function ball(
   r: number, material: THREE.Material, x = 0, y = 0, z = 0,
   sx = 1, sy = 1, sz = 1,
 ): THREE.Mesh {
-  const m = new THREE.Mesh(new THREE.SphereGeometry(r, 14, 10), material);
+  const m = new THREE.Mesh(new THREE.SphereGeometry(r, lowDetail ? 14 : 22, lowDetail ? 10 : 16), material);
   m.position.set(x, y, z);
   m.scale.set(sx, sy, sz);
   m.castShadow = true;
@@ -225,7 +467,7 @@ export function rodBetween(
   const dir = new THREE.Vector3().subVectors(b, a);
   const len = Math.max(0.001, dir.length());
   const m = new THREE.Mesh(
-    new THREE.CylinderGeometry(rEnd ?? r, r, len, 8), material,
+    new THREE.CylinderGeometry(rEnd ?? r, r, len, lowDetail ? 8 : 12), material,
   );
   m.position.copy(a).addScaledVector(dir, 0.5);
   m.quaternion.setFromUnitVectors(
@@ -243,7 +485,7 @@ export function hose(
   const curve = new THREE.CatmullRomCurve3(
     points.map(([x, y, z]) => new THREE.Vector3(x, y, z)),
   );
-  const m = new THREE.Mesh(new THREE.TubeGeometry(curve, 20, r, 8), material);
+  const m = new THREE.Mesh(new THREE.TubeGeometry(curve, lowDetail ? 16 : 24, r, lowDetail ? 6 : 10), material);
   m.castShadow = true;
   m.receiveShadow = true;
   return m;
@@ -379,6 +621,134 @@ export function nameSprite(name: string, color = "#ffffff"): THREE.Sprite {
   );
   sp.scale.set(1.9, 0.475, 1);
   return sp;
+}
+
+/** Overhead player indicator (David: "an indicator above the other
+ *  players so I can see where they are"): name + what they're in +
+ *  distance, with a chevron pointing down at them. Depth-test off
+ *  so it reads through walls/trailers; the engine scales it with
+ *  distance so it stays legible clear across the yard. One canvas
+ *  per player, redrawn only when the label actually changes. */
+export interface PlayerMarker {
+  sprite: THREE.Sprite;
+  set(name: string, distM: number, modeLabel: string, color: string): void;
+}
+export function playerMarker(): PlayerMarker {
+  const W = 512;
+  const H = 176;
+  const canvas = document.createElement("canvas");
+  canvas.width = W;
+  canvas.height = H;
+  const g = canvas.getContext("2d");
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: tex, transparent: true, depthWrite: false, depthTest: false,
+  }));
+  sprite.center.set(0.5, 0); // anchor = bottom centre (the chevron tip)
+  sprite.renderOrder = 999;
+  let lastKey = "";
+  const set = (name: string, distM: number, modeLabel: string,
+    color: string) => {
+    const dist = distM < 30 ? Math.round(distM)
+      : Math.round(distM / 5) * 5;
+    const key = `${name}|${dist}|${modeLabel}|${color}`;
+    if (key === lastKey || !g) return;
+    lastKey = key;
+    g.clearRect(0, 0, W, H);
+    // pill
+    g.fillStyle = "rgba(8,10,15,0.82)";
+    g.beginPath();
+    g.roundRect(56, 6, W - 112, 118, 26);
+    g.fill();
+    g.strokeStyle = color;
+    g.lineWidth = 5;
+    g.stroke();
+    // name
+    g.fillStyle = "#ffffff";
+    g.textAlign = "center";
+    g.textBaseline = "middle";
+    let size = 56;
+    const label = name.toUpperCase().slice(0, 18);
+    g.font = `900 ${size}px Arial, sans-serif`;
+    while (g.measureText(label).width > W - 150 && size > 26) {
+      size -= 4;
+      g.font = `900 ${size}px Arial, sans-serif`;
+    }
+    g.fillText(label, W / 2, 46);
+    // mode + distance
+    g.fillStyle = color;
+    g.font = "800 38px Arial, sans-serif";
+    g.fillText(`${modeLabel} · ${dist}m`, W / 2, 96);
+    // chevron down to the player
+    g.fillStyle = color;
+    g.beginPath();
+    g.moveTo(W / 2 - 30, 128);
+    g.lineTo(W / 2 + 30, 128);
+    g.lineTo(W / 2, H - 4);
+    g.closePath();
+    g.fill();
+    tex.needsUpdate = true;
+  };
+  return { sprite, set };
+}
+
+/** Shared cockpit gauge faces: every heli rig (yours + each
+ *  teammate's three) used to mint its own 512x256 canvas texture —
+ *  one shared texture + backlit panel material for all of them. */
+let gaugeTexCache: THREE.CanvasTexture | null = null;
+let attitudeTexCache: THREE.CanvasTexture | null = null;
+export function gaugeTexture(): THREE.CanvasTexture {
+  if (!gaugeTexCache) {
+    gaugeTexCache = canvasTex(512, 256, (g, w, h) => {
+      g.fillStyle = "#191d23"; g.fillRect(0, 0, w, h);
+      g.strokeStyle = "#333a44"; g.lineWidth = 4;
+      g.strokeRect(4, 4, w - 8, h - 8);
+      const labels = ["SPEED", "ALT", "ATT", "COLL", "ROTOR", "VSI"];
+      labels.forEach((label, i) => {
+        const cx = (0.18 + (i % 3) * 0.32) * w;
+        const cy = (i < 3 ? 0.28 : 0.72) * h;
+        g.beginPath(); g.arc(cx, cy, 52, 0, Math.PI * 2);
+        g.fillStyle = "#0c0f13"; g.fill();
+        g.strokeStyle = "#9fb4c4"; g.lineWidth = 3; g.stroke();
+        for (let t = 0; t <= 10; t++) {
+          const a = Math.PI * 0.75 + t / 10 * Math.PI * 1.5;
+          g.beginPath();
+          g.moveTo(cx + Math.cos(a) * 42, cy + Math.sin(a) * 42);
+          g.lineTo(cx + Math.cos(a) * 50, cy + Math.sin(a) * 50);
+          g.strokeStyle = t > 8 ? "#ff5544" : "#dfe9f2";
+          g.lineWidth = 3; g.stroke();
+        }
+        g.fillStyle = "#ffb35c";
+        g.font = "bold 19px sans-serif";
+        g.textAlign = "center";
+        g.fillText(label, cx, cy + 38);
+      });
+    });
+  }
+  return gaugeTexCache;
+}
+export function attitudeTexture(): THREE.CanvasTexture {
+  if (!attitudeTexCache) {
+    attitudeTexCache = canvasTex(128, 128, (g, w, h) => {
+      g.fillStyle = "#3a7bd5"; g.fillRect(0, 0, w, h / 2);
+      g.fillStyle = "#7a5a34"; g.fillRect(0, h / 2, w, h / 2);
+      g.fillStyle = "#ffffff"; g.fillRect(0, h / 2 - 2, w, 4);
+      g.fillRect(w / 2 - 22, h / 2 - 2, 16, 4);
+      g.fillRect(w / 2 + 6, h / 2 - 2, 16, 4);
+    });
+  }
+  return attitudeTexCache;
+}
+/** Backlit instrument panel: emissive map keeps the gauges readable
+ *  in the dusk cockpit instead of going black in shadow. */
+export function panelMaterial(): THREE.MeshStandardMaterial {
+  const tex = gaugeTexture();
+  return new THREE.MeshStandardMaterial({
+    map: tex, roughness: 0.65, metalness: 0.05,
+    emissive: 0xffffff, emissiveMap: tex, emissiveIntensity: 0.5,
+  });
 }
 
 // ------------------------------------------------------------- characters
@@ -966,9 +1336,21 @@ function paintMaterial(base: THREE.Material): THREE.MeshStandardMaterial {
     g.fillStyle = grad;
     g.fillRect(0, h * 0.7, w, h * 0.3);
   }, [2, 1]);
-  const m = new THREE.MeshStandardMaterial({
+  // clearcoat enamel over the scuffed colour map: dock rash under
+  // a glossy skin, the way a worked truck actually looks
+  if (lowDetail) {
+    const lean = new THREE.MeshStandardMaterial({
+      color: src.color?.getHex() ?? 0xf2a007,
+      map: tex, roughness: 0.42, metalness: 0.18,
+    });
+    lean.name = "lift-paint";
+    return lean;
+  }
+  const m = new THREE.MeshPhysicalMaterial({
     color: src.color?.getHex() ?? 0xf2a007,
-    map: tex, roughness: 0.42, metalness: 0.18,
+    map: tex, roughness: 0.38, metalness: 0.14,
+    clearcoat: 0.7, clearcoatRoughness: 0.24,
+    envMapIntensity: 1.2, ...detailMaps(0.03),
   });
   // named so the engine can recolour a truck live (lift colour
   // picker) — clones made for the ghost-lift fade keep the name
@@ -1670,7 +2052,7 @@ export interface DroneRig {
  *  four motors with blurred prop discs + real blades, gimbal
  *  camera underneath, nav LEDs (red left / green right / white
  *  strobe rear), landing legs. Origin at body centre, nose -Z. */
-export function buildDrone(): DroneRig {
+export function buildDrone(opts?: { spot?: boolean }): DroneRig {
   const group = new THREE.Group();
   group.scale.setScalar(0.75); // real-RC size (David)
   const carbon = new THREE.MeshStandardMaterial({
@@ -1764,12 +2146,18 @@ export function buildDrone(): DroneRig {
   }), 0, -0.03, -0.085);
   gimbal.add(glass);
   group.add(gimbal);
-  // downward spotlight pool so it reads at dusk
-  const spot = new THREE.SpotLight(0xfff2d8, 30, 16, 0.6, 0.7, 1.4);
-  spot.position.set(0, -0.08, 0);
-  spot.target.position.set(0, -6, 0);
-  group.add(spot);
-  group.add(spot.target);
+  // downward spotlight pool so it reads at dusk — local drone only:
+  // every extra light taxes every material in the scene, so remote
+  // teammates' drones skip it (their nav LEDs still read)
+  if (opts?.spot !== false) {
+    const spot = new THREE.SpotLight(0xfff2d8, 30, 16, 0.6, 0.7, 1.4);
+    spot.position.set(0, -0.08, 0);
+    spot.target.position.set(0, -6, 0);
+    group.add(spot);
+    group.add(spot.target);
+  }
+  // merge the static airframe: ~40 primitives -> a handful of draws
+  mergeStaticMeshes(group, new Set<THREE.Object3D>([...props, gimbal]));
   return { group, props, strobe, gimbal };
 }
 
@@ -1792,6 +2180,9 @@ export interface HeliRig {
   attitude: THREE.Mesh;
   pilotBody: THREE.Group;
   rotorDisc: THREE.MeshBasicMaterial;
+  /** Canopy glass — hidden for the local pilot in cockpit view so
+   *  the double-layer bubble never hazes the view out. */
+  glassParts: THREE.Object3D[];
 }
 
 /** RC helicopter (David's second HOTAS toy): glossy canopy pod,
@@ -1805,8 +2196,8 @@ export function buildHeli(): HeliRig {
   const group = new THREE.Group();
   group.scale.setScalar(0.44); // real-RC size (David): ~700-class
   const shell = new THREE.MeshStandardMaterial({
-    color: 0xc0272d, roughness: 0.22, metalness: 0.35,
-    emissive: 0x2a0505, emissiveIntensity: 0.4,
+    color: 0xc0272d, roughness: 0.2, metalness: 0.12,
+    emissive: 0x2a0505, emissiveIntensity: 0.4, envMapIntensity: 1.3,
   });
   shell.name = "custom-body";
   const carbon = new THREE.MeshStandardMaterial({
@@ -1822,7 +2213,7 @@ export function buildHeli(): HeliRig {
   const body = ball(0.34, shell, 0, 0, 0.14, 0.78, 0.82, 1.3);
   group.add(body);
   const bubble = ball(0.27, new THREE.MeshStandardMaterial({
-    color: 0x9fd4e8, roughness: 0.05, metalness: 0.1,
+    color: 0x9fd4e8, roughness: 0.04, metalness: 0.1, envMapIntensity: 1.9,
     transparent: true, opacity: 0.08, depthWrite: false,
     side: THREE.DoubleSide,
     emissive: 0x1a3a4a, emissiveIntensity: 0.35,
@@ -1925,40 +2316,15 @@ export function buildHeli(): HeliRig {
     frameRod([sx * 0.22, 0.27, 0.24], [sx * 0.24, -0.24, 0.26]);
   }
   frameRod([-0.2, 0.29, -0.34], [0.2, 0.29, -0.34]);
-  // instrument panel: canvas gauge faces + live needles on top
-  const gaugeTex = canvasTex(512, 256, (g, w, h) => {
-    g.fillStyle = "#191d23"; g.fillRect(0, 0, w, h);
-    g.strokeStyle = "#333a44"; g.lineWidth = 4;
-    g.strokeRect(4, 4, w - 8, h - 8);
-    const labels = ["SPEED", "ALT", "ATT", "COLL", "ROTOR", "VSI"];
-    labels.forEach((label, i) => {
-      const cx = (0.18 + (i % 3) * 0.32) * w;
-      const cy = (i < 3 ? 0.28 : 0.72) * h;
-      g.beginPath(); g.arc(cx, cy, 52, 0, Math.PI * 2);
-      g.fillStyle = "#0c0f13"; g.fill();
-      g.strokeStyle = "#9fb4c4"; g.lineWidth = 3; g.stroke();
-      for (let t = 0; t <= 10; t++) {
-        const a = Math.PI * 0.75 + t / 10 * Math.PI * 1.5;
-        g.beginPath();
-        g.moveTo(cx + Math.cos(a) * 42, cy + Math.sin(a) * 42);
-        g.lineTo(cx + Math.cos(a) * 50, cy + Math.sin(a) * 50);
-        g.strokeStyle = t > 8 ? "#ff5544" : "#dfe9f2";
-        g.lineWidth = 3; g.stroke();
-      }
-      g.fillStyle = "#ffb35c";
-      g.font = "bold 19px sans-serif";
-      g.textAlign = "center";
-      g.fillText(label, cx, cy + 38);
-    });
-  });
+  // instrument panel: shared backlit gauge faces + live needles
   const panel = new THREE.Mesh(
-    new THREE.PlaneGeometry(0.4, 0.2),
-    new THREE.MeshStandardMaterial({ map: gaugeTex, roughness: 0.7 }));
-  panel.position.set(0, -0.05, -0.5);
+    new THREE.PlaneGeometry(0.4, 0.2), panelMaterial());
+  panel.position.set(0, 0.01, -0.5);
   panel.rotation.x = -0.16;
+  panel.castShadow = false;
   cockpit.add(panel);
-  cockpit.add(rbox(0.44, 0.24, 0.05, darkTrim, 0, -0.06, -0.525, 0.02));
-  cockpit.add(rbox(0.46, 0.035, 0.15, darkTrim, 0, 0.075, -0.48, 0.015));
+  cockpit.add(rbox(0.44, 0.24, 0.05, darkTrim, 0, 0, -0.525, 0.02));
+  cockpit.add(rbox(0.46, 0.035, 0.15, darkTrim, 0, 0.135, -0.48, 0.015));
   // gauge needle pivots in panel space (u,v -> panel local)
   const needleAt = (col: number, row: number) => {
     const pivot = new THREE.Group();
@@ -1966,7 +2332,7 @@ export function buildHeli(): HeliRig {
     const py = (0.5 - (row === 0 ? 0.28 : 0.72)) * 0.2;
     // ride the panel's tilt: offset along its normal (+z local)
     pivot.position.set(
-      px, -0.05 + py * Math.cos(0.16) + 0.012, -0.5 + py * Math.sin(0.16));
+      px, 0.01 + py * Math.cos(0.16) + 0.012, -0.5 + py * Math.sin(0.16));
     pivot.rotation.x = -0.16;
     const n = box(0.006, 0.042, 0.003,
       new THREE.MeshBasicMaterial({ color: 0xffcc33 }), 0, 0.016, 0);
@@ -1981,20 +2347,12 @@ export function buildHeli(): HeliRig {
   // attitude ball (top-right gauge): sky over ground, rolls with her
   const attitude = new THREE.Mesh(
     new THREE.CircleGeometry(0.042, 24),
-    new THREE.MeshBasicMaterial({
-      map: canvasTex(128, 128, (g, w, h) => {
-        g.fillStyle = "#3a7bd5"; g.fillRect(0, 0, w, h / 2);
-        g.fillStyle = "#7a5a34"; g.fillRect(0, h / 2, w, h / 2);
-        g.fillStyle = "#ffffff"; g.fillRect(0, h / 2 - 2, w, 4);
-        g.fillRect(w / 2 - 22, h / 2 - 2, 16, 4);
-        g.fillRect(w / 2 + 6, h / 2 - 2, 16, 4);
-      }),
-    }));
+    new THREE.MeshBasicMaterial({ map: attitudeTexture() }));
   {
     const px = (0.18 + 2 * 0.32 - 0.5) * 0.4;
     const py = (0.5 - 0.28) * 0.2;
     attitude.position.set(
-      px, -0.05 + py * Math.cos(0.16) + 0.01, -0.5 + py * Math.sin(0.16));
+      px, 0.01 + py * Math.cos(0.16) + 0.01, -0.5 + py * Math.sin(0.16));
     attitude.rotation.x = -0.16;
   }
   cockpit.add(attitude);
@@ -2087,6 +2445,21 @@ export function buildHeli(): HeliRig {
   };
   const pedalL = pedalAt(-1);
   const pedalR = pedalAt(1);
+  // cockpit tub: floor pan, rear bulkhead, side consoles, overhead
+  // switch strip — the seat sits IN something, not in open air
+  cockpit.add(rbox(0.5, 0.035, 1.05, darkTrim, 0, -0.42, -0.05, 0.015));
+  cockpit.add(rbox(0.5, 0.62, 0.045, mat(0x2e332a, 0.9), 0, -0.08, 0.44, 0.02));
+  for (const sx of [-1, 1]) {
+    cockpit.add(rbox(0.09, 0.16, 0.62, darkTrim, sx * 0.245, -0.3, -0.08, 0.02));
+  }
+  const overhead = rbox(0.3, 0.035, 0.2, darkTrim, 0, 0.35, 0.14, 0.012);
+  overhead.rotation.x = 0.35;
+  cockpit.add(overhead);
+  for (let i = 0; i < 5; i++) {
+    cockpit.add(box(0.028, 0.014, 0.028,
+      mat([0xff5544, 0xffcc33, 0x44dd88, 0x44aaff, 0xff8844][i] ?? 0xffffff, 0.5),
+      -0.1 + i * 0.05, 0.332, 0.09));
+  }
 
   // ---- detail pass (David: more detail on the helicopter) ----
   const gunmetal = new THREE.MeshStandardMaterial({
@@ -2249,11 +2622,15 @@ export function buildHeli(): HeliRig {
   led(0xff2222, -0.28, -0.05, -0.3);
   led(0x22ff66, 0.28, -0.05, -0.3);
   const strobe = led(0xffffff, 0, 0.46, 1.56);
+  mergeStaticMeshes(group, new Set<THREE.Object3D>([
+    mainRotor, tailRotor, cyclic, collectiveLever, pedalL, pedalR,
+    needleSpeed, needleAlt, needleColl, attitude, pilotBody, bubble,
+  ]));
   return {
     group, mainRotor, tailRotor, strobe,
     cyclic, collectiveLever, pedalL, pedalR,
     needleSpeed, needleAlt, needleColl, attitude, pilotBody,
-    rotorDisc,
+    rotorDisc, glassParts: [bubble],
   };
 }
 
@@ -2266,6 +2643,7 @@ export function buildHeli(): HeliRig {
 function cockpitKit(
   group: THREE.Group, at: THREE.Vector3, w: number,
   suitColor: number, helmetColor: number,
+  opts?: { sills?: boolean },
 ): Pick<HeliRig,
   "cyclic" | "collectiveLever" | "pedalL" | "pedalR" |
   "needleSpeed" | "needleAlt" | "needleColl" | "attitude" | "pilotBody"> {
@@ -2279,43 +2657,20 @@ function cockpitKit(
   const carbon = new THREE.MeshStandardMaterial({
     color: 0x171a20, roughness: 0.4, metalness: 0.5,
   });
-  const gaugeTex = canvasTex(512, 256, (g, gw, gh) => {
-    g.fillStyle = "#191d23"; g.fillRect(0, 0, gw, gh);
-    const labels = ["SPEED", "ALT", "ATT", "COLL", "ROTOR", "VSI"];
-    labels.forEach((label, i) => {
-      const cx = (0.18 + (i % 3) * 0.32) * gw;
-      const cy = (i < 3 ? 0.28 : 0.72) * gh;
-      g.beginPath(); g.arc(cx, cy, 52, 0, Math.PI * 2);
-      g.fillStyle = "#0c0f13"; g.fill();
-      g.strokeStyle = "#9fb4c4"; g.lineWidth = 3; g.stroke();
-      for (let t = 0; t <= 10; t++) {
-        const a = Math.PI * 0.75 + t / 10 * Math.PI * 1.5;
-        g.beginPath();
-        g.moveTo(cx + Math.cos(a) * 42, cy + Math.sin(a) * 42);
-        g.lineTo(cx + Math.cos(a) * 50, cy + Math.sin(a) * 50);
-        g.strokeStyle = t > 8 ? "#ff5544" : "#dfe9f2";
-        g.stroke();
-      }
-      g.fillStyle = "#ffb35c";
-      g.font = "bold 19px sans-serif";
-      g.textAlign = "center";
-      g.fillText(label, cx, cy + 38);
-    });
-  });
   const panel = new THREE.Mesh(
-    new THREE.PlaneGeometry(w, w / 2),
-    new THREE.MeshStandardMaterial({ map: gaugeTex, roughness: 0.7 }));
-  panel.position.set(0, -0.05, -0.5);
+    new THREE.PlaneGeometry(w, w / 2), panelMaterial());
+  panel.position.set(0, 0.01, -0.5);
   panel.rotation.x = -0.16;
+  panel.castShadow = false;
   cockpit.add(panel);
-  cockpit.add(rbox(w + 0.04, w / 2 + 0.04, 0.05, darkTrim, 0, -0.06, -0.525, 0.02));
-  cockpit.add(rbox(w + 0.06, 0.035, 0.15, darkTrim, 0, 0.075, -0.48, 0.015));
+  cockpit.add(rbox(w + 0.04, w / 2 + 0.04, 0.05, darkTrim, 0, 0, -0.525, 0.02));
+  cockpit.add(rbox(w + 0.06, 0.035, 0.15, darkTrim, 0, 0.135, -0.48, 0.015));
   const needleAt = (col: number, row: number) => {
     const pivot = new THREE.Group();
     const px = (0.18 + col * 0.32 - 0.5) * w;
     const py = (0.5 - (row === 0 ? 0.28 : 0.72)) * (w / 2);
     pivot.position.set(
-      px, -0.05 + py * Math.cos(0.16) + 0.012, -0.5 + py * Math.sin(0.16));
+      px, 0.01 + py * Math.cos(0.16) + 0.012, -0.5 + py * Math.sin(0.16));
     pivot.rotation.x = -0.16;
     const n = box(0.006, 0.042, 0.003,
       new THREE.MeshBasicMaterial({ color: 0xffcc33 }), 0, 0.016, 0);
@@ -2340,7 +2695,7 @@ function cockpitKit(
     const px = (0.18 + 2 * 0.32 - 0.5) * w;
     const py = (0.5 - 0.28) * (w / 2);
     attitude.position.set(
-      px, -0.05 + py * Math.cos(0.16) + 0.01, -0.5 + py * Math.sin(0.16));
+      px, 0.01 + py * Math.cos(0.16) + 0.01, -0.5 + py * Math.sin(0.16));
     attitude.rotation.x = -0.16;
   }
   cockpit.add(attitude);
@@ -2417,6 +2772,22 @@ function cockpitKit(
   };
   const pedalL = pedalAt(-1);
   const pedalR = pedalAt(1);
+  // cockpit tub: floor pan, rear bulkhead, glare-shield warning
+  // strip, side sills on the open cockpits (the Huey gets a full
+  // cabin shell instead, so its kit skips the sills)
+  cockpit.add(rbox(w + 0.12, 0.035, 1.05, darkTrim, 0, -0.42, -0.05, 0.015));
+  cockpit.add(rbox(w + 0.12, 0.62, 0.045, mat(0x2e332a, 0.9), 0, -0.08, 0.44, 0.02));
+  for (let i = 0; i < 4; i++) {
+    cockpit.add(box(0.03, 0.016, 0.02,
+      mat([0xff5544, 0xffcc33, 0x44dd88, 0x44aaff][i] ?? 0xffffff, 0.5),
+      -0.075 + i * 0.05, 0.158, -0.5));
+  }
+  if (opts?.sills !== false) {
+    for (const sx of [-1, 1]) {
+      cockpit.add(rbox(0.07, 0.2, 0.78, darkTrim,
+        sx * (w / 2 + 0.03), -0.3, -0.06, 0.02));
+    }
+  }
   return {
     cyclic, collectiveLever, pedalL, pedalR,
     needleSpeed, needleAlt, needleColl, attitude, pilotBody,
@@ -2451,8 +2822,8 @@ export function buildBubbleHeli(): HeliRig {
   const group = new THREE.Group();
   group.scale.setScalar(0.46); // real-RC size (David)
   const red = new THREE.MeshStandardMaterial({
-    color: 0xc0272d, roughness: 0.24, metalness: 0.3,
-    emissive: 0x2a0505, emissiveIntensity: 0.35,
+    color: 0xc0272d, roughness: 0.2, metalness: 0.12,
+    emissive: 0x2a0505, emissiveIntensity: 0.35, envMapIntensity: 1.3,
   });
   red.name = "custom-body";
   const white = new THREE.MeshStandardMaterial({
@@ -2467,7 +2838,7 @@ export function buildBubbleHeli(): HeliRig {
   group.add(box(0.54, 0.035, 0.87, red, 0, -0.015, -0.02));
   // the BUBBLE: big glass sphere, frame hoops + centre post
   const bubble = ball(0.37, new THREE.MeshStandardMaterial({
-    color: 0xbfe0ee, roughness: 0.04, metalness: 0.08,
+    color: 0xbfe0ee, roughness: 0.03, metalness: 0.08, envMapIntensity: 1.9,
     transparent: true, opacity: 0.07, depthWrite: false,
     side: THREE.DoubleSide,
     emissive: 0x1a3a4a, emissiveIntensity: 0.3,
@@ -2655,7 +3026,16 @@ export function buildBubbleHeli(): HeliRig {
       o.castShadow = true;
     }
   });
-  return { group, mainRotor, tailRotor, strobe, rotorDisc, ...kit };
+  mergeStaticMeshes(group, new Set<THREE.Object3D>([
+    mainRotor, tailRotor, bubble,
+    kit.cyclic, kit.collectiveLever, kit.pedalL, kit.pedalR,
+    kit.needleSpeed, kit.needleAlt, kit.needleColl, kit.attitude,
+    kit.pilotBody,
+  ]));
+  return {
+    group, mainRotor, tailRotor, strobe, rotorDisc,
+    glassParts: [bubble], ...kit,
+  };
 }
 
 /** UH-1Y Venom (David): twin-engine Huey — big cabin, four-blade
@@ -2667,14 +3047,14 @@ export function buildHuey(): HeliRig {
   const group = new THREE.Group();
   group.scale.setScalar(0.52); // real-RC size (David), biggest of the fleet
   const olive = new THREE.MeshStandardMaterial({
-    color: 0x4c5548, roughness: 0.42, metalness: 0.3,
+    color: 0x4c5548, roughness: 0.38, metalness: 0.15, envMapIntensity: 1.15,
   });
   olive.name = "custom-body";
   const oliveDark = mat(0x39413a, 0.5, 0.3);
   oliveDark.name = "custom-accent";
   const dark = mat(0x1e2126, 0.55, 0.45);
   const glass = new THREE.MeshStandardMaterial({
-    color: 0x8fc4dc, roughness: 0.06, metalness: 0.15,
+    color: 0x8fc4dc, roughness: 0.04, metalness: 0.15, envMapIntensity: 1.8,
     transparent: true, opacity: 0.1, depthWrite: false,
     side: THREE.DoubleSide,
     emissive: 0x14303e, emissiveIntensity: 0.35,
@@ -2684,17 +3064,25 @@ export function buildHuey(): HeliRig {
   group.add(ball(0.36, olive, 0, -0.08, -0.68, 1.05, 0.85, 0.9));
   group.add(rbox(0.62, 0.22, 1.05, oliveDark, 0, 0.44, 0.12, 0.06));
   // windshield pair + chin bubbles + side windows/doors
+  const glassParts: THREE.Object3D[] = [];
   for (const sx of [-1, 1]) {
     const shield = rbox(0.34, 0.44, 0.04, glass, sx * 0.2, 0.16, -0.72, 0.02);
     shield.rotation.x = -0.22;
     shield.rotation.y = sx * 0.18;
     shield.castShadow = false;
     group.add(shield);
-    group.add(ball(0.13, glass, sx * 0.24, -0.26, -0.66, 1, 0.9, 1));
+    glassParts.push(shield);
+    const chin = ball(0.13, glass, sx * 0.24, -0.26, -0.66, 1, 0.9, 1);
+    chin.castShadow = false;
+    group.add(chin);
+    glassParts.push(chin);
     group.add(box(0.03, 0.4, 0.05, oliveDark, sx * 0.4, 0.14, -0.7));
     // cabin door outline + window + handle, open-door rail
     group.add(rbox(0.03, 0.52, 0.62, oliveDark, sx * 0.4, 0.02, 0.08, 0.02));
-    group.add(box(0.035, 0.26, 0.4, glass, sx * 0.405, 0.16, 0.08));
+    const doorGlass = box(0.035, 0.26, 0.4, glass, sx * 0.405, 0.16, 0.08);
+    doorGlass.castShadow = false;
+    group.add(doorGlass);
+    glassParts.push(doorGlass);
     group.add(box(0.04, 0.03, 0.12, MAT.chrome, sx * 0.41, -0.02, -0.16));
     group.add(box(0.03, 0.04, 0.95, dark, sx * 0.41, 0.34, 0.12));
     // door gun mount + stub winglet with rocket pod
@@ -2830,14 +3218,50 @@ export function buildHuey(): HeliRig {
     }
   }
   const kit = cockpitKit(
-    group, new THREE.Vector3(-0.18, 0.02, -0.18), 0.46, 0x4c5548, 0x39413a);
+    group, new THREE.Vector3(-0.18, 0.02, -0.18), 0.46, 0x4c5548, 0x39413a,
+    { sills: false });
+  // cabin interior (the fuselage shell is a solid box; from the
+  // seat its faces cull away, so line the inside properly: floor,
+  // walls, roof, rear bulkhead, empty co-pilot seat, centre console)
+  const cabinMat = mat(0x3a4038, 0.92);
+  const cabinDark = mat(0x272b26, 0.95);
+  const wall = (w2: number, h2: number, x: number, y: number, z: number,
+    ry: number, rx = 0) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w2, h2), cabinMat);
+    m.position.set(x, y, z);
+    m.rotation.set(rx, ry, 0);
+    m.receiveShadow = true;
+    group.add(m);
+    return m;
+  };
+  wall(1.42, 0.7, -0.37, 0, 0.02, Math.PI / 2); // left wall, faces in
+  wall(1.42, 0.7, 0.37, 0, 0.02, -Math.PI / 2); // right wall
+  wall(0.74, 1.42, 0, 0.345, 0.02, 0, Math.PI / 2); // roof liner
+  wall(0.74, 0.7, 0, 0, 0.68, Math.PI); // rear bulkhead
+  group.add(rbox(0.74, 0.04, 1.42, cabinDark, 0, -0.35, 0.02, 0.01)); // floor
+  group.add(rbox(0.16, 0.22, 0.7, cabinDark, 0.02, -0.24, -0.3, 0.03)); // console
+  const seatMat2 = mat(0x46523e, 0.95);
+  group.add(rbox(0.34, 0.08, 0.34, seatMat2, 0.2, -0.26, -0.02, 0.03));
+  const copBack = rbox(0.34, 0.5, 0.08, seatMat2, 0.2, 0.0, 0.16, 0.03);
+  copBack.rotation.x = 0.12;
+  group.add(copBack);
+  // (no overhead console: at this scale it sat right in the
+  // pilot's forward view — switches are on the glare shield)
   const strobe = heliNavLeds(group, 0.42, 0.1, -0.5, [0, 0.88, 2.56]);
   group.traverse((o) => {
     if (o instanceof THREE.Mesh && o.material !== glass) {
       o.castShadow = true;
     }
   });
-  return { group, mainRotor, tailRotor, strobe, rotorDisc, ...kit };
+  mergeStaticMeshes(group, new Set<THREE.Object3D>([
+    mainRotor, tailRotor, ...glassParts,
+    kit.cyclic, kit.collectiveLever, kit.pedalL, kit.pedalR,
+    kit.needleSpeed, kit.needleAlt, kit.needleColl, kit.attitude,
+    kit.pilotBody,
+  ]));
+  return {
+    group, mainRotor, tailRotor, strobe, rotorDisc, glassParts, ...kit,
+  };
 }
 
 export interface PlaneRig {
@@ -2859,17 +3283,11 @@ export interface PlaneRig {
 export function buildPlane(): PlaneRig {
   const group = new THREE.Group();
   group.scale.setScalar(0.36); // David: tiny park-flyer RC
-  const paint = new THREE.MeshStandardMaterial({
-    color: 0xf2f0ea, roughness: 0.28, metalness: 0.18,
-  });
+  const paint = paintMat(0xf2f0ea, 0.26);
   paint.name = "custom-body";
-  const purple = new THREE.MeshStandardMaterial({
-    color: 0x4d148c, roughness: 0.3, metalness: 0.25,
-  });
+  const purple = paintMat(0x4d148c, 0.3);
   purple.name = "custom-accent";
-  const orange = new THREE.MeshStandardMaterial({
-    color: 0xff6200, roughness: 0.32, metalness: 0.2,
-  });
+  const orange = paintMat(0xff6200, 0.32);
   const carbon = new THREE.MeshStandardMaterial({
     color: 0x171a20, roughness: 0.4, metalness: 0.5,
   });
@@ -2912,7 +3330,7 @@ export function buildPlane(): PlaneRig {
   group.add(prop);
   // canopy + pilot head/shoulders
   const canopy = ball(0.15, new THREE.MeshStandardMaterial({
-    color: 0x9fd4e8, roughness: 0.06, metalness: 0.15,
+    color: 0x9fd4e8, roughness: 0.04, metalness: 0.15, envMapIntensity: 1.9,
     transparent: true, opacity: 0.35, depthWrite: false,
     side: THREE.DoubleSide,
     emissive: 0x1a3a4a, emissiveIntensity: 0.3,
@@ -3023,6 +3441,9 @@ export function buildPlane(): PlaneRig {
   group.traverse((o) => {
     if (o instanceof THREE.Mesh) o.castShadow = true;
   });
+  mergeStaticMeshes(group, new Set<THREE.Object3D>([
+    prop, elevator, rudder, aileronL, aileronR, canopy,
+  ]));
   return { group, prop, propDisc, elevator, rudder, aileronL, aileronR, strobe };
 }
 
@@ -3109,7 +3530,10 @@ export type FreightKind = "boxes" | "drums" | "crate" | "machinery" | "tires" | 
 let woodTexCache: THREE.CanvasTexture | null = null;
 export function woodTexture(): THREE.CanvasTexture {
   if (woodTexCache) return woodTexCache;
-  woodTexCache = canvasTex(256, 256, (g, w, h) => {
+  woodTexCache = canvasTex(512, 512, (g) => {
+    g.scale(2, 2); // drawn in 256-space, rendered at 512 for grain detail
+    const w = 256;
+    const h = 256;
     g.fillStyle = "#b08a56";
     g.fillRect(0, 0, w, h);
     for (let i = 0; i < 70; i++) {
@@ -3136,7 +3560,11 @@ export function woodTexture(): THREE.CanvasTexture {
   return woodTexCache;
 }
 export function woodMaterial(tint = 0xffffff): THREE.MeshStandardMaterial {
-  return new THREE.MeshStandardMaterial({ map: woodTexture(), color: tint, roughness: 0.92 });
+  const tex = woodTexture();
+  return new THREE.MeshStandardMaterial({
+    map: tex, color: tint, roughness: 0.92,
+    ...(lowDetail ? {} : { bumpMap: tex, bumpScale: 0.25 }),
+  });
 }
 
 export function buildPallet(): THREE.Group {
@@ -3286,27 +3714,28 @@ export function buildFreight(kind: FreightKind, height: number): THREE.Group {
     for (let l = 0; l < layers; l++) {
       for (let ix = 0; ix < nx; ix++) {
         for (let iz = 0; iz < nz; iz++) {
-          const b = new THREE.Mesh(
-            new THREE.BoxGeometry(cw - 0.008, lh - 0.006, cd - 0.008),
-            new THREE.MeshStandardMaterial({ map: cardboardTex(), roughness: 0.9 }),
-          );
-          b.position.set(
+          // box() = chamfered edges: cartons read as crushed-edge
+          // cardboard, not razor-sharp CG cubes
+          g.add(box(
+            cw - 0.008, lh - 0.006, cd - 0.008,
+            new THREE.MeshStandardMaterial({
+              map: cardboardTex(), roughness: 0.9, ...detailMaps(0.06),
+            }),
             -0.59 + cw * (ix + 0.5),
             top + lh * (l + 0.5),
             -0.49 + cd * (iz + 0.5),
-          );
-          b.castShadow = true;
-          b.receiveShadow = true;
-          g.add(b);
+          ));
         }
       }
     }
     // stretch wrap sheen
     const wrap = new THREE.Mesh(
       new THREE.BoxGeometry(1.19, loadH, 0.99),
-      new THREE.MeshStandardMaterial({
-        color: 0xffffff, transparent: true, opacity: 0.13,
-        roughness: 0.25, metalness: 0,
+      new THREE.MeshPhysicalMaterial({
+        color: 0xffffff, transparent: true, opacity: 0.14,
+        roughness: 0.16, metalness: 0,
+        clearcoat: lowDetail ? 0 : 1, clearcoatRoughness: 0.12,
+        envMapIntensity: 1.7, // plastic film streaking the high-bays
       }),
     );
     wrap.position.y = top + loadH / 2;
@@ -3814,13 +4243,13 @@ function roadWheel(r: number, w: number): THREE.Mesh {
 }
 
 const glassMat = new THREE.MeshStandardMaterial({
-  color: 0x1a2733, roughness: 0.15, metalness: 0.6,
+  color: 0x1a2733, roughness: 0.07, metalness: 0.4, envMapIntensity: 1.7,
 });
 
 /** Customer pickup, nose toward -Z, open bed at the rear (+Z). */
 export function buildPickup(color: number): CustomerRig {
   const g = new THREE.Group();
-  const paint = new THREE.MeshStandardMaterial({ color, roughness: 0.32, metalness: 0.35 });
+  const paint = paintMat(color, 0.3);
   const wheels: THREE.Mesh[] = [];
   for (const sx of [-0.88, 0.88]) {
     for (const zz of [-1.75, 1.72]) {
@@ -3899,7 +4328,7 @@ export function buildPickup(color: number): CustomerRig {
 /** Customer SUV towing a utility trailer, nose toward -Z, trailer bed rear. */
 export function buildCarTrailer(color: number): CustomerRig {
   const g = new THREE.Group();
-  const paint = new THREE.MeshStandardMaterial({ color, roughness: 0.32, metalness: 0.35 });
+  const paint = paintMat(color, 0.3);
   const wheels: THREE.Mesh[] = [];
   for (const sx of [-0.86, 0.86]) {
     for (const zz of [-2.75, -1.15]) {
