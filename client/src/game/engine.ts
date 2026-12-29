@@ -508,16 +508,6 @@ export function pickLean(cgRight: number, bladesIn: number): number {
       (bladesIn < 2 ? Math.sign(cgRight || 1) * 0.13 : 0),
     -0.34, 0.34);
 }
-/**
- * Kingpin capture (David: line up to the kingpin, slide it into
- * the fifth wheel). Measured in the trailer's frame: `lat` =
- * fifth-wheel centre offset from the trailer centreline, `lon` =
- * fifth wheel ahead of the kingpin (positive = still approaching
- * from the nose side, 0 = pin at the jaw centre), `yaw` = heading
- * difference. The V-slot funnels a pin up to ~32cm off centre as
- * it slides in; beyond that the pin bumps the plate edge — no
- * lock, no invisible wall metres out.
- */
 export interface DispatchJob {
   id: string;
   kind: "pull" | "spot";
@@ -532,18 +522,6 @@ export interface DispatchJob {
   acceptedBy: string;
   version: number;
   createdAt: number;
-}
-export function assessCouple(q: {
-  lat: number; lon: number; yaw: number;
-}): "approach" | "funnel" | "lock" | "bump" {
-  const lat = Math.abs(q.lat);
-  const yaw = Math.abs(q.yaw);
-  if (q.lon > 1.6) return "approach"; // pin not at the plate yet
-  // hook from ANY angle (David): only centring on the kingpin
-  // matters, not how square the semi is to the trailer
-  if (q.lon <= 0.55 && lat > 0.75) return "bump"; // missed the slot
-  if (q.lon <= 0.12 && lat <= 0.22) return "lock";
-  return "funnel"; // pin in the V, sliding to centre
 }
 const MAX_MPH = 8;
 const STAGING_SLOTS: Array<[number, number]> = [
@@ -1258,9 +1236,17 @@ export function migrateHotas(h: HotasSettings): HotasSettings {
 }
 
 
+// dock high-bay colours (module scratch — no per-frame allocation)
+const WARM = new THREE.Color(0xffb45e);
+const RYG = [
+  new THREE.Color(0xff2a1e), // red
+  new THREE.Color(0xffc400), // yellow/gold
+  new THREE.Color(0x1ec84a), // green
+];
+
 /** Pooled point particles: one Points draw call, preallocated ring
  *  buffer, zero per-frame allocation. Dead particles park at y=-999.
- *  Used for fork-scrape dust/sparks, set-down dust, exhaust steam. */
+ *  Used for fork-scrape dust/sparks and set-down dust. */
 class FxPool {
   points: THREE.Points;
   private cap: number;
@@ -1733,13 +1719,16 @@ export class Game {
     moves: 0, pullUps: 0, square: 0, damage: 0, jobIdx: 0, lastDir: 0,
     beepT: 0, crashCd: 0, prevSpeed: 0, gear: 0, rpm: 900,
   };
-  // coupling / disconnect animation state (David): kingpin slides
-  // into the jaws and locks; on drop the character reaches under
-  // and pulls the release handle before the semi pulls away
-  private coupleAnim: { t: number; trailer: YardTrailer } | null = null;
+  // coupling / disconnect animation state (David): back under the
+  // nose, hook up — jaws swing shut, apron settles onto the plate,
+  // trailer eases the last bit onto the fifth wheel, clunk. No
+  // kingpin line-up mechanic (removed: it walled him out). On drop
+  // the character reaches under and pulls the release handle.
+  private coupleAnim: {
+    t: number; trailer: YardTrailer;
+    sx: number; sz: number; dx: number; dz: number;
+  } | null = null;
   private releaseAnim: { t: number } | null = null;
-  private coupleBumpCd = 0;
-  private kingpinGuide: THREE.Group | null = null;
   // live mirrors (David): rear-facing render targets on the semi +
   // forklift mirror glass, staggered + quality-scaled for FPS
   private mirrorFeeds: Array<{
@@ -1903,7 +1892,10 @@ export class Game {
   private fpsEma = 60;
   private lastDrawCalls = 0;
   private lastTris = 0;
-  private qualityStep = 0;
+  // Auto starts at step 2 (Balanced, no GTAO scene re-render) and
+  // earns its way up — starting at Ultra meant every shift opened
+  // with seconds of slideshow while the ladder walked down.
+  private qualityStep = 2;
   private qualityT = 0;
   private qualityGoodWindows = 0; // sustained-good count before stepping up
   // spectate (David): ride along with a teammate, Tab cycles
@@ -1914,7 +1906,10 @@ export class Game {
   private tmpV1 = new THREE.Vector3();
   private tmpV2 = new THREE.Vector3();
   private tmpQ1 = new THREE.Quaternion();
-  private qualityLabel = "Ultra";
+  private tmpColA = new THREE.Color();
+  private tmpColB = new THREE.Color();
+  private dockLightsWarm = false; // fixtures already at steady warm
+  private qualityLabel = "Balanced";
   // HDR post chain (GTAO/bloom/grade); null on software GL, which
   // keeps the direct renderer so audit VMs stay responsive
   private pipeline: PostPipeline | null = null;
@@ -1925,12 +1920,14 @@ export class Game {
   // the old 15fps slideshow at full res (David: menu very laggy)
   private perfMenu: boolean | null = null;
   private shadowT = 0;
+  private shadowFrame = 0; // gameplay shadow refreshes every 2nd frame
   private ambientAcc = 0; // NPC/AI updates run at 30Hz in the menu
   private dust: THREE.Points | null = null;
-  // pooled polish FX (dust/sparks/steam/tire marks/lens flare)
+  // pooled polish FX (dust/sparks/tire marks/lens flare).
+  // No exhaust smoke: David called it lame and a possible FPS
+  // drain, so the steam pool is gone, not just turned down.
   private fxDust!: FxPool;
   private fxSparks!: FxPool;
-  private fxSteam!: FxPool;
   private tireMarks!: TireMarks;
   private flare: THREE.Sprite | null = null;
   private flareGhost: THREE.Sprite | null = null;
@@ -2031,7 +2028,10 @@ export class Game {
     setLowDetail(this.softwareGL);
     this.renderer = new THREE.WebGLRenderer({
       canvas,
-      antialias: !this.softwareGL,
+      // the post chain renders into its own MSAA buffer, so canvas
+      // antialiasing only paid for a resolve nobody sees; software
+      // GL renders direct and can't afford it either
+      antialias: false,
       powerPreference: "high-performance",
       stencil: false,
     });
@@ -2195,7 +2195,7 @@ export class Game {
     const key = new THREE.DirectionalLight(0xffb37a, 2.55);
     key.position.set(-34, 30, -14);
     key.castShadow = true;
-    key.shadow.mapSize.set(3072, 3072);
+    key.shadow.mapSize.set(1536, 1536); // applyQuality resizes per step
     key.shadow.camera.left = -42;
     key.shadow.camera.right = 42;
     key.shadow.camera.top = 33;
@@ -2232,7 +2232,6 @@ export class Game {
     }
     this.fxDust = new FxPool(this.scene, 220, 0.34, 0xcbb59a, 0.3, false, -0.35, 1.6);
     this.fxSparks = new FxPool(this.scene, 140, 0.09, 0xffb347, 0.95, true, -5.5, 0.4);
-    this.fxSteam = new FxPool(this.scene, 160, 0.55, 0xdfe6ee, 0.16, false, 0.55, 1.1);
     this.tireMarks = new TireMarks(this.scene);
     this.flare = glowSprite(7, 0xffd9a0, 0);
     this.flare.renderOrder = 8;
@@ -2246,6 +2245,28 @@ export class Game {
       if (o instanceof THREE.Mesh) o.castShadow = false;
     });
     this.scene.add(this.warehouse.group);
+    // Freeze static matrices: the terminal is thousands of meshes
+    // and every render pass (main, shadow, GTAO, mirrors) used to
+    // recompose every local matrix. Compose once, then only the
+    // parts that actually move keep matrixAutoUpdate. Visibility
+    // and material changes don't need it; moving children of a
+    // live group still follow through matrixWorld.
+    this.warehouse.group.updateMatrixWorld(true);
+    {
+      const live = new Set<THREE.Object3D>([
+        ...this.warehouse.fans,
+        ...this.warehouse.officeDoors,
+      ]);
+      for (const d of this.warehouse.doors) {
+        live.add(d.shutterPanel);
+        live.add(d.shutterRoll);
+        live.add(d.trailerGroup);
+        live.add(d.deckBoard);
+      }
+      this.warehouse.group.traverse((o) => {
+        if (!live.has(o)) o.matrixAutoUpdate = false;
+      });
+    }
     for (const d of this.warehouse.doors) {
       // the trap trailer is already spotted, locked and chocked
       this.doorState.set(d.def.num, {
@@ -2433,6 +2454,9 @@ export class Game {
       this.brockLift.group.traverse((o) => {
         if (o instanceof THREE.Mesh) o.castShadow = false;
       });
+      // beacon mesh still pulses; the point light is off like the
+      // AI/remote lifts — every live light taxes every fragment
+      this.brockLift.beaconLight.visible = false;
       const liftLabel = nameSprite("DRIVER BROCK", "#ff8a7a");
       liftLabel.position.y = 2.85;
       this.brockLift.group.add(liftLabel);
@@ -2674,6 +2698,13 @@ export class Game {
       this.renderer.shadowMap.needsUpdate = true;
     }
     this.pipeline?.setQuality(step, this.perfMenu ?? true);
+    // high-bay light cones are big additive overdraw (27 of them);
+    // Medium and below keep the bulbs + real lights, drop the cones
+    const cones = this.qualityStep < 3;
+    for (const d of this.warehouse.dockLights) {
+      const cone = d.meshes[1];
+      if (cone) cone.visible = cones;
+    }
     this.resize();
   }
 
@@ -2684,6 +2715,11 @@ export class Game {
     this.graphicsMode = mode;
     if (mode !== "auto") {
       this.qualityStep = GRAPHICS_MODE_STEP[mode];
+    } else if (this.qualityStep < 2) {
+      // Auto never opens at Ultra/GTAO — it starts at Balanced and
+      // steps up only on sustained smooth frames (Ultra stays a
+      // deliberate pick in Settings)
+      this.qualityStep = 2;
     }
     this.qualityGoodWindows = 0;
     this.applyQuality();
@@ -3036,24 +3072,23 @@ export class Game {
     this.reggaeBlend = THREE.MathUtils.clamp(
       this.reggaeBlend + (reggae ? dt * 1.4 : -dt * 1.4), 0, 1);
     const b = Math.max(this.partyBlend, this.reggaeBlend);
-    const warm = new THREE.Color(0xffb45e);
+    // steady warm dock: nothing changes frame to frame, so don't
+    // rewrite 27 fixtures (and allocate a pile of Colors) per
+    // substep — only run while party/reggae colours are live or
+    // fading back to warm
+    if (b <= 0 && this.dockLightsWarm) return;
+    this.dockLightsWarm = b <= 0;
     const beat = 0.72 + Math.abs(Math.sin(this.elapsed * 6.3)) * 0.55;
-    const ryg = [
-      new THREE.Color(0xff2a1e), // red
-      new THREE.Color(0xffc400), // yellow/gold
-      new THREE.Color(0x1ec84a), // green
-    ];
     for (const d of this.warehouse.dockLights) {
       const hue = (this.elapsed * 0.14 + d.phase) % 1;
-      const partyCol = new THREE.Color().setHSL(hue, 0.92, 0.58);
+      this.tmpColA.setHSL(hue, 0.92, 0.58);
       // colours roll along the dock: fixture phase offsets the
       // red->yellow->green cycle, stepping on a slow groove
       const step = Math.floor(this.elapsed * 0.9 + d.phase * 3);
-      const reggaeCol = ryg[((step % 3) + 3) % 3] ??
-        new THREE.Color(0xff2a1e);
+      const reggaeCol = RYG[((step % 3) + 3) % 3] ?? WARM;
       const target = this.reggaeBlend > this.partyBlend
-        ? reggaeCol : partyCol;
-      const col = warm.clone().lerp(target, b);
+        ? reggaeCol : this.tmpColA;
+      const col = this.tmpColB.copy(WARM).lerp(target, b);
       d.bulb.emissive.copy(col);
       d.bulb.emissiveIntensity = 3.0 + b * 2.2 * beat;
       d.cone.color.copy(col);
@@ -3670,7 +3705,6 @@ export class Game {
   private updateFx(dt: number) {
     this.fxDust.update(dt);
     this.fxSparks.update(dt);
-    this.fxSteam.update(dt);
     this.tireMarks.update(dt);
     this.fxT -= dt;
     this.markT -= dt;
@@ -3693,25 +3727,6 @@ export class Game {
           this.fxDust.emit(tx, gy + 0.08, tz,
             -fwdX * 0.4, 0.25, -fwdZ * 0.4, 0.8);
         }
-      }
-      // exhaust steam: forklift under load / semi working
-      if (this.gameMode === "hostler" && !this.hostler.onFoot) {
-        const h = this.hostler;
-        if (Math.abs(h.speed) > 0.4 || h.coupled) {
-          const hx = -Math.sin(h.heading), hz = -Math.cos(h.heading);
-          this.fxSteam.emit(
-            h.x - hx * 0.4 + hz * 1.16, RAMP.yardY + 3.85,
-            h.z - hz * 0.4 - hx * 1.16,
-            (Math.random() - 0.5) * 0.3, 1.5, (Math.random() - 0.5) * 0.3,
-            1.15);
-        }
-      } else if (this.mode !== "foot" &&
-          (Math.abs(this.speed) > 2.2 || this.carrying)) {
-        this.fxSteam.emit(
-          this.pos.x - fwdX * 0.9 + fwdZ * 0.42, gy + 1.65,
-          this.pos.z - fwdZ * 0.9 - fwdX * 0.42,
-          (Math.random() - 0.5) * 0.2, 0.85, (Math.random() - 0.5) * 0.2,
-          0.9);
       }
     }
     // tire marks: hard steering at speed lays rubber (lift + semi)
@@ -5525,20 +5540,28 @@ export class Game {
   // shed first (GTAO, then bloom), resolution after.
   private adaptQuality(rawDt: number) {
     if (this.softwareGL || this.graphicsMode !== "auto") return;
-    // menu fps says nothing about gameplay fps — don't let the cheap
-    // menu render step quality up, then hitch when the shift starts
-    if (!this.running || this.paused) return;
+    if (this.paused) return;
     this.qualityT += Math.min(rawDt, 0.1);
-    if (this.qualityT < 1.4) return;
+    if (this.qualityT < 0.8) return;
     this.qualityT = 0;
-    if (this.fpsEma < 47 && this.qualityStep < QUALITY_STEPS.length - 1) {
-      this.qualityStep++;
+    if (this.fpsEma < 50 &&
+        this.qualityStep < QUALITY_STEPS.length - 1) {
+      // drop hard when it's really struggling — one polite step
+      // every 1.4s left whole shifts running at slideshow speed.
+      // The menu may shed too (its render is cheaper than the
+      // shift's, so a laggy menu means a worse shift), it just
+      // never steps quality up.
+      const drop = this.fpsEma < 26 ? 3 : this.fpsEma < 38 ? 2 : 1;
+      this.qualityStep = Math.min(
+        QUALITY_STEPS.length - 1, this.qualityStep + drop);
       this.qualityGoodWindows = 0;
-    } else if (this.fpsEma > 59 && this.qualityStep > 0) {
-      // only step back up after two sustained-good windows, so a
-      // quiet corner doesn't bounce the resolution (and hitch)
+    } else if (this.running && this.fpsEma > 59 &&
+        this.qualityStep > 1) {
+      // step back up only after three sustained-good windows, and
+      // Auto tops out at step 1 — Ultra's GTAO is a manual pick,
+      // so a quiet corner can't bounce the game into it mid-shift
       this.qualityGoodWindows++;
-      if (this.qualityGoodWindows < 2) return;
+      if (this.qualityGoodWindows < 3) return;
       this.qualityGoodWindows = 0;
       this.qualityStep--;
     } else {
@@ -5578,10 +5601,14 @@ export class Game {
     this.raf = requestAnimationFrame(this.loop);
     const now = performance.now();
     const rawDt = (now - this.lastT) / 1000;
-    let dt = Math.min(0.05, rawDt);
+    // cap sim time at 1/30: at low FPS the old 0.05 cap ran three
+    // full AI/physics substeps per frame, which made the next
+    // frame later still — a death spiral. Slight slow-mo under
+    // 30fps beats compounding lag.
+    let dt = Math.min(1 / 30, rawDt);
     this.lastT = now;
     if (rawDt > 0.001 && rawDt < 0.5) {
-      this.fpsEma += (1 / rawDt - this.fpsEma) * 0.05;
+      this.fpsEma += (1 / rawDt - this.fpsEma) * 0.08;
     }
     this.adaptQuality(rawDt);
     try {
@@ -5592,11 +5619,11 @@ export class Game {
       const menuPerf = !this.running || this.paused;
       if (menuPerf !== this.perfMenu) {
         this.perfMenu = menuPerf;
-        // menu: lower buffer ceiling, no GTAO, and stop
-        // re-rendering the shadow map every frame (refreshed
-        // below at 4Hz — plenty for a slowly turning preview).
-        // Gameplay restores the full ladder step.
-        this.renderer.shadowMap.autoUpdate = !menuPerf;
+        // menu: lower buffer ceiling, no GTAO. The shadow map is
+        // never auto-updated: menu refreshes it at 4Hz below,
+        // gameplay every other frame — a one-frame-old shadow is
+        // invisible, re-rendering it every frame is not free.
+        this.renderer.shadowMap.autoUpdate = false;
         this.renderer.shadowMap.needsUpdate = true;
         this.applyQuality();
       }
@@ -5615,6 +5642,10 @@ export class Game {
           const step = Math.min(dt, 1 / 60);
           this.update(step);
           dt -= step;
+        }
+        this.shadowFrame += 1;
+        if (this.shadowFrame % 2 === 0) {
+          this.renderer.shadowMap.needsUpdate = true;
         }
       }
       // render every frame (the old 66ms menu throttle made the
@@ -13846,7 +13877,7 @@ export class Game {
         Math.max(0.01, geo.parameters.height ?? 0.46);
       this.mirrorFeeds.push({
         mesh, side, vehicle, rt: null,
-        cam: new THREE.PerspectiveCamera(fov, aspect, 0.08, 220),
+        cam: new THREE.PerspectiveCamera(fov, aspect, 0.08, 110),
         mat: new THREE.MeshBasicMaterial({ toneMapped: false }),
         fallback: mesh.material as THREE.Material,
       });
@@ -13855,10 +13886,13 @@ export class Game {
     for (const m of this.player.mirrors) add(m, "lift");
   }
   private mirrorQuality(): { w: number; h: number; every: number } | null {
+    // every mirror refresh is a full extra scene render, so even
+    // Ultra staggers them — alternating glass at half rate reads
+    // the same from the seat and halves that pass
     if (this.softwareGL || this.qualityStep >= 5) return null;
-    if (this.qualityStep >= 4) return { w: 96, h: 168, every: 3 };
-    if (this.qualityStep >= 3) return { w: 128, h: 224, every: 2 };
-    return { w: 160, h: 280, every: 1 };
+    if (this.qualityStep >= 4) return { w: 96, h: 168, every: 4 };
+    if (this.qualityStep >= 2) return { w: 128, h: 224, every: 3 };
+    return { w: 160, h: 280, every: 2 };
   }
   private updateMirrors() {
     const q = this.mirrorQuality();
@@ -13926,7 +13960,8 @@ export class Game {
     // hide HUD-world helpers + the glass itself for the mirror pass
     const hidden: THREE.Object3D[] = [];
     for (const o of [this.marker, this.destBeacon, this.spotGuide,
-      this.kingpinGuide, ...this.rearGuides,
+      ...this.rearGuides,
+      this.dust, this.precip, this.fxDust.points, this.fxSparks.points,
       ...feeds.map((f) => f.mesh)]) {
       if (o && o.visible) { o.visible = false; hidden.push(o); }
     }
@@ -14033,33 +14068,6 @@ export class Game {
     beacon.visible = false;
     this.scene.add(beacon);
     this.destBeacon = beacon;
-    // kingpin alignment guide: centre rails + V funnel + pin ring,
-    // laid on the yard from the trailer nose to the kingpin while
-    // bobtailing up to hook (David: line it up to the kingpin)
-    const kg = new THREE.Group();
-    const kgMat = () => new THREE.MeshBasicMaterial({
-      color: 0xf5c518, transparent: true, opacity: 0.8,
-      depthWrite: false,
-    });
-    for (const nm of ["railL", "railR", "centre", "funL", "funR"]) {
-      const bar = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.04, 1), kgMat());
-      bar.name = nm;
-      bar.renderOrder = 3;
-      kg.add(bar);
-    }
-    const pinRing = new THREE.Mesh(
-      new THREE.RingGeometry(0.3, 0.42, 28),
-      new THREE.MeshBasicMaterial({
-        color: 0x2eff6a, transparent: true, opacity: 0.9,
-        side: THREE.DoubleSide, depthWrite: false,
-      }));
-    pinRing.rotation.x = -Math.PI / 2;
-    pinRing.name = "pinRing";
-    pinRing.renderOrder = 3;
-    kg.add(pinRing);
-    kg.visible = false;
-    this.scene.add(kg);
-    this.kingpinGuide = kg;
     this.setupMirrors();
     this.resetHostlerJobs();
   }
@@ -14249,13 +14257,9 @@ export class Game {
     const kp = this.trailerKingpin(t);
     const kd = Math.hypot(fw.x - kp.x, fw.z - kp.z);
     if (kd < 9) {
-      const lat = (fw.x - kp.x) * Math.cos(t.heading) -
-        (fw.z - kp.z) * Math.sin(t.heading);
-      return Math.abs(lat) < 0.35
-        ? `Lined up on ${t.num}'s kingpin ✓ — back straight under, jaws lock at the clunk (${kd.toFixed(1)}m, ${t.weightLb.toLocaleString()} lb ${t.loadState})`
-        : `Kingpin ${kd.toFixed(1)}m out, ${Math.abs(lat).toFixed(1)}m ${lat > 0 ? "right" : "left"} of centre — line the fifth wheel up on it`;
+      return `Back under ${t.num}'s nose and hook up [SPACE] (${kd.toFixed(1)}m, ${t.weightLb.toLocaleString()} lb ${t.loadState})`;
     }
-    return `Dispatch: ${t.num} in ${t.spot} → ${job.toLabel} (${t.weightLb.toLocaleString()} lb, ${t.loadState}). Line up on the kingpin guide and back under its nose`;
+    return `Dispatch: ${t.num} in ${t.spot} → ${job.toLabel} (${t.weightLb.toLocaleString()} lb, ${t.loadState}). Back under its nose and hook up`;
   }
   /** World position of a trailer-local point (forward = -Z local). */
   private trailerPoint(t: YardTrailer, lx: number, lz: number) {
@@ -14336,7 +14340,8 @@ export class Game {
       }
       return best;
     }
-    if (Math.abs(h.speed) > 0.4) return null;
+    if (h.coupled && Math.abs(h.speed) > 0.4) return null;
+    if (!h.coupled && (h.speed > 0.4 || h.speed < -2.4)) return null;
     if (h.coupled) {
       const t = h.coupled;
       if (!t.tugTested) {
@@ -14375,26 +14380,62 @@ export class Game {
           false),
       };
     }
-    // coupling is physical now: line up on the guide and back
-    // straight under — the pin funnels into the jaws and locks
-    const fw = this.fifthWheelPos();
-    for (const t of this.yardTrailers) {
-      const kp = this.trailerKingpin(t);
-      const d = Math.hypot(fw.x - kp.x, fw.z - kp.z);
-      if (d < 2.2) {
-        return {
-          label: `Back straight under ${t.num} — kingpin locks in the jaws`,
-          run: () => this.showToast(
-            `Centre the fifth wheel on the green guide and back under ${t.num} — you'll feel the clunk.`,
-            false),
-        };
-      }
+    // Hook up the old way (David): back under the nose, hit SPACE,
+    // watch it hook. Generous radius, any reasonable angle — no
+    // lining up on a guide, no slot to miss.
+    const t = this.hookableTrailer(3.4);
+    if (t) {
+      return {
+        label: `Hook up to ${t.num}`,
+        run: () => this.startCouple(t),
+      };
     }
     return null;
   }
-  /** Lock the jaws on a trailer the semi has physically backed
-   *  under (capture funnel did the aligning). Tug test stays a
-   *  separate SPACE step — David's procedure, not auto-passed. */
+  /** Nearest trailer the bobtail semi can hook right now: fifth
+   *  wheel near its kingpin, roughly under the nose, semi pointing
+   *  the trailer's way (backing in, not driving past its side). */
+  private hookableTrailer(maxDist: number): YardTrailer | null {
+    const h = this.hostler;
+    if (h.coupled || this.coupleAnim) return null;
+    const fw = this.fifthWheelPos();
+    let best: YardTrailer | null = null;
+    let bestD = maxDist;
+    for (const t of this.yardTrailers) {
+      if (!t.group.visible || t.spot === "offsite") continue;
+      const kp = this.trailerKingpin(t);
+      const d = Math.hypot(fw.x - kp.x, fw.z - kp.z);
+      if (d >= bestD) continue;
+      const dx = fw.x - t.x;
+      const dz = fw.z - t.z;
+      const lx = dx * Math.cos(t.heading) - dz * Math.sin(t.heading);
+      const lz = dx * Math.sin(t.heading) + dz * Math.cos(t.heading);
+      if (Math.abs(lx) > 2.4 || lz < -t.halfLen - 2.5 ||
+          lz > -t.kingpin + 2.2) continue;
+      let yaw = h.heading - t.heading;
+      while (yaw > Math.PI) yaw -= Math.PI * 2;
+      while (yaw < -Math.PI) yaw += Math.PI * 2;
+      if (Math.cos(yaw) < 0.2) continue;
+      best = t;
+      bestD = d;
+    }
+    return best;
+  }
+  /** Start the hook-up animation: semi stops, jaws swing shut,
+   *  apron settles, trailer eases onto the fifth wheel, clunk. */
+  private startCouple(t: YardTrailer) {
+    const fw = this.fifthWheelPos();
+    const kp = this.trailerKingpin(t);
+    this.coupleAnim = {
+      t: 0, trailer: t, sx: t.x, sz: t.z,
+      dx: fw.x - kp.x, dz: fw.z - kp.z,
+    };
+    this.hostler.speed = 0;
+    this.audio.clank();
+    this.emitHud();
+  }
+  /** Lock the jaws once the hook-up animation lands. Tug test
+   *  stays a separate SPACE step — David's procedure. */
   private finalizeCouple(t: YardTrailer) {
     const h = this.hostler;
     const job = this.hostlerJobs[h.jobIdx];
@@ -14525,8 +14566,10 @@ export class Game {
     } else {
       rig.operator.visible = true;
       if (this.coupleAnim) {
-        // kingpin slides home: jaws swing shut, apron settles onto
-        // the plate, then the lock clunks (tug test is separate)
+        // hook-up animation (David): jaws swing shut, apron settles
+        // onto the plate, trailer eases the last bit so the pin
+        // lands in the jaws, then the lock clunks (tug test is
+        // still its own SPACE step)
         const ca = this.coupleAnim;
         ca.t += dt / 1.1;
         const k = Math.min(1, ca.t);
@@ -14535,15 +14578,23 @@ export class Game {
           const jaw = rig.fifthWheel.getObjectByName(nm);
           if (jaw) jaw.rotation.y = sd * (-0.55 + ease * 0.49);
         }
-        ca.trailer.group.position.y =
-          RAMP.yardY + 0.06 * ease + Math.sin(ease * Math.PI) * 0.035;
+        ca.trailer.x = ca.sx + ca.dx * ease;
+        ca.trailer.z = ca.sz + ca.dz * ease;
+        ca.trailer.group.position.set(
+          ca.trailer.x,
+          RAMP.yardY + 0.06 * ease + Math.sin(ease * Math.PI) * 0.035,
+          ca.trailer.z);
         rig.fifthWheel.rotation.x = (1 - ease) * 0.14;
         if (ca.t >= 1) {
           this.coupleAnim = null;
           this.finalizeCouple(ca.trailer);
         }
       }
-      const input = this.inputAxis();
+      const rawInput = this.inputAxis();
+      // no driving off mid-hook: the animation owns the semi
+      const input = this.coupleAnim
+        ? { ...rawInput, drive: 0, steer: 0 }
+        : rawInput;
       const t = h.coupled;
       const ready = !t || (t.gladHands && !t.gearDown && !t.chocked && t.tugTested);
       // Semi speed (David: hostler needs to be QUICK, co-op depends
@@ -14793,12 +14844,17 @@ export class Game {
           h.x += plx * oc + plz * os;
           h.z += -plx * os + plz * oc;
         };
+        // bobtailing up to hook this trailer: the slide-under is
+        // OPEN — no side-rail or landing-gear pushes (that was the
+        // invisible wall). Only the cab itself can't drive through
+        // the van body, and with a tighter pad than before.
+        const hookApproach = !h.coupled && other.spot !== "offsite";
         tractorCircles.forEach((c, ci) => {
           const { lx, lz } = toLocal(c.x, c.z);
           if (ci === 0) {
             // cab: full-length solid rect, push out the short way
-            const ex = 1.3 + 1.05;
-            const ez = other.halfLen + 1.05;
+            const ex = hookApproach ? 1.95 : 1.3 + 1.05;
+            const ez = other.halfLen + (hookApproach ? 0.55 : 1.05);
             if (Math.abs(lx) < ex && Math.abs(lz) < ez) {
               const px = ex - Math.abs(lx);
               const pz = ez - Math.abs(lz);
@@ -14811,6 +14867,7 @@ export class Game {
             }
             return;
           }
+          if (hookApproach) return; // frame slides under freely
           // frame circles: solid side rails either side of the
           // open centre channel (|lx| < 1.05 slides under freely)
           for (const sd of [-1, 1]) {
@@ -14849,44 +14906,11 @@ export class Game {
             }
           }
         });
-        // kingpin capture: funnel into the jaws, bump if misaligned
-        if (!h.coupled && !this.coupleAnim && other.spot !== "offsite") {
-          const fw = this.fifthWheelPos();
-          const fl = toLocal(fw.x, fw.z);
-          const lon = -other.kingpin - fl.lz;
-          let yaw = h.heading - other.heading;
-          while (yaw > Math.PI) yaw -= Math.PI * 2;
-          while (yaw < -Math.PI) yaw += Math.PI * 2;
-          const verdict = assessCouple({ lat: fl.lx, lon, yaw });
-          if (verdict === "funnel" && h.speed < 0) {
-            // V-slot centres the pin as it slides in; creep speed.
-            // Heading eases toward the trailer too, so hooking from
-            // any angle converges instead of wedging (David).
-            const k = Math.min(1, dt * 3.2);
-            pushWorld(-fl.lx * k, 0);
-            let dh = other.heading - h.heading;
-            while (dh > Math.PI) dh -= Math.PI * 2;
-            while (dh < -Math.PI) dh += Math.PI * 2;
-            h.heading += dh * Math.min(1, dt * 1.6);
-            h.speed = Math.max(h.speed, -1.15);
-          } else if (verdict === "bump" && lon < 0.55 && lon > -0.35 &&
-              h.speed < -0.05) {
-            // pin hit the plate edge: stop dead, no lock — pull up
-            // and line up again (only at the plate, never far out)
-            h.speed = 0;
-            pushWorld(0, -0.06);
-            if (this.elapsed > this.coupleBumpCd) {
-              this.coupleBumpCd = this.elapsed + 3;
-              this.audio.thud(true);
-              this.showToast(
-                `Kingpin missed the slot on ${other.num} — pull up, centre the fifth wheel on the guide, back straight under.`,
-                true);
-            }
-          } else if (verdict === "lock" && h.speed > -1.25) { // locks while creeping in the funnel, not only dead-stopped
-            this.coupleAnim = { t: 0, trailer: other };
-            h.speed = 0;
-            this.audio.clank();
-          }
+        // backed right under the nose: hook it, with the
+        // animation — no slot to miss, no bump wall (David)
+        if (!h.coupled && !this.coupleAnim && h.speed < 0.4 &&
+            h.speed > -2.4 && this.hookableTrailer(1.6) === other) {
+          this.startCouple(other);
         }
       }
       // trailer articulation (kingpin/axle constraint — real jackknife
@@ -15002,51 +15026,6 @@ export class Game {
         this.destBeacon.position.set(bt.x, RAMP.yardY, bt.z);
         const pulse = 1 + Math.sin(this.elapsed * 3.2) * 0.08;
         this.destBeacon.scale.set(pulse, 1, pulse);
-      }
-    }
-    // kingpin alignment guide while bobtailing up to hook
-    if (this.kingpinGuide) {
-      const kg = this.kingpinGuide;
-      const showKg = !!job && !h.coupled && !!jobTrailer &&
-        this.running && this.gameMode === "hostler" && !h.onFoot;
-      kg.visible = showKg;
-      if (showKg && jobTrailer) {
-        const t = jobTrailer;
-        kg.position.set(t.x, RAMP.yardY + 0.05, t.z);
-        kg.rotation.y = t.heading;
-        const fw = this.fifthWheelPos();
-        const dx = fw.x - t.x;
-        const dz = fw.z - t.z;
-        const lat = dx * Math.cos(t.heading) - dz * Math.sin(t.heading);
-        const col = Math.abs(lat) < 0.16 ? 0x2eff6a
-          : Math.abs(lat) < 0.34 ? 0xffb020 : 0xff5040;
-        const railLen = t.halfLen + 5.35 - t.kingpin;
-        const railMidZ = -t.kingpin + 0.35 - railLen / 2;
-        for (const [nm, rx, op] of [
-          ["railL", -0.34, 0.85], ["railR", 0.34, 0.85], ["centre", 0, 0.35],
-        ] as const) {
-          const bar = kg.getObjectByName(nm) as THREE.Mesh | undefined;
-          if (!bar) continue;
-          bar.position.set(rx, 0, railMidZ);
-          bar.scale.set(nm === "centre" ? 0.55 : 1, 1, railLen);
-          const m = bar.material as THREE.MeshBasicMaterial;
-          m.color.setHex(col);
-          m.opacity = op * (0.75 + Math.sin(this.elapsed * 4) * 0.25);
-        }
-        for (const [nm, sd] of [["funL", -1], ["funR", 1]] as const) {
-          const bar = kg.getObjectByName(nm) as THREE.Mesh | undefined;
-          if (!bar) continue;
-          const ax = sd * 0.95;
-          const az = -t.kingpin - 1.7;
-          const bx = sd * 0.34;
-          const bz = -t.kingpin + 0.3;
-          bar.position.set((ax + bx) / 2, 0, (az + bz) / 2);
-          bar.scale.set(1, 1, Math.hypot(bx - ax, bz - az));
-          bar.rotation.y = Math.atan2(bx - ax, bz - az);
-          (bar.material as THREE.MeshBasicMaterial).color.setHex(col);
-        }
-        const ring = kg.getObjectByName("pinRing");
-        if (ring) ring.position.set(0, 0.02, -t.kingpin);
       }
     }
     // target outline + rear guide lines while coupled to the job van

@@ -37,13 +37,18 @@ export interface QualityStep {
   shadow: number;
 }
 
+// Retuned for FPS (David: "fps is terrible"): GTAO re-renders the
+// whole scene and full-res bloom/MSAA/shadows stack up fast, so
+// every step now runs the expensive passes at half res or off and
+// shadow maps top out at 2048. Ultra is still the pretty one —
+// it's just no longer allowed to melt the frame rate by default.
 export const QUALITY_STEPS: QualityStep[] = [
-  { label: "Ultra", maxW: 2560, maxH: 1440, prCap: 2, ao: 1, bloom: 1, shadow: 3072 },
-  { label: "High", maxW: 2240, maxH: 1260, prCap: 1.75, ao: 0.5, bloom: 1, shadow: 2048 },
-  { label: "High", maxW: 1920, maxH: 1080, prCap: 1.5, ao: 0, bloom: 1, shadow: 2048 },
-  { label: "Medium", maxW: 1600, maxH: 900, prCap: 1.25, ao: 0, bloom: 0.5, shadow: 1536 },
-  { label: "Low", maxW: 1366, maxH: 768, prCap: 1, ao: 0, bloom: 0, shadow: 1536 },
-  { label: "Low", maxW: 1152, maxH: 648, prCap: 0.85, ao: 0, bloom: 0, shadow: 1024 },
+  { label: "Ultra", maxW: 2560, maxH: 1440, prCap: 1.5, ao: 0.5, bloom: 0.5, shadow: 2048 },
+  { label: "High", maxW: 1920, maxH: 1080, prCap: 1.25, ao: 0.5, bloom: 0.5, shadow: 2048 },
+  { label: "Balanced", maxW: 1920, maxH: 1080, prCap: 1.25, ao: 0, bloom: 0.5, shadow: 1536 },
+  { label: "Medium", maxW: 1600, maxH: 900, prCap: 1, ao: 0, bloom: 0.5, shadow: 1024 },
+  { label: "Low", maxW: 1366, maxH: 768, prCap: 1, ao: 0, bloom: 0, shadow: 1024 },
+  { label: "Low", maxW: 1152, maxH: 648, prCap: 0.85, ao: 0, bloom: 0, shadow: 768 },
 ];
 
 /** Fixed graphics modes pin one ladder step; Auto walks the ladder. */
@@ -246,11 +251,13 @@ export class PostPipeline {
     scene: THREE.Scene,
     camera: THREE.PerspectiveCamera,
   ) {
-    // HDR buffer with 4x MSAA: the composer would otherwise throw
-    // away the canvas antialiasing and every mast edge would crawl
+    // HDR buffer with 2x MSAA: the composer would otherwise throw
+    // away antialiasing and every mast edge would crawl. 2x (was
+    // 4x) — at these buffer sizes the grade pass's sharpen hides
+    // the difference and the resolve bandwidth halves.
     const rt = new THREE.WebGLRenderTarget(1280, 720, {
       type: THREE.HalfFloatType,
-      samples: 4,
+      samples: 2,
     });
     this.composer = new EffectComposer(renderer, rt);
     this.composer.addPass(new RenderPass(scene, camera));
@@ -264,7 +271,7 @@ export class PostPipeline {
       thickness: 0.7,
       distanceFallOff: 1.0,
       scale: 1.1,
-      samples: 16,
+      samples: 8,
     });
     this.ao.updatePdMaterial({ radius: 6 });
     this.composer.addPass(this.ao);

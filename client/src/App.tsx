@@ -59,7 +59,7 @@ const GRAPHICS_OPTIONS: Array<{
 }> = [
   { id: "auto", label: "Auto", blurb: "holds smooth frames" },
   { id: "ultra", label: "Ultra", blurb: "GTAO + bloom, 1440p" },
-  { id: "high", label: "High", blurb: "GTAO + bloom, 1080p+" },
+  { id: "high", label: "High", blurb: "GTAO + bloom, 1080p" },
   { id: "medium", label: "Medium", blurb: "bloom, 900p" },
   { id: "low", label: "Low", blurb: "weak GPUs" },
 ];
