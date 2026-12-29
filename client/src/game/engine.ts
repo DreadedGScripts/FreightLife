@@ -1729,6 +1729,16 @@ export class Game {
     sx: number; sz: number; dx: number; dz: number;
   } | null = null;
   private releaseAnim: { t: number } | null = null;
+  // tug test (David: "tug test isnt working"): the old step was
+  // SPACE-only, but hostlerAction() returns null above 0.4 m/s —
+  // and pulling forward to tug caps at 0.55 m/s creep, so the
+  // natural tug (pull!) disabled the only button that counted,
+  // while the trailer dragged along behind. Now the trailer stays
+  // LOCKED (brakes/chocks/gear) and pulling forward strains
+  // against it; ~0.6s of pull (or SPACE at any creep speed)
+  // proves the lock and completes the step.
+  private tugStrain = 0;
+  private tugAnchor: { x: number; z: number } | null = null;
   // live mirrors (David): rear-facing render targets on the semi +
   // forklift mirror glass, staggered + quality-scaled for FPS
   private mirrorFeeds: Array<{
@@ -2374,9 +2384,9 @@ export class Game {
     // it was facing downwards). His patrol arm rides at rotation.x
     // 0.85, so the board counter-rotates -1.15 to sit at a reading
     // tilt in his left hand instead of tipping its face at the floor.
-    clipboard.position.set(-0.03, -0.68, -0.09);
+    clipboard.position.set(0.005, -0.32, -0.08);
     clipboard.rotation.x = -1.15;
-    this.supervisor.armL.add(clipboard);
+    this.supervisor.elbowL.add(clipboard);
     const supRadio = rbox(0.08, 0.17, 0.05, MAT.blackPlastic, 0.12, 0.5, -0.155, 0.015);
     this.supervisor.torso.add(supRadio);
     this.supervisor.torso.add(cyl(0.007, 0.01, 0.2, MAT.blackPlastic, 0.1, 0.68, -0.155, 8));
@@ -2388,15 +2398,15 @@ export class Game {
           sx * 0.115, 0.0, 0.01));
       }
       const sleeve = cyl(0.052, 0.047, 0.3,
-        mat(0x2e3a4a, 0.85), 0.035, -0.5, -0.01, 12);
-      this.supervisor.armR.add(sleeve);
+        mat(0x2e3a4a, 0.85), 0, -0.14, 0, 12);
+      this.supervisor.elbowR.add(sleeve);
       const watch = new THREE.Mesh(
         new THREE.TorusGeometry(0.048, 0.016, 8, 18), MAT.blackPlastic);
-      watch.position.set(-0.035, -0.64, -0.01);
+      watch.position.set(0, -0.28, 0);
       watch.rotation.x = Math.PI / 2;
-      this.supervisor.armL.add(watch);
-      this.supervisor.armL.add(rbox(0.045, 0.055, 0.02,
-        mat(0x1c2733, 0.3, 0.5), -0.035, -0.64, -0.055, 0.006));
+      this.supervisor.elbowL.add(watch);
+      this.supervisor.elbowL.add(rbox(0.045, 0.055, 0.02,
+        mat(0x1c2733, 0.3, 0.5), 0, -0.28, -0.045, 0.006));
       const keys = new THREE.Group();
       keys.position.set(0.17, 0.02, -0.1);
       keys.add(ball(0.028, MAT.chrome, 0, 0, 0));
@@ -2511,31 +2521,31 @@ export class Game {
       const watch = new THREE.Mesh(
         new THREE.TorusGeometry(0.042, 0.014, 8, 18),
         mat(0xe8b4c8, 0.6));
-      watch.position.set(-0.035, -0.64, -0.01);
+      watch.position.set(0, -0.28, 0);
       watch.rotation.x = Math.PI / 2;
-      this.chantelle.armL.add(watch);
+      this.chantelle.elbowL.add(watch);
       const bracelet = new THREE.Mesh(
         new THREE.TorusGeometry(0.04, 0.008, 8, 18), gold);
-      bracelet.position.set(0.035, -0.6, -0.01);
+      bracelet.position.set(0, -0.24, 0);
       bracelet.rotation.x = Math.PI / 2;
-      this.chantelle.armR.add(bracelet);
+      this.chantelle.elbowR.add(bracelet);
     }
     const chantelleLabel = nameSprite("CHANTELLE", "#ffb3d9");
     chantelleLabel.position.y = 2.2;
     this.chantelle.group.add(chantelleLabel);
     // clipboard in her left hand, cigarette in her right (out when smoking)
     const chClip = makeClipboard(0.26, 0.36);
-    chClip.position.set(-0.045, -0.78, -0.08);
+    chClip.position.set(-0.01, -0.42, -0.07);
     chClip.rotation.x = -0.3;
-    this.chantelle.armL.add(chClip);
+    this.chantelle.elbowL.add(chClip);
     this.chantelleCig = new THREE.Group();
-    this.chantelleCig.position.set(0.045, -0.72, -0.06);
+    this.chantelleCig.position.set(0.01, -0.36, -0.05);
     const cig = cyl(0.008, 0.008, 0.09, MAT.whitePaint, 0, 0, -0.04, 8);
     cig.rotation.x = Math.PI / 2;
     this.chantelleCig.add(cig);
     this.chantelleCig.add(ball(0.011, mat(0xff6200, 0.4), 0, 0, -0.09));
     this.chantelleCig.visible = false;
-    this.chantelle.armR.add(this.chantelleCig);
+    this.chantelle.elbowR.add(this.chantelleCig);
     this.chantelleSmoke = new THREE.Group();
     const smokeMat = new THREE.MeshStandardMaterial({
       color: 0xe8ecef, transparent: true, opacity: 0.42, roughness: 1,
@@ -2835,6 +2845,11 @@ export class Game {
     }
     if (k === this.binds.mount && !this.droneMode) this.toggleMount();
     if ((k === " " || k === "enter") && !this.droneMode) this.pressAction();
+    // X works the hostler procedure too (tug / hook-up / release
+    // pull on foot) — side-shift is a forklift bind, unused here
+    if (k === "x" && this.gameMode === "hostler" && !this.droneMode) {
+      this.pressAction();
+    }
   };
   private onKeyUp = (e: KeyboardEvent) => {
     this.keys.delete(e.key.toLowerCase());
@@ -6199,7 +6214,11 @@ export class Game {
       w.torso.position.y = 0.82 - 0.16 * reach;
       w.armR.rotation.x = 1.25 * reach; // arm forward under trailer
       w.armR.rotation.z = -0.25 * reach;
+      w.elbowR.rotation.x = 0.2 + (1 - reach) * 0.5 + pull * 0.55;
       w.armL.rotation.x = -0.45 * reach;
+      w.elbowL.rotation.x = 0.2 + reach * 0.7; // bracing hand
+      w.kneeL.rotation.x = -0.05 - reach * 0.4; // crouch under apron
+      w.kneeR.rotation.x = -0.05 - reach * 0.25;
       w.head.rotation.x = -0.3 * reach;
       // handle slides out toward his hand, jaws swing open
       rig.releaseHandle.position.x = -0.58 - pull * 0.34;
@@ -6286,6 +6305,7 @@ export class Game {
     if (carrying) {
       w.armL.rotation.x = 2.75;
       w.armR.rotation.x = 2.75;
+      w.elbowL.rotation.x = 0.35; w.elbowR.rotation.x = 0.35;
       const fx = -Math.sin(this.footHeading);
       const fz = -Math.cos(this.footHeading);
       this.carriedBoard.position.set(
@@ -6527,6 +6547,7 @@ export class Game {
     } else if (c.state === "waiting") {
       c.waitT += dt;
       c.person.armR.rotation.x = 2.6 + Math.sin(this.elapsed * 5) * 0.45; // waving
+      c.person.elbowR.rotation.x = 0.35 + Math.abs(Math.sin(this.elapsed * 5)) * 0.5;
       c.person.group.rotation.y = Math.atan2(
         -(this.pos.x - SAFE_ZONE.x), -(this.pos.z - SAFE_ZONE.z),
       );
@@ -8482,8 +8503,12 @@ export class Game {
     } else {
       rig.armL.rotation.set(-0.55, 0, 0.5);
       rig.armR.rotation.set(-0.55, 0, -0.5);
+      rig.elbowL.rotation.x = 1.85;
+      rig.elbowR.rotation.x = 1.95;
       rig.legL.rotation.x = 0.08;
       rig.legR.rotation.x = -0.08;
+      rig.kneeL.rotation.x = -0.1;
+      rig.kneeR.rotation.x = -0.18;
       rig.head.rotation.y = sheeshing
         ? Math.sin(this.elapsed * 9) * 0.22 : 0;
       rig.torso.rotation.x = -0.04;
@@ -8527,6 +8552,10 @@ export class Game {
       rig.head.position.y = 1.62 - bend * 0.18;
       rig.legL.rotation.x = 0.12;
       rig.legR.rotation.x = -0.12;
+      rig.kneeL.rotation.x = -0.3;
+      rig.kneeR.rotation.x = -0.18;
+      rig.elbowL.rotation.x = 0.35 + bend * 0.5;
+      rig.elbowR.rotation.x = 0.6; // Bud Light held clear
       rig.head.rotation.x = -bend * 0.7;
       if (b.pauseT <= 0) b.workT = 0;
       return;
@@ -8554,6 +8583,7 @@ export class Game {
     rig.group.rotation.y = b.dir > 0 ? -Math.PI / 2 : Math.PI / 2;
     animateWalk(rig, b.phase, 0.85);
     rig.armR.rotation.x *= 0.35; // Bud Light hand stays steadier
+    rig.elbowR.rotation.x = 0.62; // can carried at waist height
   }
 
   /**
@@ -8603,6 +8633,10 @@ export class Game {
       rig.armR.rotation.z = -0.4 - Math.cos(beat) * 0.25;
       rig.legL.rotation.x = Math.sin(beat) * 0.45;
       rig.legR.rotation.x = -Math.sin(beat) * 0.45;
+      rig.elbowL.rotation.x = 0.5 + Math.max(0, Math.sin(beat)) * 0.7;
+      rig.elbowR.rotation.x = 0.5 + Math.max(0, -Math.sin(beat)) * 0.7;
+      rig.kneeL.rotation.x = -(0.18 + Math.max(0, Math.cos(beat)) * 0.55);
+      rig.kneeR.rotation.x = -(0.18 + Math.max(0, -Math.cos(beat)) * 0.55);
       rig.head.rotation.z = Math.sin(beat) * 0.16;
       rig.head.rotation.x = -0.1;
       this.chantelleCig.visible = false;
@@ -8647,18 +8681,24 @@ export class Game {
       if (cycle > 8.2) {
         // radio check
         rig.armR.rotation.x = 2.25;
+        rig.elbowR.rotation.x = 1.6; // radio to her ear
         rig.armL.rotation.x = 0.7;
+        rig.elbowL.rotation.x = 0.8;
         rig.head.rotation.z = 0.16;
       } else if (cycle > 5.6) {
         // clipboard check
         rig.armL.rotation.x = 1.05;
+        rig.elbowL.rotation.x = 0.65; // clipboard up to read
         rig.armR.rotation.x = 0.55 + Math.sin(c.phase * 7) * 0.08;
+        rig.elbowR.rotation.x = 0.9;
         rig.head.rotation.x = -0.32;
         rig.head.rotation.z = 0;
       } else {
         // typing at the monitor
-        rig.armL.rotation.x = 0.92 + Math.sin(c.phase * 11) * 0.07;
-        rig.armR.rotation.x = 0.92 + Math.cos(c.phase * 12.3) * 0.07;
+        rig.armL.rotation.x = 0.55 + Math.sin(c.phase * 11) * 0.07;
+        rig.armR.rotation.x = 0.55 + Math.cos(c.phase * 12.3) * 0.07;
+        rig.elbowL.rotation.x = 0.85; // forearms level at keyboard
+        rig.elbowR.rotation.x = 0.85;
         rig.head.rotation.x = -0.1;
         rig.head.rotation.z = Math.sin(c.phase * 0.8) * 0.05;
       }
@@ -8684,9 +8724,13 @@ export class Game {
       rig.torso.rotation.x = -0.05;
       rig.torso.rotation.z = 0.06; // leaning on the rail
       const drag = (c.phase % 4.2) < 1.15;
-      rig.armR.rotation.x = drag ? 2.05 : 0.85;
+      rig.armR.rotation.x = drag ? 1.15 : 0.5;
       rig.armR.rotation.z = drag ? -0.25 : 0;
+      rig.elbowR.rotation.x = drag ? 1.75 : 0.75; // cig to lips
       rig.armL.rotation.x = 0.45;
+      rig.elbowL.rotation.x = 0.85; // clipboard tucked
+      rig.kneeL.rotation.x = -0.2;
+      rig.kneeR.rotation.x = -0.08;
       rig.head.rotation.x = drag ? 0.18 : -0.05;
       this.chantelleCig.visible = true;
       this.chantelleSmoke.visible = !drag;
@@ -8834,6 +8878,10 @@ export class Game {
       jon.armR.rotation.z = -0.35 - Math.cos(beat) * 0.2;
       jon.legL.rotation.x = Math.sin(beat) * 0.42;
       jon.legR.rotation.x = -Math.sin(beat) * 0.42;
+      jon.elbowL.rotation.x = 0.45 + Math.max(0, Math.sin(beat)) * 0.75;
+      jon.elbowR.rotation.x = 0.45 + Math.max(0, -Math.sin(beat)) * 0.75;
+      jon.kneeL.rotation.x = -(0.2 + Math.max(0, Math.cos(beat)) * 0.6);
+      jon.kneeR.rotation.x = -(0.2 + Math.max(0, -Math.cos(beat)) * 0.6);
       jon.head.rotation.x = -0.12 + Math.sin(beat * 2) * 0.06;
       jon.head.rotation.z = Math.sin(beat) * 0.14;
       jon.torso.rotation.z = Math.sin(beat) * 0.08;
@@ -8860,6 +8908,7 @@ export class Game {
       jon.group.rotation.set(0, js.heading, 0);
       animateWalk(jon, js.walkPhase, 0.9);
       jon.armL.rotation.x = 0.55; // clipboard carried
+      jon.elbowL.rotation.x = 0.75;
       jon.head.rotation.x = 0;
       jon.head.rotation.z = 0;
       return;
@@ -8897,6 +8946,10 @@ export class Game {
     jon.armR.rotation.z = -0.08;
     jon.legL.rotation.x = 0.05;
     jon.legR.rotation.x = -0.05;
+    jon.elbowL.rotation.x = 0.45 + check * 0.5;
+    jon.elbowR.rotation.x = 0.3;
+    jon.kneeL.rotation.x = -0.12;
+    jon.kneeR.rotation.x = -0.08;
     jon.head.rotation.x = check * 0.28; // glances at the board
     jon.head.rotation.z = 0;
   }
@@ -8971,6 +9024,10 @@ export class Game {
       sup.armR.rotation.x = 2.6 - Math.sin(s.t * 13) * 0.7;
       sup.legL.rotation.x = Math.sin(s.t * 10) * 0.6;
       sup.legR.rotation.x = -Math.sin(s.t * 10) * 0.6;
+      sup.elbowL.rotation.x = 0.4 + Math.max(0, Math.sin(s.t * 13)) * 0.8;
+      sup.elbowR.rotation.x = 0.4 + Math.max(0, -Math.sin(s.t * 13)) * 0.8;
+      sup.kneeL.rotation.x = -(0.25 + Math.max(0, Math.cos(s.t * 10)) * 0.7);
+      sup.kneeR.rotation.x = -(0.25 + Math.max(0, -Math.cos(s.t * 10)) * 0.7);
       if (s.t > 1.5) {
         s.mode = this.supIsDamien ? "storm" : "vape"; // Damien doesn't vape
         s.t = 0;
@@ -8986,8 +9043,12 @@ export class Game {
       const pz = this.playerSpot().z;
       sup.group.position.set(s.x, 0, s.z);
       sup.group.rotation.y = Math.atan2(-(px - s.x), -(pz - s.z));
-      sup.armR.rotation.x = s.t < 1.1 ? 1.95 : 1.1; // vape to mouth, then down
+      sup.armR.rotation.x = s.t < 1.1 ? 1.15 : 0.7; // vape to mouth, then down
+      sup.elbowR.rotation.x = s.t < 1.1 ? 1.85 : 0.7; // forearm folds up
       sup.armL.rotation.x = 0.5;
+      sup.elbowL.rotation.x = 0.65;
+      sup.kneeL.rotation.x = -0.14;
+      sup.kneeR.rotation.x = -0.08;
       sup.head.rotation.x = s.t < 1.1 ? 0.22 : -0.08;
       sup.legL.rotation.x = 0.12;
       sup.legR.rotation.x = -0.12;
@@ -9032,6 +9093,7 @@ export class Game {
         sup.group.rotation.y = s.heading;
         animateWalk(sup, s.phase, 1);
         sup.armL.rotation.x = 0.85;
+        sup.elbowL.rotation.x = 0.65;
         sup.head.rotation.x = -0.1;
       }
       if (dist <= 0.5 || s.t > 25) {
@@ -9053,6 +9115,10 @@ export class Game {
       sup.armR.rotation.x = 2.7 - Math.sin(beat) * 0.6;
       sup.legL.rotation.x = Math.sin(beat) * 0.4;
       sup.legR.rotation.x = -Math.sin(beat) * 0.4;
+      sup.elbowL.rotation.x = 0.5 + Math.max(0, Math.sin(beat)) * 0.8;
+      sup.elbowR.rotation.x = 0.5 + Math.max(0, -Math.sin(beat)) * 0.8;
+      sup.kneeL.rotation.x = -(0.2 + Math.max(0, Math.cos(beat)) * 0.55);
+      sup.kneeR.rotation.x = -(0.2 + Math.max(0, -Math.cos(beat)) * 0.55);
       sup.head.rotation.z = Math.sin(beat) * 0.12;
       return;
     }
@@ -9078,6 +9144,7 @@ export class Game {
         sup.group.rotation.z = 0;
         animateWalk(sup, s.phase, 0.95);
         sup.armL.rotation.x = 0.85;
+        sup.elbowL.rotation.x = 0.65;
         s.pauseT = 0;
         return;
       }
@@ -9095,6 +9162,10 @@ export class Game {
       sup.armR.rotation.z = -0.38 - Math.cos(beat) * 0.22;
       sup.legL.rotation.x = Math.sin(beat) * 0.48;
       sup.legR.rotation.x = -Math.sin(beat) * 0.48;
+      sup.elbowL.rotation.x = 0.45 + Math.max(0, Math.sin(beat)) * 0.75;
+      sup.elbowR.rotation.x = 0.45 + Math.max(0, -Math.sin(beat)) * 0.75;
+      sup.kneeL.rotation.x = -(0.2 + Math.max(0, Math.cos(beat)) * 0.6);
+      sup.kneeR.rotation.x = -(0.2 + Math.max(0, -Math.cos(beat)) * 0.6);
       sup.head.rotation.z = Math.sin(beat) * 0.15;
       sup.head.rotation.x = -0.1;
       if (s.pauseT > 7.5) {
@@ -9130,7 +9201,11 @@ export class Game {
       // stops, points at you, yells (Damien points with the
       // smaller arm — it still counts)
       sup.armR.rotation.x = 1.5;
+      sup.elbowR.rotation.x = 0.12; // pointing arm near-straight
       sup.armL.rotation.x = 0.5;
+      sup.elbowL.rotation.x = 0.7;
+      sup.kneeL.rotation.x = -0.16;
+      sup.kneeR.rotation.x = -0.1;
       const dx = this.playerSpot().x - s.x;
       const dz = this.playerSpot().z - s.z;
       sup.group.position.set(s.x, 0, s.z);
@@ -9154,6 +9229,7 @@ export class Game {
       sup.group.rotation.y = s.leg % route.length === 5
         ? Math.PI : s.heading + Math.sin(this.elapsed * 0.5) * 0.5;
       sup.armL.rotation.x = 0.85;
+        sup.elbowL.rotation.x = 0.65;
       sup.armR.rotation.x = 0.1;
       sup.head.rotation.x = 0.08;
       return;
@@ -9172,7 +9248,8 @@ export class Game {
     sup.group.position.set(s.x, Math.abs(Math.sin(s.phase)) * 0.03, s.z);
     sup.group.rotation.y = s.heading;
     animateWalk(sup, s.phase, 0.78);
-    sup.armL.rotation.x = 0.85; // clipboard up
+    sup.armL.rotation.x = 0.85;
+        sup.elbowL.rotation.x = 0.65; // clipboard up
     sup.head.rotation.x = 0;
   }
 
@@ -9700,6 +9777,9 @@ export class Game {
         w.armR.rotation.z = -0.15 - rip * 0.35;
         w.armL.rotation.x = 0.15 + (t % 4.2 > 2.1 ? point * 1.35 : 0);
         w.armL.rotation.z = 0.08;
+        w.elbowR.rotation.x = 0.35 + rip * 1.5; // forearm folds to mouth
+        w.elbowL.rotation.x = 0.3 - (t % 4.2 > 2.1 ? point * 0.15 : 0);
+        w.kneeL.rotation.x = -0.14; w.kneeR.rotation.x = -0.08;
         w.head.rotation.x = -rip * 0.22;
         w.torso.rotation.x = Math.sin(t * 2.1) * 0.03;
         break;
@@ -9710,6 +9790,9 @@ export class Game {
         w.armR.rotation.z = -0.2;
         w.armL.rotation.x = 0.12 + Math.sin(t * 1.3) * 0.1;
         w.armL.rotation.z = 0.08;
+        w.elbowR.rotation.x = 0.55 + sip * 1.35; // can up to the lips
+        w.elbowL.rotation.x = 0.45;
+        w.kneeL.rotation.x = -0.16; w.kneeR.rotation.x = -0.1;
         w.head.rotation.x = -sip * 0.3;
         w.torso.rotation.z = Math.sin(t * 1.3) * 0.045;
         break;
@@ -9721,10 +9804,15 @@ export class Game {
         // and slightly OUT from the wide torso (armL z<0, armR z>0
         // is outward), alternating a gentle pat in front of the belly.
         const pat = 0.5 + Math.sin(t * 2.2) * 0.5;
-        w.armR.rotation.x = 0.5 + pat * 0.32;
+        w.armR.rotation.x = 0.42 + pat * 0.22;
         w.armR.rotation.z = 0.16;
-        w.armL.rotation.x = 0.82 - pat * 0.32;
+        w.armL.rotation.x = 0.64 - pat * 0.22;
         w.armL.rotation.z = -0.16;
+        // elbows do the patting now: forearms fold in front of the
+        // belly, alternating, upper arms hang naturally
+        w.elbowR.rotation.x = 0.55 + pat * 0.5;
+        w.elbowL.rotation.x = 1.05 - pat * 0.5;
+        w.kneeL.rotation.x = -0.12; w.kneeR.rotation.x = -0.12;
         w.head.rotation.x = 0.06 + Math.sin(t * 2.2) * 0.03;
         w.torso.rotation.x = Math.sin(t * 1.6) * 0.025;
         w.torso.rotation.z = Math.sin(t * 1.1) * 0.02;
@@ -9733,6 +9821,9 @@ export class Game {
       case "brock": { // arms crossed, head shake: "Sheesh."
         w.armL.rotation.set(-0.55, 0, 0.5);
         w.armR.rotation.set(-0.55, 0, -0.5);
+        w.elbowL.rotation.x = 1.85; // forearms folded across chest
+        w.elbowR.rotation.x = 1.95;
+        w.kneeL.rotation.x = -0.1; w.kneeR.rotation.x = -0.18;
         w.head.rotation.y = Math.sin(t * 2.6) * 0.24;
         w.torso.rotation.x = -0.04;
         break;
@@ -9743,6 +9834,9 @@ export class Game {
         w.armR.rotation.z = -0.25 - Math.sin(t * 7) * 0.18 * wave;
         w.armL.rotation.x = 0.18;
         w.armL.rotation.z = 0.1;
+        w.elbowR.rotation.x = 0.3 + wave * 0.55; // wave from the elbow
+        w.elbowL.rotation.x = 0.4;
+        w.kneeL.rotation.x = -0.18; w.kneeR.rotation.x = -0.08;
         w.head.rotation.z = Math.sin(t * 1.4) * 0.06;
         w.torso.rotation.z = Math.sin(t * 1.4) * 0.03;
         break;
@@ -9753,6 +9847,10 @@ export class Game {
         w.armR.rotation.z = -0.9 - flex * 0.7;
         w.armL.rotation.x = 0.4;
         w.armR.rotation.x = 0.4;
+        w.elbowL.rotation.x = 0.6 + flex * 1.5; // double bicep flex
+        w.elbowR.rotation.x = 0.6 + flex * 1.5;
+        w.kneeL.rotation.x = -0.15 - flex * 0.25;
+        w.kneeR.rotation.x = -0.15 - flex * 0.25;
         w.group.position.y = Math.abs(Math.sin(t * 2.4)) * 0.05;
         break;
       }
@@ -9762,6 +9860,9 @@ export class Game {
         w.armL.rotation.z = 0.2;
         w.armR.rotation.x = 0.95 + wave * 1.5;
         w.armR.rotation.z = -0.25 - wave * Math.sin(t * 9) * 0.35;
+        w.elbowL.rotation.x = 0.55; // steering mime, forearms up
+        w.elbowR.rotation.x = 0.55 + wave * 0.7;
+        w.kneeL.rotation.x = -0.12; w.kneeR.rotation.x = -0.12;
         w.torso.rotation.y = Math.sin(t * 1.8) * 0.08;
         break;
       }
@@ -12007,11 +12108,16 @@ export class Game {
     const sway = Math.sin(this.elapsed * 1.4 + stand.x) * 0.012;
     person.legL.rotation.set(0.07, 0, 0.045);
     person.legR.rotation.set(-0.07, 0, -0.045);
+    person.kneeL.rotation.x = -0.12;
+    person.kneeR.rotation.x = -0.08;
     person.torso.rotation.set(0.05, 0, sway);
     person.torso.position.y = 0.82 + Math.sin(this.elapsed * 1.8 + stand.x) * 0.006;
     // arms forward/down to the transmitter, thumbs on the sticks
-    person.armL.rotation.set(0.68, 0, 0.2);
-    person.armR.rotation.set(0.68, 0, -0.2);
+    person.armL.rotation.set(0.5, 0, 0.2);
+    person.armR.rotation.set(0.5, 0, -0.2);
+    // elbows bent, forearms level holding the transmitter
+    person.elbowL.rotation.x = 0.95;
+    person.elbowR.rotation.x = 0.95;
     gear.stickR.rotation.x = -stickPitch * 0.4;
     gear.stickR.rotation.z = -stickRoll * 0.4;
     gear.stickL.rotation.x = -stickThr * 0.4;
@@ -12055,6 +12161,10 @@ export class Game {
     if (this.pilotGear) this.pilotGear.group.visible = false;
     this.walker.armL.rotation.set(0, 0, 0.06);
     this.walker.armR.rotation.set(0, 0, -0.06);
+    this.walker.elbowL.rotation.x = 0.2;
+    this.walker.elbowR.rotation.x = 0.2;
+    this.walker.kneeL.rotation.x = -0.05;
+    this.walker.kneeR.rotation.x = -0.05;
     this.walker.legL.rotation.set(0, 0, 0);
     this.walker.legR.rotation.set(0, 0, 0);
     this.walker.head.rotation.set(0, 0, 0);
@@ -13699,6 +13809,10 @@ export class Game {
         rig.armR.rotation.x = 2.5 - Math.sin(beat) * 0.6;
         rig.legL.rotation.x = Math.sin(beat) * 0.48;
         rig.legR.rotation.x = -Math.sin(beat) * 0.48;
+        rig.elbowL.rotation.x = 0.45 + Math.max(0, Math.sin(beat)) * 0.75;
+        rig.elbowR.rotation.x = 0.45 + Math.max(0, -Math.sin(beat)) * 0.75;
+        rig.kneeL.rotation.x = -(0.2 + Math.max(0, Math.cos(beat)) * 0.6);
+        rig.kneeR.rotation.x = -(0.2 + Math.max(0, -Math.cos(beat)) * 0.6);
         rig.head.rotation.z = Math.sin(beat) * 0.15;
       } else {
         rig.group.position.set(this.supState.x, 0, this.supState.z);
@@ -14222,7 +14336,7 @@ export class Game {
     const h = this.hostler;
     const mount = this.binds.mount.toUpperCase();
     if (h.coupled === t) {
-      if (!t.tugTested) return `Fifth wheel locked on ${t.num} — tug test [SPACE] before anything else`;
+      if (!t.tugTested) return `Fifth wheel locked on ${t.num} — tug test: pull forward against her brakes [W] (or SPACE)`;
       if (t.gearDown && !t.gladHands) {
         return h.onFoot
           ? `Crank the landing gear up on ${t.num} [SPACE by the crank]`
@@ -14340,24 +14454,19 @@ export class Game {
       }
       return best;
     }
+    // tug test stays available while creeping forward — gating it
+    // on speed is exactly what made it "not work" (David)
+    if (h.coupled && !h.coupled.tugTested && !h.onFoot) {
+      const t = h.coupled;
+      return {
+        label: `Tug test ${t.num} — pull forward, prove the lock`,
+        run: () => this.completeTugTest(t),
+      };
+    }
     if (h.coupled && Math.abs(h.speed) > 0.4) return null;
     if (!h.coupled && (h.speed > 0.4 || h.speed < -2.4)) return null;
     if (h.coupled) {
       const t = h.coupled;
-      if (!t.tugTested) {
-        return {
-          label: `Tug test ${t.num} — prove the lock`,
-          run: () => {
-            t.tugTested = true;
-            this.audio.lockClunk();
-            this.audio.airBrake();
-            // nudge forward against the trailer brakes
-            h.x += -Math.sin(h.heading) * 0.22;
-            h.z += -Math.cos(h.heading) * 0.22;
-            this.showToast(`Tug test passed — ${t.num} is locked on. Gear up, glad hands on.`, false);
-          },
-        };
-      }
       const missing: string[] = [];
       if (!t.gearDown) missing.push("crank gear down");
       if (t.gladHands) missing.push("disconnect glad hands");
@@ -14434,8 +14543,31 @@ export class Game {
     this.audio.clank();
     this.emitHud();
   }
+  /** Tug test passed: the lock held against the pull. Trailer
+   *  never moved (brakes/chocks/gear down); now gear up. */
+  private completeTugTest(t: YardTrailer) {
+    if (t.tugTested) return;
+    t.tugTested = true;
+    this.tugStrain = 0;
+    this.tugAnchor = null;
+    // strain releases: semi settles back so the fifth wheel sits
+    // square on the kingpin again — the trailer never moved, and
+    // articulation won't snap her forward on the first roll
+    const h = this.hostler;
+    const fw = this.fifthWheelPos();
+    const kp = this.trailerKingpin(t);
+    h.x += kp.x - fw.x;
+    h.z += kp.z - fw.z;
+    h.speed = 0;
+    this.audio.lockClunk();
+    this.audio.airBrake();
+    this.showToast(
+      `Tug test passed — ${t.num} is locked on and didn't budge. Gear up, glad hands on.`,
+      false);
+    this.emitHud();
+  }
   /** Lock the jaws once the hook-up animation lands. Tug test
-   *  stays a separate SPACE step — David's procedure. */
+   *  stays its own step — David's procedure. */
   private finalizeCouple(t: YardTrailer) {
     const h = this.hostler;
     const job = this.hostlerJobs[h.jobIdx];
@@ -14447,6 +14579,8 @@ export class Game {
     t.z += fwNow.z - kpNow.z;
     t.group.position.set(t.x, RAMP.yardY + 0.06, t.z);
     t.tugTested = false;
+    this.tugStrain = 0;
+    this.tugAnchor = { x: h.x, z: h.z };
     t.gladHands = false;
     t.chocked = true;
     const fromDoor = t.spot.startsWith("Door ")
@@ -14465,7 +14599,7 @@ export class Game {
     this.audio.airBrake();
     this.horn();
     this.showToast(
-      `CLUNK — jaws locked on ${t.num} (${t.weightLb.toLocaleString()} lb, ${t.loadState}). Tug test [SPACE] before anything else.`,
+      `CLUNK — jaws locked on ${t.num} (${t.weightLb.toLocaleString()} lb, ${t.loadState}). Tug test: pull forward against her brakes.`,
       false);
     if (job && job.trailer === t.id) {
       this.events.onRadio?.(
@@ -14480,6 +14614,8 @@ export class Game {
     const job = this.hostlerJobs[h.jobIdx];
     t.coupled = false;
     t.tugTested = false;
+    this.tugStrain = 0;
+    this.tugAnchor = null;
     t.gladHands = false;
     t.gearDown = true;
     t.chocked = true;
@@ -14647,7 +14783,7 @@ export class Game {
       }
       if (t && !ready && Math.abs(h.speed) > 0.5 && this.elapsed > this.barkCd) {
         this.showToast(
-          !t.tugTested ? `Tug test first, ${this.hostlerName()} — [SPACE]`
+          !t.tugTested ? `Tug test, ${this.hostlerName()} — pull forward against her brakes`
             : t.gearDown ? "Landing gear is down — crank it up before you drag it"
             : !t.gladHands ? "No air to the trailer — glad hands on, brakes are locked"
             : `Chocks are still in, ${this.hostlerName()}`,
@@ -14689,6 +14825,11 @@ export class Game {
       }
       h.prevSpeed = h.speed;
       const prev = { x: h.x, z: h.z, heading: h.heading };
+      // tug test strain: pulling forward against the locked trailer
+      if (t && !t.tugTested && input.drive > 0.25) {
+        this.tugStrain += dt * 0.55 * input.drive;
+        if (this.tugStrain >= 0.32) this.completeTugTest(t);
+      }
       // front-wheel steering: press right (steer>0) = turn right.
       // Heading decreases turning right in this frame (forward is
       // (-sin h, -cos h)), hence tan(-steer) — same sign as forklift.
@@ -14913,9 +15054,26 @@ export class Game {
           this.startCouple(other);
         }
       }
+      // tug test: semi strains on the pin but the trailer stays
+      // LOCKED where it sits — clamp travel from the couple point
+      // (slack + strain only) until the tug passes
+      if (t && !t.tugTested && this.tugAnchor) {
+        const fx = -Math.sin(h.heading);
+        const fz = -Math.cos(h.heading);
+        const along = (h.x - this.tugAnchor.x) * fx +
+          (h.z - this.tugAnchor.z) * fz;
+        const clamped = THREE.MathUtils.clamp(along, -0.15, 0.38);
+        if (clamped !== along) {
+          h.x += fx * (clamped - along);
+          h.z += fz * (clamped - along);
+          h.speed = Math.min(Math.abs(h.speed), 0.12) *
+            Math.sign(h.speed || 1);
+        }
+      }
       // trailer articulation (kingpin/axle constraint — real jackknife
-      // and off-tracking on the 53' van)
-      if (t) {
+      // and off-tracking on the 53' van). Skipped during the tug
+      // test: brakes/chocks/gear hold her, she does not follow.
+      if (t && t.tugTested) {
         const fw = this.fifthWheelPos();
         const axle = this.trailerPoint(t, 0, t.axle);
         const dx = fw.x - axle.x;

@@ -7,7 +7,7 @@ import {
   canvasTex, contactShadow,
   curvedChestPanel, cyl, ellipticalBand, glowSprite,
   hash01, hose, isLowDetail, mat,
-  mergeStaticMeshes, rbox, rodBetween, rr, rnd, pick, shirtTorso,
+  buildGirth, isHeavyBuild, mergeStaticMeshes, rbox, rodBetween, rr, rnd, pick, shirtTorso,
   signTexture, vestShell,
   woodMaterial, type CharacterLook
 } from "./builders";
@@ -2282,6 +2282,14 @@ export interface PersonRig {
   legR: THREE.Group;
   armL: THREE.Group;
   armR: THREE.Group;
+  // real joints (David: nobody has elbows/knees): forearm+hand hang
+  // from elbowL/R, shin+boot from kneeL/R. Elbow bend = +rotation.x
+  // (forearm swings forward, people face -Z); knee bend =
+  // -rotation.x (shin swings back). Never the reverse.
+  elbowL: THREE.Group;
+  elbowR: THREE.Group;
+  kneeL: THREE.Group;
+  kneeR: THREE.Group;
   head: THREE.Group;
   torso: THREE.Group;
   beerCan?: THREE.Group; // Bryant's can — engine keeps it upright
@@ -2298,16 +2306,19 @@ export interface PersonOptions extends CharacterLook {
 /**
  * Standing dockhand, facing -Z, feet at y=0. Build, hair, beard, clothing
  * layers and wear all come from the look, so Brendon (skinny, long brown
- * hair), Noah (heavy, long hair + beard), Bryant (scruffy, layered,
+ * hair), Noah (sturdy — heavy forms at 87% girth, long hair + beard,
  * Bud Light in hand) and Chantelle (black hair, manager clothes) are distinct
  * people built the same detailed way.
  */
 export function buildPerson(opts: PersonOptions): PersonRig {
   const group = new THREE.Group();
-  const heavy = opts.build === "heavy";
+  const heavy = isHeavyBuild(opts.build);
   const slim = opts.build === "skinny";
-  const torsoW = heavy ? 0.62 : slim ? 0.38 : 0.46;
-  const torsoD = heavy ? 0.4 : slim ? 0.25 : 0.29;
+  const girth = buildGirth(opts.build); // Noah "sturdy": 87% of heavy
+  const limbG = Math.pow(girth, 0.6);
+  const spread = opts.build === "sturdy" ? 0.92 : 1;
+  const torsoW = (heavy ? 0.62 : slim ? 0.38 : 0.46) * (heavy ? girth : 1);
+  const torsoD = (heavy ? 0.4 : slim ? 0.25 : 0.29) * (heavy ? girth : 1);
   const vestMat = mat(opts.vest, 0.85);
   const skinMat = mat(opts.skin, 0.62);
   const shirtMat = mat(opts.shirt ?? 0x3a3f46, 0.92);
@@ -2330,7 +2341,7 @@ export function buildPerson(opts: PersonOptions): PersonRig {
   chest.position.y = 1.14;
   torsoIn.add(chest);
   if (heavy) {
-    torsoIn.add(ball(0.25, shirtMat, 0, 0.98, -0.14, 1.22, 1.08, 0.88));
+    torsoIn.add(ball(0.25 * girth, shirtMat, 0, 0.98, -0.14 * girth, 1.22, 1.08, 0.88));
   }
   if (opts.female) {
     // two bumps, not one (David)
@@ -2365,7 +2376,7 @@ export function buildPerson(opts: PersonOptions): PersonRig {
   // under it, clearly larger, so it wraps the curve instead of
   // floating a flat panel out in front of the whole torso
   if (heavy) {
-    torsoIn.add(ball(0.27, vestMat, 0, 0.98, -0.14, 1.22, 1.08, 0.88));
+    torsoIn.add(ball(0.27 * girth, vestMat, 0, 0.98, -0.14 * girth, 1.22, 1.08, 0.88));
   }
   if (opts.female) {
     for (const sx of [-1, 1]) {
@@ -2378,7 +2389,7 @@ export function buildPerson(opts: PersonOptions): PersonRig {
   torsoIn.add(vest);
   // armhole trim where the sleeves exit the vest
   for (const s of [-1, 1]) {
-    const trim = armholeTrim(heavy ? 0.098 : slim ? 0.066 : 0.08, vestMat);
+    const trim = armholeTrim(heavy ? 0.08 + 0.018 * girth : slim ? 0.066 : 0.08, vestMat);
     trim.position.set(s * (torsoW / 2 + 0.014), 1.38, 0);
     torsoIn.add(trim);
   }
@@ -2394,7 +2405,7 @@ export function buildPerson(opts: PersonOptions): PersonRig {
   if (heavy || opts.female) {
     // extra reflective ring around the belly/chest form itself
     const [ry, rrx, rrz, rcz] = heavy
-      ? [0.98, 0.352, 0.252, -0.14] as const
+      ? [0.98, 0.352 * girth, 0.252 * girth, -0.14 * girth] as const
       : [1.24, 0.282, 0.218, -0.055] as const;
     const band = new THREE.Mesh(
       new THREE.CylinderGeometry(1, 1, 0.055, 44, 1, true), MAT.chrome);
@@ -2483,11 +2494,12 @@ export function buildPerson(opts: PersonOptions): PersonRig {
   collar.rotation.x = Math.PI / 2 - 0.12;
   group.add(collar);
 
-  // arms: shoulder pivot, upper sleeve, elbow, forearm, glove/hand
-  function arm(side: -1 | 1): THREE.Group {
+  // arms: shoulder pivot -> upper sleeve -> ELBOW joint -> forearm
+  // + glove/hand, so the forearm bends at a real elbow
+  function arm(side: -1 | 1): { pivot: THREE.Group; elbow: THREE.Group } {
     const pivot = new THREE.Group();
     pivot.position.set(side * (torsoW / 2 + 0.045), 1.38, 0);
-    const upperR = heavy ? 0.082 : slim ? 0.052 : 0.066;
+    const upperR = heavy ? 0.082 * limbG : slim ? 0.052 : 0.066;
     pivot.add(ball(upperR * 1.12, shirtMat, 0, 0.01, 0));
     pivot.add(rodBetween(
       new THREE.Vector3(0, 0, 0), new THREE.Vector3(side * 0.035, -0.34, -0.01),
@@ -2496,9 +2508,14 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     // sleeve cuff
     pivot.add(cyl(upperR * 0.92, upperR * 0.92, 0.07, shirtMat, side * 0.035, -0.33, -0.01, 12));
     pivot.add(ball(upperR * 0.82, shirtMat, side * 0.035, -0.36, -0.01));
-    pivot.add(rodBetween(
-      new THREE.Vector3(side * 0.035, -0.36, -0.01),
-      new THREE.Vector3(side * 0.045, -0.64, -0.03),
+    const elbow = new THREE.Group();
+    elbow.position.set(side * 0.035, -0.36, -0.01);
+    elbow.rotation.x = 0.18; // resting bend, never a straight stick
+    elbow.name = side < 0 ? "elbowL" : "elbowR";
+    pivot.add(elbow);
+    elbow.add(rodBetween(
+      new THREE.Vector3(0, 0, 0),
+      new THREE.Vector3(side * 0.01, -0.28, -0.02),
       upperR * 0.78, opts.hoodie ? mat(0x4a4238, 0.98) : skinMat, upperR * 0.66,
     ));
     // real human hand: palm, knuckles, two-segment fingers, thumb.
@@ -2508,20 +2525,20 @@ export function buildPerson(opts: PersonOptions): PersonRig {
       (opts.duffel && side < 0);
     const hand = buildHand(gloveMat, side, gripping ? 0.9 : 0.28,
       heavy ? 1.1 : slim ? 0.94 : 1);
-    hand.position.set(side * 0.045, -0.655, -0.035);
+    hand.position.set(side * 0.01, -0.295, -0.025);
     hand.rotation.set(gripping ? -0.35 : 0.06, side * 0.18, side * 0.05);
     hand.name = side < 0 ? "handL" : "handR";
-    pivot.add(hand);
+    elbow.add(hand);
     if (opts.gloves !== undefined) {
-      pivot.add(cyl(0.052, 0.056, 0.09, gloveMat, side * 0.045, -0.62, -0.03, 12));
+      elbow.add(cyl(0.052, 0.056, 0.09, gloveMat, side * 0.01, -0.26, -0.02, 12));
       // reflective glove cuff band
-      pivot.add(cyl(0.057, 0.057, 0.025, MAT.chrome, side * 0.045, -0.585, -0.03, 12));
+      elbow.add(cyl(0.057, 0.057, 0.025, MAT.chrome, side * 0.01, -0.225, -0.02, 12));
     }
     group.add(pivot);
-    return pivot;
+    return { pivot, elbow };
   }
-  const armL = arm(-1);
-  const armR = arm(1);
+  const { pivot: armL, elbow: elbowL } = arm(-1);
+  const { pivot: armR, elbow: elbowR } = arm(1);
   if (opts.jeremy) {
     // colourful tattoo sleeve down the right forearm (reference)
     const tatTex = canvasTex(128, 256, (g, w, h) => {
@@ -2539,8 +2556,8 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     }, [1, 1]);
     const sleeve = cyl(0.052, 0.045, 0.3,
       new THREE.MeshStandardMaterial({ map: tatTex, roughness: 0.8 }),
-      0.04, -0.5, -0.02, 14);
-    armR.add(sleeve);
+      0.005, -0.14, -0.01, 14);
+    elbowR.add(sleeve);
     // CHILL SO HARD tee graphic on the shirt, UNDER the vest (David)
     const teeTex = canvasTex(256, 256, (g, w, h) => {
       g.fillStyle = "#2b2e33";
@@ -2573,7 +2590,7 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     // Bryant's Bud Light: blue can, silver top, white label band —
     // gripped in the right hand, slight tilt like he's mid-shift
     const can = new THREE.Group();
-    can.position.set(0.045, -0.72, -0.04);
+    can.position.set(0.01, -0.36, -0.03);
     beerCan = can;
     const labelTex = canvasTex(256, 256, (g, w, h) => {
       g.fillStyle = "#0b3d91"; g.fillRect(0, 0, w, h);
@@ -2592,12 +2609,13 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     can.add(cyl(0.027, 0.032, 0.012, MAT.chrome, 0, 0.062, 0, 20)); // silver top
     can.add(cyl(0.032, 0.028, 0.01, MAT.chrome, 0, -0.06, 0, 20)); // base rim
     can.add(box(0.014, 0.004, 0.026, MAT.chrome, 0, 0.07, 0.004)); // pull tab
-    armR.add(can);
+    elbowR.add(can);
   }
   if (opts.duffel) {
     // battered duffel hanging from Bryant's left hand
     const bag = new THREE.Group();
-    bag.position.set(-0.045, -0.71, -0.03);
+    bag.name = "duffel";
+    bag.position.set(-0.01, -0.35, -0.02);
     const body = cyl(0.15, 0.15, 0.52, mat(0x5a5148, 0.98), 0, -0.18, 0, 16);
     body.rotation.x = Math.PI / 2;
     bag.add(body);
@@ -2615,26 +2633,32 @@ export function buildPerson(opts: PersonOptions): PersonRig {
       0.016, mat(0x33291e, 0.98),
     ));
     bag.add(box(0.16, 0.12, 0.02, mat(0x8a6a40, 0.98), 0.14, -0.18, 0));
-    armL.add(bag);
+    elbowL.add(bag);
   }
 
-  // legs: hip pivot, thigh, knee, shin, boot with sole + toe cap
-  function leg(side: -1 | 1): THREE.Group {
+  // legs: hip pivot -> thigh -> KNEE joint -> shin + boot, so the
+  // shin bends back at a real knee (never forwards)
+  function leg(side: -1 | 1): { pivot: THREE.Group; knee: THREE.Group } {
     const pivot = new THREE.Group();
-    pivot.position.set(side * (heavy ? 0.17 : 0.13), 0.8, 0);
-    const thighR = heavy ? 0.108 : slim ? 0.068 : 0.086;
+    pivot.position.set(side * (heavy ? 0.17 * spread : 0.13), 0.8, 0);
+    const thighR = heavy ? 0.108 * limbG : slim ? 0.068 : 0.086;
     pivot.add(rodBetween(
       new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, -0.4, -0.01),
       thighR, pantsMat, thighR * 0.82,
     ));
-    pivot.add(ball(thighR * 0.82, pantsMat, 0, -0.42, -0.015));
-    pivot.add(rodBetween(
-      new THREE.Vector3(0, -0.42, -0.01), new THREE.Vector3(0, -0.74, 0.005),
+    const knee = new THREE.Group();
+    knee.position.set(0, -0.42, -0.01);
+    knee.rotation.x = -0.05; // resting bend
+    knee.name = side < 0 ? "kneeL" : "kneeR";
+    pivot.add(knee);
+    knee.add(ball(thighR * 0.82, pantsMat, 0, 0, -0.005));
+    knee.add(rodBetween(
+      new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, -0.32, 0.015),
       thighR * 0.74, pantsMat, thighR * 0.58,
     ));
     // cuff (one rolled higher on Bryant)
     const cuffY = opts.worn && side > 0 ? -0.62 : -0.71;
-    pivot.add(cyl(thighR * 0.72, thighR * 0.76, 0.08, pantsMat, 0, cuffY, 0.002, 14));
+    knee.add(cyl(thighR * 0.72, thighR * 0.76, 0.08, pantsMat, 0, cuffY + 0.42, 0.012, 14));
     if (opts.worn) {
       pivot.add(box(0.09, 0.13, 0.02, mat(0x6e5638, 0.98),
         side * 0.03, -0.3, -thighR - 0.005));
@@ -2642,25 +2666,25 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     // full work boot planted flat: sole bottom exactly at the
     // leg pivot's ground line (pivot y=0.8, boot origin -0.8)
     const boot = buildBoot(shoeMat, { shaft: !!opts.jeremy });
-    boot.position.set(0, -0.8, 0.005);
-    pivot.add(boot);
+    boot.position.set(0, -0.38, 0.015);
+    knee.add(boot);
     group.add(pivot);
-    return pivot;
+    return { pivot, knee };
   }
   // modeling swarm: personal kit — wristwatch, belt keyring,
   // phone in the back pocket, glove cuffs. Merged with the limbs.
   if (!isLowDetail()) {
     const strap = new THREE.Mesh(
       new THREE.TorusGeometry(0.052, 0.014, 8, 20), mat(0x1c1d20, 0.7));
-    strap.position.set(-0.045, -0.6, -0.028);
+    strap.position.set(-0.01, -0.24, -0.018);
     strap.rotation.x = Math.PI / 2 - 0.12;
-    armL.add(strap);
-    armL.add(rbox(0.055, 0.02, 0.065, MAT.darkSteel, -0.045, -0.6, -0.085, 0.008));
-    armL.add(box(0.042, 0.008, 0.052,
+    elbowL.add(strap);
+    elbowL.add(rbox(0.055, 0.02, 0.065, MAT.darkSteel, -0.01, -0.24, -0.075, 0.008));
+    elbowL.add(box(0.042, 0.008, 0.052,
       new THREE.MeshStandardMaterial({
         color: 0x0e2a3a, roughness: 0.15, metalness: 0.4,
         emissive: 0x1a5a7a, emissiveIntensity: 0.7,
-      }), -0.045, -0.6, -0.096));
+      }), -0.01, -0.24, -0.086));
     // keyring on the belt loop + two keys
     const ring = new THREE.Mesh(
       new THREE.TorusGeometry(0.032, 0.006, 6, 16), MAT.chrome);
@@ -2676,19 +2700,26 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     torsoIn.add(rbox(0.085, 0.16, 0.018, MAT.blackPlastic,
       -torsoW * 0.26, 0.8, torsoD * 0.5, 0.008));
   }
-  const legL = leg(-1);
-  const legR = leg(1);
+  const { pivot: legL, knee: kneeL } = leg(-1);
+  const { pivot: legR, knee: kneeR } = leg(1);
   mergeStaticMeshes(head,
     new Set<THREE.Object3D>(
       (head.userData.lids as THREE.Object3D[] | undefined) ?? []));
-  mergeStaticMeshes(armL);
-  mergeStaticMeshes(armR);
-  mergeStaticMeshes(legL);
-  mergeStaticMeshes(legR);
+  // merge per segment, never across a joint; Bryant's can/duffel
+  // stay live groups (the can is counter-rotated upright)
+  mergeStaticMeshes(armL, new Set([elbowL]));
+  mergeStaticMeshes(armR, new Set([elbowR]));
+  mergeStaticMeshes(elbowL, new Set(
+    elbowL.children.filter((c) => c.name === "duffel")));
+  mergeStaticMeshes(elbowR, new Set(beerCan ? [beerCan] : []));
+  mergeStaticMeshes(legL, new Set([kneeL]));
+  mergeStaticMeshes(legR, new Set([kneeR]));
+  mergeStaticMeshes(kneeL);
+  mergeStaticMeshes(kneeR);
   mergeStaticMeshes(group, new Set<THREE.Object3D>([head, armL, armR, legL, legR, torso]));
   mergeStaticMeshes(torso);
   group.add(contactShadow(0.85, 0.85, 0.32));
-  return { group, legL, legR, armL, armR, head, torso, beerCan };
+  return { group, legL, legR, armL, armR, elbowL, elbowR, kneeL, kneeR, head, torso, beerCan };
 }
 
 export function animateWalk(p: PersonRig, phase: number, amount: number) {
@@ -2703,6 +2734,19 @@ export function animateWalk(p: PersonRig, phase: number, amount: number) {
   p.armR.rotation.x = s * 0.8 - 0.09 * amount;
   p.armL.rotation.z = 0.06 + Math.sin(phase) * 0.03 * amount;
   p.armR.rotation.z = -0.06 - Math.sin(phase) * 0.03 * amount;
+  // elbows: forearm folds as its arm swings forward, relaxes back;
+  // a resting bend stays even at amount 0 (idle/preview reset pose)
+  p.elbowL.rotation.x = 0.2 + Math.max(0, -Math.sin(phase)) * 0.42 * amount;
+  p.elbowR.rotation.x = 0.2 + Math.max(0, Math.sin(phase)) * 0.42 * amount;
+  // knees: shin folds through the swing (leg travelling forward),
+  // near-straight under load in stance, soft push-off bend behind.
+  // Negative only — a knee never bends forwards.
+  const swingL = Math.max(0, Math.cos(phase - 0.35));
+  const swingR = Math.max(0, Math.cos(phase + Math.PI - 0.35));
+  p.kneeL.rotation.x = -(0.05 + Math.pow(swingL, 1.6) * 0.95 * amount +
+    Math.max(0, -Math.sin(phase)) * 0.12 * amount);
+  p.kneeR.rotation.x = -(0.05 + Math.pow(swingR, 1.6) * 0.95 * amount +
+    Math.max(0, Math.sin(phase)) * 0.12 * amount);
   p.torso.rotation.z = Math.sin(phase) * 0.035 * amount;
   p.torso.rotation.x = 0.045 * amount +
     Math.sin(phase * 2) * 0.012 * amount; // forward lean + bounce

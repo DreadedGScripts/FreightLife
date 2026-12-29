@@ -985,7 +985,15 @@ export function panelMaterial(): THREE.MeshStandardMaterial {
 }
 
 // ------------------------------------------------------------- characters
-export type BodyBuild = "skinny" | "normal" | "heavy";
+export type BodyBuild = "skinny" | "normal" | "sturdy" | "heavy";
+/** "sturdy" = Noah (David: slightly less fat): the heavy forms —
+ *  belly, vest formed round it, reflective ring — at 87% girth, so
+ *  he stays the heavier build without the full heavy bulk. Every
+ *  Noah surface (preview, on foot, seated, AI) reads NOAH_LOOK, so
+ *  this one scale slims him everywhere; Sam/random heavy drivers
+ *  keep "heavy" untouched. */
+export const isHeavyBuild = (b?: BodyBuild) => b === "heavy" || b === "sturdy";
+export const buildGirth = (b?: BodyBuild) => (b === "sturdy" ? 0.87 : 1);
 export type HairStyle = "long" | "messy" | "short" | "ponytail" | "none";
 export interface CharacterLook {
   vest: number;
@@ -1013,7 +1021,7 @@ export interface CharacterLook {
 
 export const NOAH_LOOK: CharacterLook = {
   vest: 0xd7e021, skin: 0xe8b48f, shirt: 0x33475e, pants: 0x2b3440,
-  build: "heavy", hat: "cap", hatColor: 0x23262b,
+  build: "sturdy", hat: "cap", hatColor: 0x23262b,
   hairColor: 0x4a2c14, hairStyle: "long", hairLength: 0.42,
   beardColor: 0x4a2c14, beardLength: 0.4,
   gloves: 0x6e5638, shoes: 0x2a2118, glassesOnHead: true,
@@ -1031,8 +1039,9 @@ export function buildHead(look: CharacterLook): THREE.Group {
   const hair = mat(look.hairColor ?? 0x2a1a12, 0.94);
   const beard = mat(look.beardColor ?? look.hairColor ?? 0x2a1a12, 0.96);
   const slim = look.build === "skinny";
-  const heavy = look.build === "heavy";
-  const r = slim ? 0.128 : heavy ? 0.15 : 0.14;
+  const heavy = isHeavyBuild(look.build);
+  const girth = buildGirth(look.build);
+  const r = slim ? 0.128 : look.build === "sturdy" ? 0.146 : heavy ? 0.15 : 0.14;
 
   const skull = ball(r, skin, 0, 0.01, 0, 0.92, 1.06, 0.98);
   head.add(skull);
@@ -1042,7 +1051,7 @@ export function buildHead(look: CharacterLook): THREE.Group {
   if (heavy) {
     // full cheeks
     for (const s of [-1, 1]) {
-      head.add(ball(r * 0.42, skin, s * r * 0.62, -r * 0.34, -r * 0.62, 1, 0.9, 0.8));
+      head.add(ball(r * 0.42 * girth, skin, s * r * 0.62, -r * 0.34, -r * 0.62, 1, 0.9, 0.8));
     }
   }
   // ears
@@ -1238,7 +1247,7 @@ export function buildHead(look: CharacterLook): THREE.Group {
     const layers = look.beardScruffy ? 4 : 6;
     for (let i = 0; i < layers; i++) {
       const t = i / Math.max(1, layers - 1);
-      const w = r * (1.55 - t * 0.95) * (heavy ? 1.12 : 1);
+      const w = r * (1.55 - t * 0.95) * (look.build === "sturdy" ? 1.06 : heavy ? 1.12 : 1);
       const y = -r * 0.78 - t * beardLen;
       const seg = ball(r * 0.62, beard,
         look.beardScruffy ? (hash01(i * 5) - 0.5) * r * 0.3 : 0,
@@ -1791,10 +1800,13 @@ export function vestShell(
  */
 export function buildOperator(look: CharacterLook = NOAH_LOOK): THREE.Group {
   const op = new THREE.Group();
-  const heavy = look.build === "heavy";
+  const heavy = isHeavyBuild(look.build);
   const slim = look.build === "skinny";
-  const torsoW = heavy ? 0.6 : slim ? 0.4 : 0.47;
-  const torsoD = heavy ? 0.38 : slim ? 0.26 : 0.3;
+  const girth = buildGirth(look.build);
+  const limbG = Math.pow(girth, 0.6); // limbs slim less than the belly
+  const spread = look.build === "sturdy" ? 0.92 : 1;
+  const torsoW = (heavy ? 0.6 : slim ? 0.4 : 0.47) * (heavy ? girth : 1);
+  const torsoD = (heavy ? 0.38 : slim ? 0.26 : 0.3) * (heavy ? girth : 1);
   const vest = mat(look.vest, 0.85);
   const shirt = mat(look.shirt ?? 0x3a3f46, 0.92);
   const skin = mat(look.skin, 0.62);
@@ -1810,10 +1822,10 @@ export function buildOperator(look: CharacterLook = NOAH_LOOK): THREE.Group {
   op.add(lean);
   lean.add(shirtTorso(torsoW, torsoD, 0.62, shirt));
   if (heavy) {
-    lean.add(ball(0.24, shirt, 0, -0.14, -0.145, 1.18, 1.05, 0.85));
+    lean.add(ball(0.24 * girth, shirt, 0, -0.14, -0.145 * girth, 1.18, 1.05, 0.85));
     // vest forms around the belly: same shape, clearly larger —
     // not a bigger flat panel floating in front of the chest
-    lean.add(ball(0.262, vest, 0, -0.14, -0.145, 1.18, 1.05, 0.85));
+    lean.add(ball(0.262 * girth, vest, 0, -0.14, -0.145 * girth, 1.18, 1.05, 0.85));
   }
   lean.add(vestShell(torsoW, torsoD, 0.62, vest));
   if (look.supreme) {
@@ -1838,14 +1850,14 @@ export function buildOperator(look: CharacterLook = NOAH_LOOK): THREE.Group {
     // extra reflective ring around the belly itself, low
     const band = new THREE.Mesh(
       new THREE.CylinderGeometry(1, 1, 0.055, 44, 1, true), MAT.chrome);
-    band.position.set(0, -0.16, -0.145);
-    band.scale.set(0.34, 1, 0.235);
+    band.position.set(0, -0.16, -0.145 * girth);
+    band.scale.set(0.34 * girth, 1, 0.235 * girth);
     band.receiveShadow = true;
     lean.add(band);
   }
   // armhole trim where the sleeves exit the vest
   for (const s of [-1, 1]) {
-    const trim = armholeTrim(heavy ? 0.1 : 0.082, vest);
+    const trim = armholeTrim(heavy ? 0.082 + 0.018 * girth : 0.082, vest);
     trim.position.set(s * (torsoW / 2 + 0.012), 0.22, -0.035);
     lean.add(trim);
   }
@@ -1870,30 +1882,49 @@ export function buildOperator(look: CharacterLook = NOAH_LOOK): THREE.Group {
     const shoulder = new THREE.Vector3(s * (torsoW / 2 + 0.03), 0.56, -0.02);
     const elbow = new THREE.Vector3(s * (torsoW / 2 + 0.09), 0.3, -0.24);
     const hand = new THREE.Vector3(s * 0.15, 0.34, -0.5);
-    op.add(ball(heavy ? 0.095 : 0.075, shirt, shoulder.x, shoulder.y, shoulder.z));
-    op.add(rodBetween(shoulder, elbow, heavy ? 0.078 : 0.06, shirt, heavy ? 0.066 : 0.052));
-    op.add(ball(heavy ? 0.066 : 0.052, shirt, elbow.x, elbow.y, elbow.z));
-    op.add(rodBetween(elbow, hand, heavy ? 0.058 : 0.046, skin, heavy ? 0.05 : 0.04));
+    op.add(ball(heavy ? 0.095 * limbG : 0.075, shirt, shoulder.x, shoulder.y, shoulder.z));
+    op.add(rodBetween(shoulder, elbow, heavy ? 0.078 * limbG : 0.06, shirt, heavy ? 0.066 * limbG : 0.052));
+    op.add(ball(heavy ? 0.066 * limbG : 0.052, shirt, elbow.x, elbow.y, elbow.z));
+    // ELBOW joint (David): forearm + gripping hand hang from a real
+    // elbow group, bent forward to the wheel — not one straight rod
+    // shoulder-to-wheel. Geometry is authored in the bent pose so
+    // the hand stays planted on the rim.
+    const elbowJoint = new THREE.Group();
+    elbowJoint.position.copy(elbow);
+    elbowJoint.name = s < 0 ? "elbowL" : "elbowR";
+    op.add(elbowJoint);
+    elbowJoint.add(rodBetween(
+      new THREE.Vector3(0, 0, 0), hand.clone().sub(elbow),
+      heavy ? 0.058 * limbG : 0.046, skin, heavy ? 0.05 * limbG : 0.04));
     // real gripping hand wrapped on the wheel rim: fingers curl
     // over the rim, thumb opposes — not a fist ball
     const gripHand = buildHand(glove, s as -1 | 1, 0.92, heavy ? 1.08 : 1);
-    gripHand.position.set(hand.x, hand.y + 0.055, hand.z + 0.028);
+    gripHand.position.set(hand.x - elbow.x, hand.y + 0.055 - elbow.y,
+      hand.z + 0.028 - elbow.z);
     gripHand.rotation.set(-0.55, s * 0.25, s * 0.35);
-    op.add(gripHand);
+    elbowJoint.add(gripHand);
     // legs: hip -> knee -> boot on the pedal
-    const hip = new THREE.Vector3(s * (heavy ? 0.18 : 0.14), 0.02, -0.08);
-    const knee = new THREE.Vector3(s * (heavy ? 0.21 : 0.16), 0.0, -0.46);
-    const ankle = new THREE.Vector3(s * (heavy ? 0.21 : 0.16), -0.4, -0.54);
-    op.add(rodBetween(hip, knee, heavy ? 0.105 : 0.08, pants, heavy ? 0.09 : 0.068));
-    op.add(ball(heavy ? 0.09 : 0.068, pants, knee.x, knee.y, knee.z));
-    op.add(rodBetween(knee, ankle, heavy ? 0.078 : 0.06, pants, heavy ? 0.062 : 0.048));
+    const hip = new THREE.Vector3(s * (heavy ? 0.18 * spread : 0.14), 0.02, -0.08);
+    const knee = new THREE.Vector3(s * (heavy ? 0.21 * spread : 0.16), 0.0, -0.46);
+    const ankle = new THREE.Vector3(s * (heavy ? 0.21 * spread : 0.16), -0.4, -0.54);
+    op.add(rodBetween(hip, knee, heavy ? 0.105 * limbG : 0.08, pants, heavy ? 0.09 * limbG : 0.068));
+    // KNEE joint: shin + boot hang from a real knee group, folded
+    // back under the thigh to the pedal (seated knee bend)
+    const kneeJoint = new THREE.Group();
+    kneeJoint.position.copy(knee);
+    kneeJoint.name = s < 0 ? "kneeL" : "kneeR";
+    op.add(kneeJoint);
+    kneeJoint.add(ball(heavy ? 0.09 * limbG : 0.068, pants, 0, 0, 0));
+    kneeJoint.add(rodBetween(
+      new THREE.Vector3(0, 0, 0), ankle.clone().sub(knee),
+      heavy ? 0.078 * limbG : 0.06, pants, heavy ? 0.062 * limbG : 0.048));
     // full work boot on the pedal: toe box, sole, laces, collar —
     // sole planted at floorboard height, toe reaching the pedal
     const boot = buildBoot(mat(look.shoes ?? 0x1c1d20, 0.85),
       { shaft: !!look.jeremy });
-    boot.position.set(ankle.x, -0.525, -0.545);
+    boot.position.set(ankle.x - knee.x, -0.525 - knee.y, -0.545 - knee.z);
     boot.rotation.x = -0.14;
-    op.add(boot);
+    kneeJoint.add(boot);
   }
   // wristwatch on the left wrist + belt keyring (same kit as the
   // on-foot rig, so the person reads continuous seat <-> foot)
