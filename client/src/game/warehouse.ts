@@ -3,7 +3,8 @@
 // office, safety signage — the standard LTL freight center layout.
 import * as THREE from "three";
 import {
-  MAT, armholeTrim, ball, box, buildHead, canvasTex, contactShadow,
+  MAT, armholeTrim, ball, boltRow, box, buildBoot, buildHand, buildHead,
+  canvasTex, contactShadow,
   curvedChestPanel, cyl, ellipticalBand, glowSprite,
   hash01, hose, isLowDetail, mat,
   mergeStaticMeshes, rbox, rodBetween, rr, rnd, pick, shirtTorso,
@@ -936,7 +937,9 @@ export function buildWarehouse(): WarehouseRig {
   }
   if (cursor < HALL.halfW) segments.push([cursor, HALL.halfW]);
   for (const [a, b] of segments) {
-    const w = b - a;
+    // inset ends: corner posts own the joints, no overlapping
+    // coplanar wall corners z-fighting (David: legit building)
+    const w = b - a - 0.32;
     const seg = wallBox(w, HALL.height, 0.3, "#b9bcc0", "#4d148c", (a + b) / 2, HALL.height / 2, HALL.north);
     group.add(seg);
     colliders.push({ minX: a, maxX: b, minZ: HALL.north - 0.4, maxZ: HALL.north + 0.4, top: HALL.height });
@@ -964,7 +967,7 @@ export function buildWarehouse(): WarehouseRig {
   }
   if (sCursor < HALL.halfW) sSegments.push([sCursor, HALL.halfW]);
   for (const [a, b] of sSegments) {
-    const w = b - a;
+    const w = b - a - 0.32;
     group.add(wallBox(w, HALL.height, 0.3, "#b4b7bb", "#ff6200",
       (a + b) / 2, HALL.height / 2, HALL.south));
     colliders.push({ minX: a, maxX: b, minZ: HALL.south - 0.4, maxZ: HALL.south + 0.4, top: HALL.height });
@@ -997,6 +1000,13 @@ export function buildWarehouse(): WarehouseRig {
   solid(-HALL.halfW - 0.2, -HALL.halfW + 0.2, rampOpeningH, HALL.height,
     RAMP.zMin, RAMP.zMax, "the wall");
   // rolled-up overhead door above the ramp opening + frame
+  // clean corner posts + caps at all four building corners
+  for (const cx of [-HALL.halfW, HALL.halfW]) {
+    for (const cz of [HALL.north, HALL.south]) {
+      group.add(box(0.46, HALL.height, 0.46, MAT.darkSteel, cx, HALL.height / 2, cz));
+      group.add(box(0.6, 0.18, 0.6, MAT.steel, cx, HALL.height + 0.05, cz));
+    }
+  }
   const rampDoor = box(0.24, 0.9, RAMP.zMax - RAMP.zMin, MAT.steel,
     -HALL.halfW + 0.25, rampOpeningH - 0.2, (RAMP.zMin + RAMP.zMax) / 2);
   group.add(rampDoor);
@@ -1120,7 +1130,7 @@ export function buildWarehouse(): WarehouseRig {
       head.rotation.x = 0.5;
       group.add(head);
     }
-    const halo = glowSprite(3.4, 0xffc37a, 0.4);
+    const halo = glowSprite(2.2, 0xffc37a, 0.25);
     halo.position.set(lx, RAMP.yardY + 6.2, lz);
     group.add(halo);
     const cone = new THREE.Mesh(
@@ -1280,7 +1290,7 @@ export function buildWarehouse(): WarehouseRig {
       const bulb = cyl(0.3, 0.3, 0.05, bulbMat, x, 7.24, z, 20);
       bulb.castShadow = false;
       group.add(bulb);
-      const halo = glowSprite(2.6, 0xffb45e, 0.32);
+      const halo = glowSprite(1.8, 0xffb45e, 0.22);
       halo.position.set(x, 7.2, z);
       group.add(halo);
       // fake volumetric cone: warm sodium pools you can see
@@ -1784,6 +1794,13 @@ export function buildWarehouse(): WarehouseRig {
     const nose = box(TRAILER.width, TRAILER.height, 0.08, trailerInner,
       def.x, TRAILER.height / 2 + 0.09, (wz + dir * TRAILER.depth));
     trailerGroup.add(nose);
+    // kingpin + orange centre line on EVERY trailer (David)
+    const kpZ = wz + dir * (TRAILER.depth - 1.2);
+    trailerGroup.add(box(1.2, 0.07, 1.5, MAT.darkSteel, def.x, -0.02, kpZ));
+    trailerGroup.add(cyl(0.05, 0.062, 0.3, MAT.chrome, def.x, -0.2, kpZ, 14));
+    trailerGroup.add(cyl(0.075, 0.075, 0.07, mat(0xc0272d, 0.45, 0.3), def.x, -0.32, kpZ, 14));
+    trailerGroup.add(box(0.09, 0.015, 1.6, mat(0xff6200, 0.6), def.x, -0.05, wz + dir * (TRAILER.depth - 0.6)));
+    trailerGroup.add(box(0.09, 2.6, 0.015, mat(0xff6200, 0.6), def.x, 1.6, wz + dir * (TRAILER.depth + 0.05)));
     // rear frame + lights + mudflaps hint
     trailerGroup.add(box(TRAILER.width + 0.16, 0.22, 0.1, MAT.steel, def.x, TRAILER.height + 0.05, (wz + dir * 0.05)));
     for (const s of [-1, 1]) {
@@ -2182,6 +2199,54 @@ export function buildWarehouse(): WarehouseRig {
   // rows, employee parking, pond, woods, access road.
   buildTerminalSite(group, airSolids);
 
+  // modeling swarm: building services — wall conduit runs with
+  // junction boxes, column base plates + anchor bolts, sprinkler
+  // main + heads, cable tray. All static, merged in chunks below.
+  if (!isLowDetail()) {
+    const conduit = mat(0x8a9099, 0.45, 0.7);
+    for (const wz of [BUILDING.north + 0.35, BUILDING.south - 0.35]) {
+      for (const cy of [3.1, 3.32]) {
+        const run = cyl(0.035, 0.035, BUILDING.east - BUILDING.west - 2,
+          conduit, (BUILDING.west + BUILDING.east) / 2, cy, wz, 10);
+        run.rotation.z = Math.PI / 2;
+        group.add(run);
+      }
+      for (let x = BUILDING.west + 6; x < BUILDING.east - 4; x += 12) {
+        group.add(rbox(0.34, 0.44, 0.14, MAT.darkSteel, x, 3.2, wz, 0.03));
+        group.add(ball(0.028, MAT.redLamp, x + 0.09, 3.32, wz + (wz < 0 ? 0.08 : -0.08)));
+        // column base plate + anchor bolts along both walls
+        group.add(box(0.62, 0.05, 0.62, MAT.steel, x, 0.025, wz + (wz < 0 ? 0.55 : -0.55)));
+        group.add(boltRow([x - 0.24, 0.06, wz + (wz < 0 ? 0.31 : -0.79)],
+          [x + 0.24, 0.06, wz + (wz < 0 ? 0.31 : -0.79)], 2, 0.028));
+        group.add(boltRow([x - 0.24, 0.06, wz + (wz < 0 ? 0.79 : -0.31)],
+          [x + 0.24, 0.06, wz + (wz < 0 ? 0.79 : -0.31)], 2, 0.028));
+      }
+    }
+    // sprinkler main down the hall centre + branch heads
+    const main = cyl(0.07, 0.07, BUILDING.east - BUILDING.west - 4,
+      mat(0xa83226, 0.55, 0.4), (BUILDING.west + BUILDING.east) / 2, 8.35, 0, 12);
+    main.rotation.z = Math.PI / 2;
+    group.add(main);
+    for (let x = BUILDING.west + 8; x < BUILDING.east - 6; x += 8) {
+      for (const bz of [-9, 0, 9]) {
+        group.add(cyl(0.018, 0.018, 0.3, MAT.steel, x, 8.18, bz, 8));
+        group.add(cyl(0.055, 0.02, 0.035, mat(0xc9a227, 0.35, 0.8), x, 8.0, bz, 10));
+      }
+      const branch = cyl(0.04, 0.04, 20, mat(0xa83226, 0.55, 0.4), x, 8.35, 0, 10);
+      branch.rotation.x = Math.PI / 2;
+      group.add(branch);
+    }
+    // cable tray along the south wall with cable bundles
+    group.add(box(BUILDING.east - BUILDING.west - 6, 0.06, 0.4,
+      MAT.darkSteel, (BUILDING.west + BUILDING.east) / 2, 5.6, BUILDING.south - 0.55));
+    for (const off of [-0.1, 0, 0.1]) {
+      const cable = cyl(0.028, 0.028, BUILDING.east - BUILDING.west - 6,
+        MAT.rubber, (BUILDING.west + BUILDING.east) / 2, 5.66, BUILDING.south - 0.55 + off, 8);
+      cable.rotation.z = Math.PI / 2;
+      group.add(cable);
+    }
+  }
+
   // performance: the whole static terminal (dock, office, site, trailer
   // rows, yard) merges to one mesh per material; animated pieces —
   // fans, scanner lasers/screen, office doors, deck bars/boards,
@@ -2436,22 +2501,17 @@ export function buildPerson(opts: PersonOptions): PersonRig {
       new THREE.Vector3(side * 0.045, -0.64, -0.03),
       upperR * 0.78, opts.hoodie ? mat(0x4a4238, 0.98) : skinMat, upperR * 0.66,
     ));
-    const hand = ball(0.055, gloveMat, side * 0.045, -0.7, -0.035, 0.85, 1.15, 0.95);
+    // real human hand: palm, knuckles, two-segment fingers, thumb.
+    // Bryant's right hand curls tight round his Bud Light, his left
+    // round the duffel handle; everyone else hangs relaxed.
+    const gripping = (opts.budLight && side > 0) ||
+      (opts.duffel && side < 0);
+    const hand = buildHand(gloveMat, side, gripping ? 0.9 : 0.28,
+      heavy ? 1.1 : slim ? 0.94 : 1);
+    hand.position.set(side * 0.045, -0.655, -0.035);
+    hand.rotation.set(gripping ? -0.35 : 0.06, side * 0.18, side * 0.05);
+    hand.name = side < 0 ? "handL" : "handR";
     pivot.add(hand);
-    // thumb + finger segments so hands grip, not mitten
-    pivot.add(rodBetween(
-      new THREE.Vector3(side * 0.02, -0.68, -0.07),
-      new THREE.Vector3(side * 0.005, -0.75, -0.09),
-      0.016, gloveMat, 0.013,
-    ));
-    for (let f = 0; f < 4; f++) {
-      const fx = side * 0.045 + (f - 1.5) * 0.021;
-      pivot.add(rodBetween(
-        new THREE.Vector3(fx, -0.74, -0.04),
-        new THREE.Vector3(fx, -0.8 + (f === 0 || f === 3 ? 0.012 : 0), -0.055),
-        0.01, gloveMat, 0.008,
-      ));
-    }
     if (opts.gloves !== undefined) {
       pivot.add(cyl(0.052, 0.056, 0.09, gloveMat, side * 0.045, -0.62, -0.03, 12));
       // reflective glove cuff band
@@ -2579,30 +2639,42 @@ export function buildPerson(opts: PersonOptions): PersonRig {
       pivot.add(box(0.09, 0.13, 0.02, mat(0x6e5638, 0.98),
         side * 0.03, -0.3, -thighR - 0.005));
     }
-    const boot = rbox(0.115, 0.1, 0.3, shoeMat, 0, -0.755, -0.055, 0.045);
+    // full work boot planted flat: sole bottom exactly at the
+    // leg pivot's ground line (pivot y=0.8, boot origin -0.8)
+    const boot = buildBoot(shoeMat, { shaft: !!opts.jeremy });
+    boot.position.set(0, -0.8, 0.005);
     pivot.add(boot);
-    if (opts.jeremy) {
-      // brown work-boot shafts (David: Jeremy needs brown boots)
-      pivot.add(cyl(0.068, 0.075, 0.2, shoeMat, 0, -0.66, 0.005, 14));
-      pivot.add(cyl(0.078, 0.078, 0.035, mat(0x4a3220, 0.9),
-        0, -0.575, 0.005, 14));
-    }
-    pivot.add(ball(0.058, shoeMat, 0, -0.765, -0.2, 0.95, 0.72, 1));
-    // steel toe cap sheen + reflective heel strip + tread lugs
-    pivot.add(ball(0.052, mat(0x3a3f46, 0.35, 0.6), 0, -0.755, -0.205, 0.92, 0.62, 0.8));
-    pivot.add(box(0.1, 0.03, 0.015, MAT.chrome, 0, -0.73, 0.125));
-    pivot.add(rbox(0.125, 0.04, 0.32, MAT.rubber, 0, -0.795, -0.055, 0.018));
-    for (let tI = 0; tI < 5; tI++) {
-      pivot.add(box(0.13, 0.018, 0.035, MAT.rubber, 0, -0.81, -0.18 + tI * 0.07));
-    }
-    pivot.add(box(0.11, 0.07, 0.06, shoeMat, 0, -0.775, 0.1)); // heel
-    // laces
-    for (let i = 0; i < 3; i++) {
-      pivot.add(box(0.07, 0.012, 0.018, mat(0xc9c2b4, 0.95),
-        0, -0.715 + i * 0.012, -0.13 - i * 0.035));
-    }
     group.add(pivot);
     return pivot;
+  }
+  // modeling swarm: personal kit — wristwatch, belt keyring,
+  // phone in the back pocket, glove cuffs. Merged with the limbs.
+  if (!isLowDetail()) {
+    const strap = new THREE.Mesh(
+      new THREE.TorusGeometry(0.052, 0.014, 8, 20), mat(0x1c1d20, 0.7));
+    strap.position.set(-0.045, -0.6, -0.028);
+    strap.rotation.x = Math.PI / 2 - 0.12;
+    armL.add(strap);
+    armL.add(rbox(0.055, 0.02, 0.065, MAT.darkSteel, -0.045, -0.6, -0.085, 0.008));
+    armL.add(box(0.042, 0.008, 0.052,
+      new THREE.MeshStandardMaterial({
+        color: 0x0e2a3a, roughness: 0.15, metalness: 0.4,
+        emissive: 0x1a5a7a, emissiveIntensity: 0.7,
+      }), -0.045, -0.6, -0.096));
+    // keyring on the belt loop + two keys
+    const ring = new THREE.Mesh(
+      new THREE.TorusGeometry(0.032, 0.006, 6, 16), MAT.chrome);
+    ring.position.set(torsoW * 0.42, 0.82, -torsoD * 0.42);
+    torsoIn.add(ring);
+    for (const [kx, kr] of [[0, 0.15], [0.025, -0.2]] as const) {
+      const key = box(0.016, 0.075, 0.004, MAT.chrome,
+        torsoW * 0.42 + kx, 0.745, -torsoD * 0.42);
+      key.rotation.z = kr;
+      torsoIn.add(key);
+    }
+    // phone outline in the back pocket
+    torsoIn.add(rbox(0.085, 0.16, 0.018, MAT.blackPlastic,
+      -torsoW * 0.26, 0.8, torsoD * 0.5, 0.008));
   }
   const legL = leg(-1);
   const legR = leg(1);
@@ -3331,6 +3403,12 @@ function pupTrailer(
     t.add(ball(0.045, MAT.amberBeacon, s * 1.02, 1.42, 4.38));
     t.add(ball(0.035, MAT.redLamp, s * 1.18, 3.82, 4.34));
   }
+  // kingpin + centre line (every trailer, David)
+  t.add(box(1.2, 0.07, 1.5, MAT.darkSteel, 0, 1.14, -3.55));
+  t.add(cyl(0.05, 0.062, 0.3, MAT.chrome, 0, 0.96, -3.55, 14));
+  t.add(cyl(0.075, 0.075, 0.07, mat(0xc0272d, 0.45, 0.3), 0, 0.84, -3.55, 14));
+  t.add(box(0.09, 0.015, 1.2, mat(0xff6200, 0.6), 0, 1.1, -3.9));
+  t.add(box(0.09, 2.4, 0.015, mat(0xff6200, 0.6), 0, 2.5, -4.32));
   const pupPlate = sign(["MI · FL-2210"], "#f2f0ea", "#23262b", 0.5, 0.16);
   pupPlate.position.set(-0.75, 1.42, 4.36);
   t.add(pupPlate);
@@ -3828,7 +3906,7 @@ function buildTerminalSite(group: THREE.Group, airSolids: AirSolid[]) {
       head.rotation.x = 0.45;
       group.add(head);
     }
-    const halo = glowSprite(4.2, 0xffc37a, 0.38);
+    const halo = glowSprite(2.6, 0xffc37a, 0.24);
     halo.position.set(lx, yardY + 7.4, lz);
     group.add(halo);
     const cone = new THREE.Mesh(

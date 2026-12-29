@@ -225,6 +225,9 @@ export interface HudState {
   countdown: number; // >0 while crew lines up at the wall
   tiltDeg: number;
   carrying: CarryingInfo | null;
+  // post-dimension destination (David: unmissable) — label,
+  // distance and bearing relative to the truck's nose
+  dest: { label: string; distM: number; bearingDeg: number } | null;
   objective: string;
   safety: number;
   violations: number;
@@ -273,6 +276,9 @@ export interface HudState {
     gear: string; rpm: number; mph: number;
   } | null;
   doors: Array<{ num: number; status: string }>;
+  /** Hostler dispatch queue (David): chucked trailers + spot jobs,
+   *  synced across the room; hostler accepts/skips from here. */
+  dispatch: DispatchJob[];
   myDoor: number; // this player's own outbound door (0 = hostler)
   yard: Array<{ spot: string; trailer: string }>; // live spot board
   stats: {
@@ -466,6 +472,79 @@ const CARRIED_Y_OFF = -0.078;
 const FORK_MIN_H = 0.005; // fully lowered: tips essentially on the floor
 const PALLET_W = 1.22;
 const PALLET_D = 1.02;
+/**
+ * Pick quality from the physical support geometry (David: "crooked
+ * pick even though im straight in it"). Tolerances match the real
+ * channel clearance: a 125mm blade in a 315mm channel stays fully
+ * supported up to ~9cm off-centre, and a skid spawned a few
+ * degrees off square is still a straight pick when you're deep
+ * and centred on it. Genuinely crooked (one blade, shallow,
+ * well off-centre at shallow depth) still flips/sketchy.
+ * `lat`/`cgRight` are measured from the BLADE pair centreline
+ * (side-shift included) — centring with the shifter is a clean
+ * pick, not an off-centre one.
+ */
+export function assessPick(q: {
+  bladesIn: number; depthFrac: number; lat: number; yawOff: number;
+}): "clean" | "sketchy" | "flip" {
+  const lat = Math.abs(q.lat);
+  const yaw = Math.abs(q.yawOff);
+  if (q.bladesIn < 2 || q.depthFrac < 0.42 ||
+      (lat > 0.16 && q.depthFrac < 0.78) ||
+      (yaw > 0.2 && q.depthFrac < 0.82)) {
+    return "flip";
+  }
+  if (q.depthFrac < 0.78 || lat > 0.09 || yaw > 0.1) return "sketchy";
+  return "clean";
+}
+/** Carried lean from CG offset: 5cm deadband so a centred pick
+ *  sits dead square on the blades; beyond that it leans in
+ *  proportion to how far the CG hangs off the blade pair. */
+export function pickLean(cgRight: number, bladesIn: number): number {
+  const excess = Math.sign(cgRight) *
+    Math.max(0, Math.abs(cgRight) - 0.05);
+  return THREE.MathUtils.clamp(
+    -excess * 1.1 -
+      (bladesIn < 2 ? Math.sign(cgRight || 1) * 0.13 : 0),
+    -0.34, 0.34);
+}
+/**
+ * Kingpin capture (David: line up to the kingpin, slide it into
+ * the fifth wheel). Measured in the trailer's frame: `lat` =
+ * fifth-wheel centre offset from the trailer centreline, `lon` =
+ * fifth wheel ahead of the kingpin (positive = still approaching
+ * from the nose side, 0 = pin at the jaw centre), `yaw` = heading
+ * difference. The V-slot funnels a pin up to ~32cm off centre as
+ * it slides in; beyond that the pin bumps the plate edge — no
+ * lock, no invisible wall metres out.
+ */
+export interface DispatchJob {
+  id: string;
+  kind: "pull" | "spot";
+  trailerId: number; // yard trailer id, -1 = building van (solo)
+  trailerNum: string;
+  fromLabel: string;
+  toLabel: string;
+  doorNum: number;
+  full: boolean;
+  weightLb: number;
+  status: "queued" | "accepted" | "done";
+  acceptedBy: string;
+  version: number;
+  createdAt: number;
+}
+export function assessCouple(q: {
+  lat: number; lon: number; yaw: number;
+}): "approach" | "funnel" | "lock" | "bump" {
+  const lat = Math.abs(q.lat);
+  const yaw = Math.abs(q.yaw);
+  if (q.lon > 1.6) return "approach"; // pin not at the plate yet
+  // hook from ANY angle (David): only centring on the kingpin
+  // matters, not how square the semi is to the trailer
+  if (q.lon <= 0.55 && lat > 0.75) return "bump"; // missed the slot
+  if (q.lon <= 0.12 && lat <= 0.22) return "lock";
+  return "funnel"; // pin in the V, sliding to centre
+}
 const MAX_MPH = 8;
 const STAGING_SLOTS: Array<[number, number]> = [
   [-30, 17], [-20, 18.5], [-6, 16.5], [6, 16.5], [20, 18.5],
@@ -1441,6 +1520,11 @@ export class Game {
     structuredClone(DEFAULT_CUSTOMIZATION);
   private accessoryKits = new Map<string, Map<string, THREE.Group>>();
   private garageVehicle: CustomVehicle | null = null;
+  // garage stage camera (David: vehicle big + centred, never
+  // behind the menu): zoom factor, drag pitch, auto-spin toggle
+  private garageZoom = 1;
+  private garagePitch = 0;
+  private garageSpin = true;
   private activeHeliRig(): HeliRig | null {
     return this.hotas.aircraft === "bubble" ? this.bubbleRig
       : this.hotas.aircraft === "huey" ? this.hueyRig : this.heliRig;
@@ -1617,6 +1701,7 @@ export class Game {
   private voiceGain: GainNode | null = null;
   private voiceSpatialGain: GainNode | null = null;
   private voiceDirectGain: GainNode | null = null;
+  private voiceRadioGain: GainNode | null = null; // Brendon via semi CB radio
   private voicePanner: PannerNode | null = null;
   private voiceSpatial = false;
   private voiceRouted = false;
@@ -1648,12 +1733,37 @@ export class Game {
     moves: 0, pullUps: 0, square: 0, damage: 0, jobIdx: 0, lastDir: 0,
     beepT: 0, crashCd: 0, prevSpeed: 0, gear: 0, rpm: 900,
   };
+  // coupling / disconnect animation state (David): kingpin slides
+  // into the jaws and locks; on drop the character reaches under
+  // and pulls the release handle before the semi pulls away
+  private coupleAnim: { t: number; trailer: YardTrailer } | null = null;
+  private releaseAnim: { t: number } | null = null;
+  private coupleBumpCd = 0;
+  private kingpinGuide: THREE.Group | null = null;
+  // live mirrors (David): rear-facing render targets on the semi +
+  // forklift mirror glass, staggered + quality-scaled for FPS
+  private mirrorFeeds: Array<{
+    mesh: THREE.Mesh; side: number; vehicle: "semi" | "lift";
+    rt: THREE.WebGLRenderTarget | null;
+    cam: THREE.PerspectiveCamera;
+    mat: THREE.MeshBasicMaterial;
+    fallback: THREE.Material;
+  }> = [];
+  private mirrorIdx = 0;
+  private mirrorFrame = 0;
+  private dispatchQueue: DispatchJob[] = [];
+  private dispatchSeq = 0;
+  private aiDispatch: {
+    id: string; t: number; dur: number;
+    sx: number; sz: number; sh: number; // AI start pose
+    dx: number; dz: number; // trailer destination centre
+  } | null = null;
   private spotGuide: THREE.Group | null = null;
   private destBeacon: THREE.Group | null = null;
   private rearGuides: THREE.Mesh[] = [];
   private hostlerJobs: Array<{
     trailer: number; toLabel: string; x: number; z: number;
-    heading: number; kind: "spot" | "pull";
+    heading: number; kind: "spot" | "pull"; dispatchId?: string;
   }> = [];
   // Party mode (David): with a human hostler in the room, the
   // hostler is the one filling the crew's doors — human doors start
@@ -2453,7 +2563,31 @@ export class Game {
     chev.rotation.y = Math.PI / 4;
     chev.position.y = 3.1;
     chev.name = "chev";
+    chev.scale.setScalar(1.5);
     this.marker.add(chev);
+    // destination light beam: a tall additive pillar so the door
+    // reads across the whole dock, through/above the trailers
+    const beam = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.34, 0.55, 8.5, 18, 1, true),
+      new THREE.MeshBasicMaterial({
+        color: 0xff6200, transparent: true, opacity: 0.2,
+        blending: THREE.AdditiveBlending, depthWrite: false,
+        side: THREE.DoubleSide, fog: false,
+      }));
+    beam.position.y = 4.25;
+    beam.name = "beam";
+    beam.renderOrder = 5;
+    this.marker.add(beam);
+    const beamCore = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.12, 0.2, 8.5, 12, 1, true),
+      new THREE.MeshBasicMaterial({
+        color: 0xffd27f, transparent: true, opacity: 0.35,
+        blending: THREE.AdditiveBlending, depthWrite: false,
+        side: THREE.DoubleSide, fog: false,
+      }));
+    beamCore.position.y = 4.25;
+    beamCore.renderOrder = 5;
+    this.marker.add(beamCore);
     const ring = new THREE.Mesh(
       new THREE.RingGeometry(0.95, 1.12, 40),
       new THREE.MeshBasicMaterial({
@@ -2576,6 +2710,7 @@ export class Game {
     window.removeEventListener("gamepadconnected", this.onPadConnected);
     window.removeEventListener("gamepaddisconnected", this.onPadGone);
     document.removeEventListener("visibilitychange", this.onVisibility);
+    for (const f of this.mirrorFeeds) f.rt?.dispose();
     this.pipeline?.dispose();
     this.pipeline = null;
     this.renderer.dispose();
@@ -2703,9 +2838,9 @@ export class Game {
     try {
       const boost = ctx.createGain();
       const comp = ctx.createDynamicsCompressor();
-      comp.threshold.value = -18;
+      comp.threshold.value = -12;
       comp.knee.value = 18;
-      comp.ratio.value = 8;
+      comp.ratio.value = 3;
       comp.attack.value = 0.003;
       comp.release.value = 0.25;
       const spatialGain = ctx.createGain();
@@ -2729,6 +2864,17 @@ export class Game {
       panner.connect(ctx.destination);
       comp.connect(directGain);
       directGain.connect(ctx.destination);
+      // CB radio path: bandpass squawk so Brendon comes through
+      // the dash speaker loud and clear in the semi (David)
+      const hp = ctx.createBiquadFilter();
+      hp.type = "highpass"; hp.frequency.value = 420;
+      const lp = ctx.createBiquadFilter();
+      lp.type = "lowpass"; lp.frequency.value = 2900;
+      const radioGain = ctx.createGain();
+      radioGain.gain.value = 0;
+      comp.connect(hp); hp.connect(lp); lp.connect(radioGain);
+      radioGain.connect(ctx.destination);
+      this.voiceRadioGain = radioGain;
       this.voiceEl = el;
       this.voiceGain = boost;
       this.voiceSpatialGain = spatialGain;
@@ -2754,11 +2900,16 @@ export class Game {
     // Brendon gets the supervisor boost; Jon stays at plain level.
     // The compressor keeps the boost loud without clipping.
     this.voiceGain.gain.setTargetAtTime(
-      this.voiceVol * (this.voiceSpatial ? 2.8 : 1), t, 0.02);
+      this.voiceVol * (this.voiceSpatial ? 1.7 : 1), t, 0.02);
+    // in the semi cab Brendon is on the CB radio, not shouting
+    // across the yard — radio path, full clarity (David)
+    const inSemi = this.voiceSpatial && this.gameMode === "hostler" &&
+      !this.hostler.onFoot;
     this.voiceSpatialGain.gain.setTargetAtTime(
-      this.voiceSpatial ? 1 : 0, t, 0.02);
+      this.voiceSpatial && !inSemi ? 1 : 0, t, 0.02);
     this.voiceDirectGain.gain.setTargetAtTime(
       this.voiceSpatial ? 0 : 1, t, 0.02);
+    this.voiceRadioGain?.gain.setTargetAtTime(inSemi ? 1.15 : 0, t, 0.02);
   }
   /** Listener rides the camera. In the menu the radio pretends
    *  you're standing by the boombox — unless Brendon is mid-bark,
@@ -3707,7 +3858,16 @@ export class Game {
     // your own beams/halos hide in operator view: you're sitting
     // behind the lamps and they only wash/flash the frame (David);
     // the real spotlight stays on and still lights the freight
-    for (const fx of this.player.headlightFx) fx.visible = !operatorView;
+    // halos only when the camera can actually see the lamp faces:
+    // from behind (rear chase) the two additive sprites merged into
+    // one blinding white square over the operator (David)
+    const fwdX = -Math.sin(this.heading), fwdZ = -Math.cos(this.heading);
+    const camAhead = (this.camera.position.x - this.pos.x) * fwdX +
+      (this.camera.position.z - this.pos.z) * fwdZ > -0.5;
+    for (const fx of this.player.headlightFx) {
+      fx.visible = !operatorView &&
+        (fx.type !== "Sprite" || camAhead);
+    }
     const flash = operatorView
       ? 0.95 + Math.sin(this.elapsed * 4) * 0.35 : 0.35;
     for (const m of this.forkMats) {
@@ -3806,6 +3966,10 @@ export class Game {
             this.spectateDist = THREE.MathUtils.clamp(
               this.spectateDist * (this.camPinch / Math.max(20, d)),
               3, 26);
+          } else if (!this.running && this.garageVehicle) {
+            this.garageZoom = THREE.MathUtils.clamp(
+              this.garageZoom * (d / Math.max(20, this.camPinch)),
+              0.55, 2.4);
           } else {
             this.camDist = THREE.MathUtils.clamp(
               this.camDist * (this.camPinch / Math.max(20, d)), 4.5, 20,
@@ -3823,6 +3987,10 @@ export class Game {
       this.camDrag = { id: e.pointerId, x: e.clientX, y: e.clientY };
       if (!this.running && this.ended === "") {
         this.previewSpin += dx * 0.012; // drag spins the preview
+        if (this.garageVehicle) {
+          this.garagePitch = THREE.MathUtils.clamp(
+            this.garagePitch + dy * 0.004, -0.55, 0.85);
+        }
         return;
       }
       if (this.spectateId) {
@@ -3914,6 +4082,11 @@ export class Game {
           this.mode === "drive"))) {
       this.focusZoom = THREE.MathUtils.clamp(
         this.focusZoom - dy * 0.0016, -1, 1);
+      return;
+    }
+    if (!this.running && this.garageVehicle) {
+      this.garageZoom = THREE.MathUtils.clamp(
+        this.garageZoom * Math.exp(-dy * 0.0011), 0.55, 2.4);
       return;
     }
     if (this.spectateId) {
@@ -4601,7 +4774,8 @@ export class Game {
   }
 
   pressAction() {
-    if (!this.running || this.action) return;
+    if (!this.running || this.action || this.coupleAnim ||
+        this.releaseAnim) return;
     if (this.gameMode === "hostler") {
       const act = this.hostlerAction();
       if (act) {
@@ -5268,8 +5442,10 @@ export class Game {
       "forkHit", "flip", "tip", "overweight", "hazmat", "noLock",
       "lock", "rework", "sketchy", "incident", "onFoot",
     ].includes(kind)) return;
+    // lines never stack or cut each other off: while a clip is
+    // actually playing, new barks wait (subtitle = spoken line)
+    if (this.voiceEl && !this.voiceEl.paused && !this.voiceEl.ended) return;
     if (!force && this.elapsed < this.barkCd) return;
-    this.barkCd = this.elapsed + 7;
     const lines = BARKS[kind];
     // never the same line twice in a row in a category
     let idx = Math.floor(rnd() * lines.length);
@@ -5278,6 +5454,8 @@ export class Game {
     }
     this.lastBarkIdx.set(kind, idx);
     const text = lines[idx] ?? lines[0] ?? "";
+    // cooldown sized to the spoken line (~13 chars/sec + breath)
+    this.barkCd = this.elapsed + Math.max(7, text.length / 13 + 1.5);
     this.barkText = { text, id: Date.now() + Math.random() };
     this.lastBarkSync = {
       id: this.barkText.id, text,
@@ -5309,7 +5487,7 @@ export class Game {
     // match the banner — David: voices all messed up)
     const text =
       `${who}: ${lines[idx] ?? ""} Receiving on Doors ${inn} tonight, trap's ${this.trapDoorNum()} — break 'em north, load 'em south.${mine}${party}`;
-    this.barkCd = this.elapsed + 7;
+    this.barkCd = this.elapsed + Math.max(9, text.length / 13 + 1.5);
     this.barkText = { text, id: Date.now() + Math.random() };
     this.lastBarkSync = {
       id: this.barkText.id, text,
@@ -5447,6 +5625,7 @@ export class Game {
       if (now - this.lastRenderT >= (this.softwareGL && menuPerf ? 66 : 0)) {
         this.lastRenderT = now;
         this.renderer.info.reset();
+        this.updateMirrors();
         if (this.pipeline) this.pipeline.render(now / 1000);
         else this.renderer.render(this.scene, this.camera);
         this.lastDrawCalls = this.renderer.info.render.calls;
@@ -5616,6 +5795,7 @@ export class Game {
     this.updateRadioVolume();
     this.radioWatchdog(dt); // dead stream reconnects itself
     this.updateVoiceSpatial(); // Brendon's voice rides his character
+    if (this.voiceEl && !this.voiceEl.paused) this.applyVoiceGains();
     this.updateForkHighlights(); // skid glow only on the lift
     for (const fan of this.warehouse.fans) fan.rotation.y += dt * 0.7;
     this.updateShutters(dt);
@@ -5858,10 +6038,19 @@ export class Game {
       let yawOff = th - this.heading;
       while (yawOff > Math.PI / 2) yawOff -= Math.PI;
       while (yawOff < -Math.PI / 2) yawOff += Math.PI;
+      // CG + centre offset measured from the BLADE pair centreline,
+      // side-shift included: centring the blades on the skid with
+      // the shifter (truck off-centre, blades centred) is a square
+      // pick. Measuring from the truck centreline judged it crooked
+      // and leaned the load (David: straight in, called crooked).
       const cgRight =
         (pc.x - (this.pos.x + fwd.x * 1.685)) * right.x +
-        (pc.z - (this.pos.z + fwd.y * 1.685)) * right.y;
-      const lat = tip.lx;
+        (pc.z - (this.pos.z + fwd.y * 1.685)) * right.y -
+        this.sideShift;
+      const bladeTip = toLocal(
+        tipC.x + right.x * this.sideShift,
+        tipC.y + right.y * this.sideShift);
+      const lat = bladeTip.lx;
       let blocked: string | null = null;
       if (depth > -0.06) {
         if (sideApproach) blocked = "side";
@@ -5871,17 +6060,7 @@ export class Game {
         else if (depth > 1.1) blocked = "deep";
       }
       const depthFrac = THREE.MathUtils.clamp(depth / PALLET_D, 0, 1.15);
-      // side-shifted hard over = load rides off-centre: sketchy pick
-      const shiftOff = Math.abs(this.sideShift);
-      let quality: "clean" | "sketchy" | "flip" = "clean";
-      if (bladesIn < 2 || depthFrac < 0.42 ||
-          (Math.abs(lat) > 0.13 && depthFrac < 0.78) ||
-          (Math.abs(yawOff) > 0.16 && depthFrac < 0.82)) {
-        quality = "flip";
-      } else if (depthFrac < 0.82 || Math.abs(lat) > 0.07 ||
-                 Math.abs(yawOff) > 0.07 || shiftOff > 0.085) {
-        quality = "sketchy";
-      }
+      const quality = assessPick({ bladesIn, depthFrac, lat, yawOff });
       // Prefer the skid the forks are actually lined up on at fork
       // height — e.g. deck freight above a floor pallet: nearest-centre
       // used to pick the floor skid and block the deck pick as "high".
@@ -5955,6 +6134,63 @@ export class Game {
 
   // ------------------------------------------------------------ on foot
   private updateFoot(dt: number) {
+    if (this.releaseAnim && this.hostler.coupled) {
+      // Reach under and pull the kingpin release (David): step to
+      // the driver's side of the fifth wheel, bend, arm under the
+      // apron, hand on the red handle, pull it out, jaws open.
+      const ra = this.releaseAnim;
+      ra.t += dt / 1.7;
+      const k = Math.min(1, ra.t);
+      const h = this.hostler;
+      const rig = this.hostlerRig;
+      const c = Math.cos(h.heading);
+      const sn = Math.sin(h.heading);
+      const local = (lx: number, lz: number) => ({
+        x: h.x + lx * c + lz * sn, z: h.z - lx * sn + lz * c,
+      });
+      const stand = local(-1.3, SEMI.fifthWheelZ - 0.25);
+      const handlePt = local(-0.64, SEMI.fifthWheelZ - 0.25);
+      this.footPos.x += (stand.x - this.footPos.x) * Math.min(1, dt * 6);
+      this.footPos.z += (stand.z - this.footPos.z) * Math.min(1, dt * 6);
+      this.footPos.y = RAMP.yardY;
+      this.footHeading = Math.atan2(
+        -(handlePt.x - stand.x), -(handlePt.z - stand.z));
+      this.footSpeed = 0;
+      const w = this.walker;
+      w.group.visible = true;
+      w.group.position.copy(this.footPos);
+      w.group.rotation.y = this.footHeading;
+      const reach = k < 0.35 ? k / 0.35
+        : k > 0.8 ? Math.max(0, 1 - (k - 0.8) / 0.2) : 1;
+      const pull = k < 0.4 ? 0 : k > 0.75 ? 1 : (k - 0.4) / 0.35;
+      animateWalk(w, 0, 0);
+      w.torso.rotation.x = 0.58 * reach; // bend under the apron
+      w.torso.position.y = 0.82 - 0.16 * reach;
+      w.armR.rotation.x = 1.25 * reach; // arm forward under trailer
+      w.armR.rotation.z = -0.25 * reach;
+      w.armL.rotation.x = -0.45 * reach;
+      w.head.rotation.x = -0.3 * reach;
+      // handle slides out toward his hand, jaws swing open
+      rig.releaseHandle.position.x = -0.58 - pull * 0.34;
+      for (const [nm, sd] of [["jawL", -1], ["jawR", 1]] as const) {
+        const jaw = rig.fifthWheel.getObjectByName(nm);
+        if (jaw) jaw.rotation.y = sd * (-0.06 - pull * 0.49);
+      }
+      if (k >= 0.72 && h.coupled) {
+        this.audio.lockClunk();
+        this.uncoupleHostler();
+        this.showToast(
+          "Release pulled — jaws open. Back in the cab and pull clear, slow.",
+          false);
+      }
+      if (k >= 1) {
+        this.releaseAnim = null;
+        rig.releaseHandle.position.x = -0.58;
+        animateWalk(w, 0, 0);
+        w.torso.position.y = 0.82;
+      }
+      return;
+    }
     const input = this.inputAxis();
     const wantRun = this.keys.has("shift");
     const carrying = this.carryingBoardFor !== null || this.carryingBarsFor !== null;
@@ -6623,14 +6859,15 @@ export class Game {
             );
           }
           p.group.rotation.order = "YXZ";
-          const leanZ = THREE.MathUtils.clamp(
-            -eng.cgRight * 1.5 - (eng.bladesIn < 2 ? Math.sign(eng.cgRight || 1) * 0.13 : 0),
-            -0.34, 0.34,
-          );
-          const pitchX = eng.depthFrac < 0.85
-            ? -(0.85 - eng.depthFrac) * 0.22 : 0;
+          const leanZ = pickLean(eng.cgRight, eng.bladesIn);
+          const pitchX = eng.depthFrac < 0.78
+            ? -(0.78 - eng.depthFrac) * 0.22 : 0;
           p.support = {
-            lat: eng.cgRight, depth: eng.depthFrac, yawOff: eng.yawOff,
+            lat: eng.cgRight, depth: eng.depthFrac,
+            // a clean pick settles square on the blades as it lifts
+            // (the skid rotates the last few degrees into the
+            // backrest); a crooked one keeps its angle
+            yawOff: eng.quality === "clean" ? eng.yawOff * 0.3 : eng.yawOff,
             lean: leanZ, leanDir: pitchX,
           };
           this.pickSideShift = this.sideShift;
@@ -6648,11 +6885,9 @@ export class Game {
           } else if (eng.quality === "sketchy") {
             this.bark("sketchy");
             this.showToast(
-              eng.depthFrac < 0.65
-                ? "Shallow pick — barely on the fork tips. Set it down and drive in deeper"
-                : Math.abs(this.sideShift) > 0.085
-                  ? "Picked side-shifted hard over — load rides off-centre, centre it up"
-                  : "Crooked pick — load is leaning. Square up or it'll dump",
+              eng.depthFrac < 0.78
+                ? "Shallow pick — not deep enough on the blades. Set it down and drive in deeper"
+                : "Crooked pick — load is leaning. Square up or it'll dump",
               true,
             );
           } else if (eng.depthFrac > 0.9 && Math.abs(eng.lat) < 0.05) {
@@ -7973,7 +8208,29 @@ export class Game {
             avoidZ += (tz / td) * w;
           }
         }
-        const desired = Math.atan2(-(dx + avoidX * 3), -(dz + avoidZ * 3));
+        // RIGHT OF WAY (David): whoever is finishing their task
+        // (carrying a load) goes first; the other stops and pulls
+        // aside, then continues. Ties break by roster order so
+        // they never both go or both wait forever.
+        const myIdx = this.ais.indexOf(ai);
+        const myPri = (ai.carryingLeg ? 2 : 0) + (10 - myIdx) / 100;
+        let yieldTo: { x: number; z: number } | null = null;
+        for (const o of this.ais.slice(0, this.aiCount)) {
+          if (o === ai || o.tipT > 0) continue;
+          const oPri = (o.carryingLeg ? 2 : 0) +
+            (10 - this.ais.indexOf(o)) / 100;
+          const od = Math.hypot(o.pos.x - ai.pos.x, o.pos.z - ai.pos.z);
+          if (oPri > myPri && od < 8) yieldTo = o.pos;
+          // hard separation: never actually touch
+          if (od > 0.01 && od < 2.7) {
+            ai.pos.x += ((ai.pos.x - o.pos.x) / od) * (2.7 - od) * 0.5;
+            ai.pos.z += ((ai.pos.z - o.pos.z) / od) * (2.7 - od) * 0.5;
+          }
+        }
+        const desired = yieldTo
+          ? Math.atan2(-(ai.pos.x - yieldTo.x), -(ai.pos.z - yieldTo.z)) +
+            Math.PI / 2 // pull aside, perpendicular to him
+          : Math.atan2(-(dx + avoidX * 3), -(dz + avoidZ * 3));
         let diff = desired - ai.heading;
         while (diff > Math.PI) diff -= Math.PI * 2;
         while (diff < -Math.PI) diff += Math.PI * 2;
@@ -7987,8 +8244,11 @@ export class Game {
           1 - Math.abs(diff) * 0.55, 0.32, 1);
         const arrive = target.z > 20
           ? THREE.MathUtils.clamp(dist / 3.2, 0.3, 1) : 1;
-        const targetSpeed = blocked ? 0
-          : ai.cruise * curve * arrive * nearPlayer;
+        const yieldDist = yieldTo
+          ? Math.hypot(yieldTo.x - ai.pos.x, yieldTo.z - ai.pos.z) : 99;
+        const targetSpeed = blocked || yieldDist < 5.2 ? 0
+          : ai.cruise * curve * arrive * nearPlayer *
+            (yieldTo ? 0.45 : 1);
         ai.speed += THREE.MathUtils.clamp(
           targetSpeed - ai.speed, -dt * 2.2, dt * 1.35);
         ai.pos.x += -Math.sin(ai.heading) * ai.speed * dt;
@@ -9533,7 +9793,8 @@ export class Game {
       // character preview: chosen crew member full-body beside the
       // lift, slowly turning with an idle sway (drag to spin faster)
       this.previewPhase += dt * 2.2;
-      this.previewSpin += dt * (this.garageVehicle ? 0.9 : 0.55);
+      this.previewSpin += dt *
+        (this.garageVehicle ? (this.garageSpin ? 0.55 : 0) : 0.55);
       if (this.garageVehicle === "lift") {
         this.heading = this.previewSpin; // lift spins in the garage
         this.walker.group.visible = false;
@@ -9561,14 +9822,39 @@ export class Game {
       // (lookAt offset kept small so the DOCK OFFICE sign, west of
       // the lift, stays in frame instead of clipping off the edge)
       const sway = Math.sin(this.elapsed * 0.16) * 1.6;
+      if (this.garageVehicle) {
+        // GARAGE STAGE (David): the vehicle is the hero — big,
+        // centred in the open stage area, NEVER behind a panel.
+        // Desktop: controls dock right, so the stage centre sits
+        // left of frame centre (lookAt shifted west = vehicle
+        // renders east-of-centre... screen-left, since the camera
+        // looks south). Portrait: controls are a bottom sheet,
+        // so the vehicle rides in the upper half. Drag spins +
+        // pitches, wheel/pinch/buttons zoom (garageZoom).
+        const dist = (portrait ? 9.2 : 7.4) / this.garageZoom;
+        const height = (portrait ? 3.1 : 2.45) +
+          this.garagePitch * 3.2;
+        const stageX = portrait ? 0 : -1.55;
+        this.camPos.set(
+          this.pos.x + stageX, Math.max(0.7, height),
+          this.pos.z - dist);
+        this.camera.position.lerp(this.camPos, Math.min(1, dt * 3.2));
+        this.camera.lookAt(
+          this.pos.x + stageX,
+          (portrait ? 0.55 : 1.02) + this.garagePitch * 0.7,
+          this.pos.z + 0.35);
+        return;
+      }
       if (portrait) {
         this.camPos.set(this.pos.x - 1.3 - sway * 0.4, 3.4, this.pos.z - 10.5);
         this.camera.position.lerp(this.camPos, Math.min(1, dt * 2.5));
         this.camera.lookAt(this.pos.x - 0.6, 0.1, this.pos.z + 0.6);
       } else {
-        this.camPos.set(this.pos.x - 2.6 - sway, 2.5, this.pos.z - 7.6);
+        // stage sits in the OPEN right side, clear of the menu
+        // panel (David: menu gets in the way choosing a character)
+        this.camPos.set(this.pos.x - 1.3 - sway, 2.5, this.pos.z - 7.6);
         this.camera.position.lerp(this.camPos, Math.min(1, dt * 2.5));
-        this.camera.lookAt(this.pos.x + 0.9, 1.05, this.pos.z + 0.6);
+        this.camera.lookAt(this.pos.x + 2.7, 1.05, this.pos.z + 0.6);
       }
       return;
     }
@@ -9962,8 +10248,8 @@ export class Game {
       const rx = Math.cos(h.heading);
       const rz = -Math.sin(h.heading);
       const eye = new THREE.Vector3(
-        h.x + fx * 0.88 - rx * 0.35, RAMP.yardY + 2.58,
-        h.z + fz * 0.95 - rz * 0.38);
+        h.x + fx * 0.72 - rx * 0.48, RAMP.yardY + 2.5,
+        h.z + fz * 0.72 - rz * 0.48);
       const look = h.speed < -0.15 && h.coupled
         ? (() => {
             const side = this.trailerPoint(h.coupled, -2.6, h.coupled.halfLen);
@@ -10303,13 +10589,25 @@ export class Game {
   }
   /** Garage preview: vehicle spins centre-frame in the menu so
    *  David sees what he's changing (aircraft posed big). */
+  setGarageSpin(on: boolean) { this.garageSpin = on; }
+  garageZoomBy(factor: number) {
+    this.garageZoom = THREE.MathUtils.clamp(
+      this.garageZoom * factor, 0.55, 2.4);
+  }
+  resetGarageView() {
+    this.garageZoom = 1;
+    this.garagePitch = 0;
+    this.previewSpin = 0.65;
+  }
   setGaragePreview(v: CustomVehicle | null) {
     this.garageVehicle = v;
+    if (v) this.resetGarageView();
     if (v && v !== "lift") {
       this.hotas = { ...this.hotas, aircraft: v };
-      this.ensureAircraft();
-      this.syncAircraftVisibility();
     }
+    // isolation both ways: lift preview hides every aircraft,
+    // aircraft preview hides lift + character (updateCamera)
+    this.syncAircraftVisibility();
     this.applyCustomization();
   }
   private setTrimVisible(trim: FancyTrim, on: boolean) {
@@ -12571,14 +12869,14 @@ export class Game {
         }
       } else {
         rig.group.position.set(
-          this.pos.x + (this.garageVehicle ? -0.9 : 2.4),
-          (this.garageVehicle ? 1.7 : 2.1) +
-            Math.sin(this.elapsed * 1.8) * 0.14,
-          this.pos.z - 0.6);
-        rig.group.scale.setScalar(this.garageVehicle ? 1.9 : 0.75);
+          this.pos.x + (this.garageVehicle ? 0 : 2.4),
+          (this.garageVehicle ? 1.55 : 2.1) +
+            Math.sin(this.elapsed * 1.8) * 0.1,
+          this.pos.z + (this.garageVehicle ? 0.35 : -0.6));
+        rig.group.scale.setScalar(this.garageVehicle ? 2.1 : 0.75);
         rig.group.rotation.set(
           Math.sin(this.elapsed * 1.3) * 0.05,
-          this.elapsed * 0.35,
+          this.garageVehicle ? this.previewSpin : this.elapsed * 0.35,
           Math.cos(this.elapsed * 1.1) * 0.05);
       }
       rig.props.forEach((prop, i) => {
@@ -12600,13 +12898,13 @@ export class Game {
         rig.group.quaternion.copy(this.droneQuat);
       } else {
         rig.group.position.set(
-          this.pos.x + (this.garageVehicle ? -0.9 : 2.7),
-          (this.garageVehicle ? 1.8 : 2.3) +
-            Math.sin(this.elapsed * 1.5) * 0.12,
-          this.pos.z - 0.4);
+          this.pos.x + (this.garageVehicle ? 0 : 2.7),
+          (this.garageVehicle ? 1.65 : 2.3) +
+            Math.sin(this.elapsed * 1.5) * 0.09,
+          this.pos.z + (this.garageVehicle ? 0.35 : -0.4));
         rig.group.rotation.set(
           Math.sin(this.elapsed * 1.2) * 0.04,
-          this.elapsed * (this.garageVehicle ? 0.7 : 0.3),
+          this.garageVehicle ? this.previewSpin : this.elapsed * 0.3,
           Math.cos(this.elapsed) * 0.04);
         rig.group.scale.setScalar(
           (this.hotas.aircraft === "bubble" ? 0.46
@@ -12667,13 +12965,13 @@ export class Game {
         rig.group.quaternion.copy(this.droneQuat);
       } else {
         rig.group.position.set(
-          this.pos.x + (this.garageVehicle ? -0.9 : 2.7),
-          (this.garageVehicle ? 1.8 : 2.2) +
-            Math.sin(this.elapsed * 1.6) * 0.1,
-          this.pos.z - 0.4);
+          this.pos.x + (this.garageVehicle ? 0 : 2.7),
+          (this.garageVehicle ? 1.6 : 2.2) +
+            Math.sin(this.elapsed * 1.6) * 0.08,
+          this.pos.z + (this.garageVehicle ? 0.35 : -0.4));
         rig.group.rotation.set(
           Math.sin(this.elapsed * 1.1) * 0.05,
-          this.elapsed * (this.garageVehicle ? 0.7 : 0.3),
+          this.garageVehicle ? this.previewSpin : this.elapsed * 0.3,
           Math.cos(this.elapsed * 0.9) * 0.08);
         rig.group.scale.setScalar(
           0.36 * (this.garageVehicle ? 3.2 : 1));
@@ -13160,7 +13458,10 @@ export class Game {
       yard: this.yardTrailers.map((t) => ({
         x: r2(t.x), z: r2(t.z), h: r2(t.heading), spot: t.spot,
         coupled: t.coupled ? 1 : 0, gear: t.gearDown ? 1 : 0,
+        w: t.weightLb, full: t.loadState === "FULL" ? 1 : 0,
       })),
+      dispatch: this.dispatchQueue.filter((j) => j.status !== "done" ||
+        Date.now() - j.createdAt < 120000).slice(-14),
       traffic: this.traffic.map((tr) => ({
         x: r2(tr.x), z: r2(tr.z), h: r2(tr.heading),
         on: tr.active ? 1 : 0,
@@ -13196,6 +13497,11 @@ export class Game {
       }).traffic;
       if (Array.isArray(traffic)) this.remoteTraffic = traffic;
     }
+    // dispatch queue merges from EVERY row (dock chuck, hostler
+    // accept, completion) — versioned, done is terminal, first
+    // accept wins so two hostlers can't take the same trailer
+    const dq = (w as { dispatch?: DispatchJob[] }).dispatch;
+    if (Array.isArray(dq)) this.mergeDispatchQueue(dq);
     // radio convergence runs even for the authority/hostler rows:
     // whoever changed it last, everyone ends up on that station
     const radio = (w as { radio?: { id: string; at: number } }).radio;
@@ -13521,6 +13827,118 @@ export class Game {
     });
   }
 
+
+  /** Live mirrors (David: "can we make the mirrors actually
+   *  work?"). Each main mirror glass on the semi + forklift gets a
+   *  low-res rear-facing render target from the mirror's own
+   *  position, UV-flipped so it reads as a mirror (not a camera),
+   *  showing the trailer/dock behind for backing. Performance:
+   *  one mirror per eligible frame, staggered; resolution + rate
+   *  follow the graphics ladder; off entirely on Low/software GL
+   *  (glass falls back to the reflective material). Spotter +
+   *  rearview share the same-side feed. */
+  private setupMirrors() {
+    const add = (mesh: THREE.Mesh, vehicle: "semi" | "lift") => {
+      const side = (mesh.userData.side as number) ?? 1;
+      const fov = (mesh.userData.fov as number) ?? 58;
+      const geo = mesh.geometry as THREE.PlaneGeometry;
+      const aspect = (geo.parameters.width ?? 0.24) /
+        Math.max(0.01, geo.parameters.height ?? 0.46);
+      this.mirrorFeeds.push({
+        mesh, side, vehicle, rt: null,
+        cam: new THREE.PerspectiveCamera(fov, aspect, 0.08, 220),
+        mat: new THREE.MeshBasicMaterial({ toneMapped: false }),
+        fallback: mesh.material as THREE.Material,
+      });
+    };
+    for (const m of this.hostlerRig.mirrors) add(m, "semi");
+    for (const m of this.player.mirrors) add(m, "lift");
+  }
+  private mirrorQuality(): { w: number; h: number; every: number } | null {
+    if (this.softwareGL || this.qualityStep >= 5) return null;
+    if (this.qualityStep >= 4) return { w: 96, h: 168, every: 3 };
+    if (this.qualityStep >= 3) return { w: 128, h: 224, every: 2 };
+    return { w: 160, h: 280, every: 1 };
+  }
+  private updateMirrors() {
+    const q = this.mirrorQuality();
+    const vehicle: "semi" | "lift" | null =
+      this.running && this.gameMode === "hostler" && !this.hostler.onFoot
+        ? "semi"
+        : this.running && this.gameMode === "dock" && this.mode === "drive"
+          ? "lift"
+          : !this.running && this.garageVehicle === "lift" ? "lift" : null;
+    // apply on/off + shared-feed textures
+    for (const f of this.mirrorFeeds) {
+      const on = !!q && vehicle === f.vehicle;
+      const want = on ? f.mat : f.fallback;
+      if (f.mesh.material !== want) f.mesh.material = want;
+    }
+    for (const share of this.hostlerRig.mirrorShareMats) {
+      const feed = this.mirrorFeeds.find(
+        (f) => f.vehicle === "semi" && f.side === share.side);
+      const tex = q && vehicle === "semi" ? feed?.rt?.texture ?? null : null;
+      if (share.mat.map !== tex) {
+        share.mat.map = tex;
+        share.mat.color.setHex(tex ? 0xffffff : 0xe8f1f8);
+        share.mat.metalness = tex ? 0 : 1;
+        share.mat.roughness = tex ? 0.12 : 0.04;
+        share.mat.needsUpdate = true;
+      }
+    }
+    if (!q || !vehicle) return;
+    this.mirrorFrame += 1;
+    const menuSlow = !this.running;
+    if (this.mirrorFrame % (menuSlow ? 6 : q.every) !== 0) return;
+    const feeds = this.mirrorFeeds.filter((f) => f.vehicle === vehicle);
+    if (feeds.length === 0) return;
+    const feed = feeds[this.mirrorIdx % feeds.length];
+    this.mirrorIdx += 1;
+    if (!feed) return;
+    if (!feed.rt || feed.rt.width !== q.w || feed.rt.height !== q.h) {
+      feed.rt?.dispose();
+      feed.rt = new THREE.WebGLRenderTarget(q.w, q.h, {
+        samples: 0, depthBuffer: true,
+      });
+      feed.rt.texture.colorSpace = THREE.SRGBColorSpace;
+      feed.rt.texture.wrapS = THREE.RepeatWrapping;
+      feed.rt.texture.repeat.x = -1; // mirror flip, not camera view
+      feed.mat.map = feed.rt.texture;
+      feed.mat.color.setHex(0xe6edf4);
+      feed.mat.needsUpdate = true;
+    }
+    // camera at the glass, looking back down the vehicle's side
+    const heading = vehicle === "semi" ? this.hostler.heading : this.heading;
+    const rear = { x: Math.sin(heading), z: Math.cos(heading) };
+    const right = { x: Math.cos(heading), z: -Math.sin(heading) };
+    const out = vehicle === "semi" ? 0.3 : 0.38;
+    const pos = new THREE.Vector3();
+    feed.mesh.getWorldPosition(pos);
+    pos.x += right.x * feed.side * 0.07 + rear.x * 0.04;
+    pos.z += right.z * feed.side * 0.07 + rear.z * 0.04;
+    feed.cam.position.copy(pos);
+    const look = new THREE.Vector3(
+      pos.x + rear.x * Math.cos(out) + right.x * feed.side * Math.sin(out),
+      pos.y - 0.55,
+      pos.z + rear.z * Math.cos(out) + right.z * feed.side * Math.sin(out),
+    );
+    feed.cam.lookAt(look);
+    // hide HUD-world helpers + the glass itself for the mirror pass
+    const hidden: THREE.Object3D[] = [];
+    for (const o of [this.marker, this.destBeacon, this.spotGuide,
+      this.kingpinGuide, ...this.rearGuides,
+      ...feeds.map((f) => f.mesh)]) {
+      if (o && o.visible) { o.visible = false; hidden.push(o); }
+    }
+    const prevShadowAuto = this.renderer.shadowMap.autoUpdate;
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.setRenderTarget(feed.rt);
+    this.renderer.render(this.scene, feed.cam);
+    this.renderer.setRenderTarget(null);
+    this.renderer.shadowMap.autoUpdate = prevShadowAuto;
+    for (const o of hidden) o.visible = true;
+  }
+
   private setupHostler() {
     const davidLook = characterLook("david", 0);
     this.hostlerRig = buildHostler(davidLook, "DAVID");
@@ -13615,6 +14033,34 @@ export class Game {
     beacon.visible = false;
     this.scene.add(beacon);
     this.destBeacon = beacon;
+    // kingpin alignment guide: centre rails + V funnel + pin ring,
+    // laid on the yard from the trailer nose to the kingpin while
+    // bobtailing up to hook (David: line it up to the kingpin)
+    const kg = new THREE.Group();
+    const kgMat = () => new THREE.MeshBasicMaterial({
+      color: 0xf5c518, transparent: true, opacity: 0.8,
+      depthWrite: false,
+    });
+    for (const nm of ["railL", "railR", "centre", "funL", "funR"]) {
+      const bar = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.04, 1), kgMat());
+      bar.name = nm;
+      bar.renderOrder = 3;
+      kg.add(bar);
+    }
+    const pinRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.3, 0.42, 28),
+      new THREE.MeshBasicMaterial({
+        color: 0x2eff6a, transparent: true, opacity: 0.9,
+        side: THREE.DoubleSide, depthWrite: false,
+      }));
+    pinRing.rotation.x = -Math.PI / 2;
+    pinRing.name = "pinRing";
+    pinRing.renderOrder = 3;
+    kg.add(pinRing);
+    kg.visible = false;
+    this.scene.add(kg);
+    this.kingpinGuide = kg;
+    this.setupMirrors();
     this.resetHostlerJobs();
   }
   private resetHostlerJobs() {
@@ -13693,8 +14139,29 @@ export class Game {
       t.spot = `Yard ${sp[1]}`;
       t.group.position.set(t.x, RAMP.yardY, t.z);
       t.group.rotation.y = t.heading;
+      // every yard trailer rolls its own weight/full-empty
+      this.rollTrailerWeight(t, false);
       this.syncTrailerVisual(t);
     });
+    // seed the dispatch queue from the shift's moves: pulls from
+    // the building roll majority-EMPTY (David), spots bring vans in
+    this.dispatchQueue = [];
+    this.aiDispatch = null;
+    for (const job of this.hostlerJobs) {
+      const van = this.yardTrailers[job.trailer];
+      if (!van) continue;
+      const doorNum = job.kind === "spot"
+        ? Number(job.toLabel.replace("Door ", "")) || 0 : 0;
+      const dq = this.enqueueDispatch({
+        kind: job.kind, trailerId: van.id, trailerNum: van.num,
+        fromLabel: job.kind === "pull" ? "building" : van.spot,
+        toLabel: job.toLabel, doorNum,
+        full: job.kind === "pull" ? rnd() < 0.32
+          : van.loadState === "FULL",
+        weightLb: van.weightLb,
+      });
+      job.dispatchId = dq.id;
+    }
   }
   /** Gear legs/feet and chocks follow the procedure state.
    * gearT animates 0 (down) -> 1 (up) with the crank spinning. */
@@ -13719,7 +14186,7 @@ export class Game {
     const job = this.hostlerJobs[this.hostler.jobIdx];
     const t = job ? this.yardTrailers[job.trailer] : undefined;
     if (!job || !t) return "queue clear";
-    return `${t.num} ${t.spot} → ${job.toLabel}`;
+    return `${t.num} ${t.spot} → ${job.toLabel} · ${t.loadState} ${t.weightLb.toLocaleString()} lb`;
   }
   private hostlerNextLabel(): string {
     const job = this.hostlerJobs[this.hostler.jobIdx + 1];
@@ -13785,10 +14252,10 @@ export class Game {
       const lat = (fw.x - kp.x) * Math.cos(t.heading) -
         (fw.z - kp.z) * Math.sin(t.heading);
       return Math.abs(lat) < 0.35
-        ? `Lined up on ${t.num}'s kingpin ✓ — back straight under, [SPACE] at the clunk (${kd.toFixed(1)}m)`
+        ? `Lined up on ${t.num}'s kingpin ✓ — back straight under, jaws lock at the clunk (${kd.toFixed(1)}m, ${t.weightLb.toLocaleString()} lb ${t.loadState})`
         : `Kingpin ${kd.toFixed(1)}m out, ${Math.abs(lat).toFixed(1)}m ${lat > 0 ? "right" : "left"} of centre — line the fifth wheel up on it`;
     }
-    return `Dispatch: ${t.num} in ${t.spot} → ${job.toLabel}. Back the semi under its nose, [SPACE] to couple`;
+    return `Dispatch: ${t.num} in ${t.spot} → ${job.toLabel} (${t.weightLb.toLocaleString()} lb, ${t.loadState}). Line up on the kingpin guide and back under its nose`;
   }
   /** World position of a trailer-local point (forward = -Z local). */
   private trailerPoint(t: YardTrailer, lx: number, lz: number) {
@@ -13798,7 +14265,6 @@ export class Game {
   }
   private hostlerAction(): { label: string; run: () => void } | null {
     const h = this.hostler;
-    const job = this.hostlerJobs[h.jobIdx];
     if (h.onFoot) {
       // procedure zones around the coupled van
       const targets = h.coupled ? [h.coupled] : this.yardTrailers;
@@ -13847,6 +14313,27 @@ export class Game {
           });
         }
       }
+      // fifth-wheel release (David): get out, reach under, pull
+      // the handle — only once gear is down / lines off / chocked
+      if (h.coupled && !this.releaseAnim) {
+        const t = h.coupled;
+        const handle = this.trailerPoint(t, -1.15, -t.kingpin + 0.35);
+        const dHandle = Math.hypot(
+          this.footPos.x - handle.x, this.footPos.z - handle.z);
+        const prepped = t.gearDown && !t.gladHands && t.chocked;
+        consider(dHandle, prepped
+          ? `Reach under — pull fifth-wheel release on ${t.num}`
+          : `Release handle — first gear down + disconnect + chock ${t.num}`,
+          () => {
+            if (!prepped) {
+              this.showToast(
+                `Not yet — gear down, glad hands off, chocks in, THEN pull the release.`,
+                true);
+              return;
+            }
+            this.releaseAnim = { t: 0 };
+          });
+      }
       return best;
     }
     if (Math.abs(h.speed) > 0.4) return null;
@@ -13882,73 +14369,68 @@ export class Game {
         };
       }
       return {
-        label: `Pull fifth-wheel release — uncouple ${t.num}`,
-        run: () => this.uncoupleHostler(),
+        label: `Get out and pull the release handle on ${t.num}`,
+        run: () => this.showToast(
+          `Out of the cab, ${this.hostlerName()} — driver's side, reach under the apron and pull the red release handle.`,
+          false),
       };
     }
-    // couple: fifth wheel under a kingpin, semi roughly in line
+    // coupling is physical now: line up on the guide and back
+    // straight under — the pin funnels into the jaws and locks
     const fw = this.fifthWheelPos();
     for (const t of this.yardTrailers) {
       const kp = this.trailerKingpin(t);
       const d = Math.hypot(fw.x - kp.x, fw.z - kp.z);
-      if (d < 1.7) {
-        let dh = h.heading - t.heading;
-        while (dh > Math.PI) dh -= Math.PI * 2;
-        while (dh < -Math.PI) dh += Math.PI * 2;
-        if (Math.abs(dh) > 0.5) {
-          return {
-            label: `Too angled to couple ${t.num} — straighten the semi`,
-            run: () => this.showToast(
-              "Fifth wheel won't take it at that angle — pull up and back in straight.",
-              true,
-            ),
-          };
-        }
-        if (d < 1.05) {
-          return {
-            label: `Couple to ${t.num} — lock + tug test`,
-            run: () => {
-              h.coupled = t;
-              t.coupled = true;
-              // seat the apron right over the fifth wheel: shift the
-              // van so its kingpin sits exactly on the wheel, nose
-              // just behind the cab with the correct gap
-              const fwNow = this.fifthWheelPos();
-              const kpNow = this.trailerKingpin(t);
-              t.x += fwNow.x - kpNow.x;
-              t.z += fwNow.z - kpNow.z;
-              t.group.position.set(t.x, RAMP.yardY + 0.06, t.z);
-              t.tugTested = true; // tug test in the same flow
-              t.gladHands = false;
-              t.chocked = true;
-              const fromDoor = t.spot.startsWith("Door ")
-                ? Number(t.spot.replace("Door ", "")) : 0;
-              t.spot = "coupled";
-              t.group.visible = true;
-              if (fromDoor && this.partyHostler &&
-                  this.partyHumanDoors.includes(fromDoor)) {
-                this.doorFill.set(fromDoor, "empty");
-                this.doorTrailer.delete(fromDoor);
-                this.refreshDoorFillVisual(fromDoor);
-                this.emitDoor(fromDoor,
-                  "waiting on hostler — no trailer");
-                this.ensureDoorJobs();
-              }
-              this.audio.lockClunk();
-              this.audio.airBrake();
-              h.x += -Math.sin(h.heading) * 0.18;
-              h.z += -Math.cos(h.heading) * 0.18;
-              this.horn();
-              this.showToast(`Locked + tug-tested on ${t.num} — hop out, one stop at the crank does gear + glad hands + chocks.`, false);
-              if (job && job.trailer === t.id) {
-                this.events.onRadio?.(`${this.hostlerName()} hooked ${t.num}, heading for ${job.toLabel}`);
-              }
-            },
-          };
-        }
+      if (d < 2.2) {
+        return {
+          label: `Back straight under ${t.num} — kingpin locks in the jaws`,
+          run: () => this.showToast(
+            `Centre the fifth wheel on the green guide and back under ${t.num} — you'll feel the clunk.`,
+            false),
+        };
       }
     }
     return null;
+  }
+  /** Lock the jaws on a trailer the semi has physically backed
+   *  under (capture funnel did the aligning). Tug test stays a
+   *  separate SPACE step — David's procedure, not auto-passed. */
+  private finalizeCouple(t: YardTrailer) {
+    const h = this.hostler;
+    const job = this.hostlerJobs[h.jobIdx];
+    h.coupled = t;
+    t.coupled = true;
+    const fwNow = this.fifthWheelPos();
+    const kpNow = this.trailerKingpin(t);
+    t.x += fwNow.x - kpNow.x;
+    t.z += fwNow.z - kpNow.z;
+    t.group.position.set(t.x, RAMP.yardY + 0.06, t.z);
+    t.tugTested = false;
+    t.gladHands = false;
+    t.chocked = true;
+    const fromDoor = t.spot.startsWith("Door ")
+      ? Number(t.spot.replace("Door ", "")) : 0;
+    t.spot = "coupled";
+    t.group.visible = true;
+    if (fromDoor && this.partyHostler &&
+        this.partyHumanDoors.includes(fromDoor)) {
+      this.doorFill.set(fromDoor, "empty");
+      this.doorTrailer.delete(fromDoor);
+      this.refreshDoorFillVisual(fromDoor);
+      this.emitDoor(fromDoor, "waiting on hostler — no trailer");
+      this.ensureDoorJobs();
+    }
+    this.audio.lockClunk();
+    this.audio.airBrake();
+    this.horn();
+    this.showToast(
+      `CLUNK — jaws locked on ${t.num} (${t.weightLb.toLocaleString()} lb, ${t.loadState}). Tug test [SPACE] before anything else.`,
+      false);
+    if (job && job.trailer === t.id) {
+      this.events.onRadio?.(
+        `${this.hostlerName()} hooked ${t.num}, heading for ${job.toLabel}`);
+    }
+    this.emitHud();
   }
   private uncoupleHostler() {
     const h = this.hostler;
@@ -14001,6 +14483,7 @@ export class Game {
             this.emitDoor(doorNum, "spotted — ready to work");
           }
         }
+        this.completeDispatch(job.dispatchId);
         h.jobIdx += 1;
       } else {
         t.spot = "yard (mis-spotted)";
@@ -14041,14 +14524,36 @@ export class Game {
       rig.operator.visible = false;
     } else {
       rig.operator.visible = true;
+      if (this.coupleAnim) {
+        // kingpin slides home: jaws swing shut, apron settles onto
+        // the plate, then the lock clunks (tug test is separate)
+        const ca = this.coupleAnim;
+        ca.t += dt / 1.1;
+        const k = Math.min(1, ca.t);
+        const ease = k * k * (3 - 2 * k);
+        for (const [nm, sd] of [["jawL", -1], ["jawR", 1]] as const) {
+          const jaw = rig.fifthWheel.getObjectByName(nm);
+          if (jaw) jaw.rotation.y = sd * (-0.55 + ease * 0.49);
+        }
+        ca.trailer.group.position.y =
+          RAMP.yardY + 0.06 * ease + Math.sin(ease * Math.PI) * 0.035;
+        rig.fifthWheel.rotation.x = (1 - ease) * 0.14;
+        if (ca.t >= 1) {
+          this.coupleAnim = null;
+          this.finalizeCouple(ca.trailer);
+        }
+      }
       const input = this.inputAxis();
       const t = h.coupled;
       const ready = !t || (t.gladHands && !t.gearDown && !t.chocked && t.tugTested);
-      // semi feel: heavy, slow yard speeds, creep only until the
-      // coupling procedure is done (air brakes hold her otherwise)
-      // yard-fast (David): ~16 mph coupled, ~21 bobtail — the 8 mph
-      // governor is for the forklifts, not the semi
-      const maxF = t ? (ready ? 7.2 : 0.55) : 9.4;
+      // Semi speed (David: hostler needs to be QUICK, co-op depends
+      // on him): ~28 mph bobtail, ~21 coupled empty, heavy vans
+      // pull slower and brake longer. Creep only until the coupling
+      // procedure is done. Backing stays skill-capped.
+      const wFactor = t
+        ? THREE.MathUtils.clamp(34000 / (t.weightLb + 14000), 0.62, 1.12)
+        : 1;
+      const maxF = t ? (ready ? 9.6 * (0.72 + wFactor * 0.28) : 0.55) : 12.6;
       // backing skill: the more jackknifed she gets, the slower
       // she'll reverse — catch it early or pull up and reset.
       // Pups get twitchy sooner (short span), so they cap sooner.
@@ -14060,10 +14565,10 @@ export class Game {
       }
       const maxR = t
         ? (ready
-            ? 2.35 * THREE.MathUtils.clamp(
+            ? 3.0 * THREE.MathUtils.clamp(
                 1.15 - artic * (t.pup ? 0.85 : 0.6), 0.32, 1)
             : 0.55)
-        : 3.6;
+        : 4.4;
       const target = input.drive > 0 ? input.drive * maxF : input.drive * maxR;
       // automated multi-gear box: low gears pull hard, rpm climbs
       // and drops at each shift point (HUD gear + engine pitch)
@@ -14079,10 +14584,11 @@ export class Game {
       h.rpm = Math.round(850 + frac * 1250 +
         (Math.abs(input.drive) > 0.05 && spd < 0.4 ? 350 : 0));
       const torque = [1.5, 1.25, 1.05, 0.9, 0.78, 0.68][gear - 1] ?? 1;
-      const accel = (t ? 1.35 : 2.1) * torque;
+      const accel = (t ? 1.9 * wFactor : 3.0) * torque;
       const braking = Math.sign(target) !== Math.sign(h.speed) && h.speed !== 0;
       h.speed += THREE.MathUtils.clamp(
-        target - h.speed, -dt * (braking ? 3.8 : accel), dt * accel,
+        target - h.speed,
+        -dt * (braking ? 4.6 * (t ? wFactor : 1) : accel), dt * accel,
       );
       if (Math.abs(input.drive) < 0.05) {
         h.speed -= h.speed * Math.min(1, dt * 1.05); // long coast, heavy rig
@@ -14099,7 +14605,7 @@ export class Game {
         this.barkCd = this.elapsed + 6;
       }
       // speed-sensitive steering on the long wheelbase
-      const steerMax = SEMI.steerMax / (1 + Math.abs(h.speed) * 0.16);
+      const steerMax = SEMI.steerMax / (1 + Math.abs(h.speed) * 0.11); // sharper (David)
       const steerExpo = Math.sign(input.steer) *
         Math.pow(Math.abs(input.steer), 1.15);
       // wheel returns to centre faster than it cranks over;
@@ -14186,12 +14692,16 @@ export class Game {
       for (const [px, pz, ph] of staticPups) {
         for (const lz of [-3, 0, 3]) {
           solids.push({
-            x: px + Math.sin(ph) * lz, z: pz + Math.cos(ph) * lz, r: 1.65,
+            x: px + Math.sin(ph) * lz, z: pz + Math.cos(ph) * lz, r: 0.55,
           });
         }
       }
       for (const c of tractorCircles) {
         for (const s of solids) {
+          // never wall off a hookable trailer's approach (David:
+          // invisible wall before the pup)
+          if (this.yardTrailers.some((yt) => yt.group.visible &&
+              Math.hypot(yt.x - s.x, yt.z - s.z) < 9)) continue;
           const dx = c.x - s.x;
           const dz = c.z - s.z;
           const d = Math.hypot(dx, dz);
@@ -14256,39 +14766,128 @@ export class Game {
           }
         }
       }
-      // yard vans: solid body sides + landing gear, but the nose
-      // overhang is open — frame rails and fifth wheel slide under
-      // the apron plate to the kingpin like the real thing. Only the
-      // cab (front circle) is stopped by the full trailer length.
+      // Yard vans (David: "semi is unable to go under the trailer"):
+      // trailer-local collision. The centre channel under the apron
+      // is OPEN — frame rails + fifth wheel slide under to the
+      // kingpin. Side walls, nose corners and landing-gear legs are
+      // solid; only the cab is stopped by the full trailer length.
+      // (The old segment test put a 1.5m bubble on the centreline,
+      // so a straight slide-under shoved the semi sideways — an
+      // invisible wall, worst on pups whose nose the segment
+      // overshot.)
       for (const other of this.yardTrailers) {
-        if (other === t) continue;
-        const circleLz = [-3.4, 0, 2.9];
+        if (other === t || !other.group.visible) continue;
+        const oc = Math.cos(other.heading);
+        const os = Math.sin(other.heading);
+        const toLocal = (wx: number, wz: number) => {
+          const dx = wx - other.x;
+          const dz = wz - other.z;
+          return { lx: dx * oc - dz * os, lz: dx * os + dz * oc };
+        };
+        const pushWorld = (plx: number, plz: number) => {
+          // clamp: a deep overlap must ease out, never teleport
+          // the semi away from the trailer (David)
+          const m = Math.hypot(plx, plz);
+          const k = m > 0.3 ? 0.3 / m : 1;
+          plx *= k; plz *= k;
+          h.x += plx * oc + plz * os;
+          h.z += -plx * os + plz * oc;
+        };
         tractorCircles.forEach((c, ci) => {
-          const lzStart = ci === 0 ? -7.9 : -4.4;
-          const a = this.trailerPoint(other, 0, lzStart);
-          const b = this.trailerPoint(other, 0, 7.9);
-          const abx = b.x - a.x;
-          const abz = b.z - a.z;
-          const len2 = abx * abx + abz * abz;
-          const tt = THREE.MathUtils.clamp(
-            ((c.x - a.x) * abx + (c.z - a.z) * abz) / len2, 0, 1,
-          );
-          const px = a.x + abx * tt;
-          const pz = a.z + abz * tt;
-          const dx = c.x - px;
-          const dz = c.z - pz;
-          const d = Math.hypot(dx, dz);
-          const minD = ci === 0 ? 1.75 : 1.5;
-          if (d > 0.001 && d < minD) {
-            h.x += (dx / d) * (minD - d);
-            h.z += (dz / d) * (minD - d);
-            if (Math.abs(h.speed) > 1.3) {
-              this.hostlerCrash(`You clipped a parked trailer, ${this.hostlerName()}. Easy does it.`);
+          const { lx, lz } = toLocal(c.x, c.z);
+          if (ci === 0) {
+            // cab: full-length solid rect, push out the short way
+            const ex = 1.3 + 1.05;
+            const ez = other.halfLen + 1.05;
+            if (Math.abs(lx) < ex && Math.abs(lz) < ez) {
+              const px = ex - Math.abs(lx);
+              const pz = ez - Math.abs(lz);
+              if (px < pz) pushWorld(Math.sign(lx || 1) * px, 0);
+              else pushWorld(0, Math.sign(lz || -1) * pz);
+              if (Math.abs(h.speed) > 1.3) {
+                this.hostlerCrash(`You clipped a parked trailer, ${this.hostlerName()}. Easy does it.`);
+              }
+              h.speed *= 0.35;
             }
-            h.speed *= 0.35;
+            return;
           }
-          void circleLz;
+          // frame circles: solid side rails either side of the
+          // open centre channel (|lx| < 1.05 slides under freely)
+          for (const sd of [-1, 1]) {
+            const x0 = sd < 0 ? -1.95 : 1.28;
+            const x1 = sd < 0 ? -1.28 : 1.95;
+            if (lx > x0 && lx < x1 &&
+                lz > -other.halfLen - 0.35 && lz < other.halfLen) {
+              const pushes = [
+                { d: lx - x0, px: -(lx - x0), pz: 0 },
+                { d: x1 - lx, px: x1 - lx, pz: 0 },
+                { d: lz - (-other.halfLen - 0.35), px: 0,
+                  pz: -(lz - (-other.halfLen - 0.35)) },
+              ].sort((a, b) => a.d - b.d);
+              const push = pushes[0];
+              if (push) pushWorld(push.px, push.pz);
+              if (Math.abs(h.speed) > 1.3) {
+                this.hostlerCrash(`You clipped a parked trailer, ${this.hostlerName()}. Easy does it.`);
+              }
+              h.speed *= 0.35;
+            }
+          }
+          // landing-gear legs are solid points in the channel edge
+          const gearZ = other.pup ? -3.0 : -6.2;
+          for (const sd of [-1, 1]) {
+            const gx = sd * 1.05;
+            const dx = lx - gx;
+            const dz = lz - gearZ;
+            const d = Math.hypot(dx, dz);
+            const minD = 0.4; // leg itself, not a bubble (David: invisible wall)
+            if (d > 0.001 && d < minD) {
+              pushWorld((dx / d) * (minD - d), (dz / d) * (minD - d));
+              if (Math.abs(h.speed) > 1.3) {
+                this.hostlerCrash(`You clipped the landing gear, ${this.hostlerName()}.`);
+              }
+              h.speed *= 0.35;
+            }
+          }
         });
+        // kingpin capture: funnel into the jaws, bump if misaligned
+        if (!h.coupled && !this.coupleAnim && other.spot !== "offsite") {
+          const fw = this.fifthWheelPos();
+          const fl = toLocal(fw.x, fw.z);
+          const lon = -other.kingpin - fl.lz;
+          let yaw = h.heading - other.heading;
+          while (yaw > Math.PI) yaw -= Math.PI * 2;
+          while (yaw < -Math.PI) yaw += Math.PI * 2;
+          const verdict = assessCouple({ lat: fl.lx, lon, yaw });
+          if (verdict === "funnel" && h.speed < 0) {
+            // V-slot centres the pin as it slides in; creep speed.
+            // Heading eases toward the trailer too, so hooking from
+            // any angle converges instead of wedging (David).
+            const k = Math.min(1, dt * 3.2);
+            pushWorld(-fl.lx * k, 0);
+            let dh = other.heading - h.heading;
+            while (dh > Math.PI) dh -= Math.PI * 2;
+            while (dh < -Math.PI) dh += Math.PI * 2;
+            h.heading += dh * Math.min(1, dt * 1.6);
+            h.speed = Math.max(h.speed, -1.15);
+          } else if (verdict === "bump" && lon < 0.55 && lon > -0.35 &&
+              h.speed < -0.05) {
+            // pin hit the plate edge: stop dead, no lock — pull up
+            // and line up again (only at the plate, never far out)
+            h.speed = 0;
+            pushWorld(0, -0.06);
+            if (this.elapsed > this.coupleBumpCd) {
+              this.coupleBumpCd = this.elapsed + 3;
+              this.audio.thud(true);
+              this.showToast(
+                `Kingpin missed the slot on ${other.num} — pull up, centre the fifth wheel on the guide, back straight under.`,
+                true);
+            }
+          } else if (verdict === "lock" && h.speed > -1.25) { // locks while creeping in the funnel, not only dead-stopped
+            this.coupleAnim = { t: 0, trailer: other };
+            h.speed = 0;
+            this.audio.clank();
+          }
+        }
       }
       // trailer articulation (kingpin/axle constraint — real jackknife
       // and off-tracking on the 53' van)
@@ -14405,6 +15004,51 @@ export class Game {
         this.destBeacon.scale.set(pulse, 1, pulse);
       }
     }
+    // kingpin alignment guide while bobtailing up to hook
+    if (this.kingpinGuide) {
+      const kg = this.kingpinGuide;
+      const showKg = !!job && !h.coupled && !!jobTrailer &&
+        this.running && this.gameMode === "hostler" && !h.onFoot;
+      kg.visible = showKg;
+      if (showKg && jobTrailer) {
+        const t = jobTrailer;
+        kg.position.set(t.x, RAMP.yardY + 0.05, t.z);
+        kg.rotation.y = t.heading;
+        const fw = this.fifthWheelPos();
+        const dx = fw.x - t.x;
+        const dz = fw.z - t.z;
+        const lat = dx * Math.cos(t.heading) - dz * Math.sin(t.heading);
+        const col = Math.abs(lat) < 0.16 ? 0x2eff6a
+          : Math.abs(lat) < 0.34 ? 0xffb020 : 0xff5040;
+        const railLen = t.halfLen + 5.35 - t.kingpin;
+        const railMidZ = -t.kingpin + 0.35 - railLen / 2;
+        for (const [nm, rx, op] of [
+          ["railL", -0.34, 0.85], ["railR", 0.34, 0.85], ["centre", 0, 0.35],
+        ] as const) {
+          const bar = kg.getObjectByName(nm) as THREE.Mesh | undefined;
+          if (!bar) continue;
+          bar.position.set(rx, 0, railMidZ);
+          bar.scale.set(nm === "centre" ? 0.55 : 1, 1, railLen);
+          const m = bar.material as THREE.MeshBasicMaterial;
+          m.color.setHex(col);
+          m.opacity = op * (0.75 + Math.sin(this.elapsed * 4) * 0.25);
+        }
+        for (const [nm, sd] of [["funL", -1], ["funR", 1]] as const) {
+          const bar = kg.getObjectByName(nm) as THREE.Mesh | undefined;
+          if (!bar) continue;
+          const ax = sd * 0.95;
+          const az = -t.kingpin - 1.7;
+          const bx = sd * 0.34;
+          const bz = -t.kingpin + 0.3;
+          bar.position.set((ax + bx) / 2, 0, (az + bz) / 2);
+          bar.scale.set(1, 1, Math.hypot(bx - ax, bz - az));
+          bar.rotation.y = Math.atan2(bx - ax, bz - az);
+          (bar.material as THREE.MeshBasicMaterial).color.setHex(col);
+        }
+        const ring = kg.getObjectByName("pinRing");
+        if (ring) ring.position.set(0, 0.02, -t.kingpin);
+      }
+    }
     // target outline + rear guide lines while coupled to the job van
     if (this.spotGuide) {
       const show = !!job && h.coupled === jobTrailer && this.running &&
@@ -14465,6 +15109,8 @@ export class Game {
   }
   private updateAiHostler(dt: number) {
     if (!this.aiHostlerOn) return;
+    this.updateAiDispatch(dt);
+    if (this.aiDispatch) return; // busy hooking/towing a real job
     // AI David works the north apron loop in the semi so the yard
     // feels alive; a human hostler takes over (AI drops out).
     // He YIELDS (David): stops short for you and for road drivers,
@@ -14604,8 +15250,9 @@ export class Game {
   /** Building roll-up doors (David): shutter rolls UP when a
    *  trailer is spotted/open, DOWN when empty, full, or no trailer. */
   private shutterTarget(door: { def: { num: number; open: boolean } }) {
-    if (!door.def.open) return 0;
-    return (this.doorFill.get(door.def.num) ?? "filled") === "filled" ? 1 : 0;
+    // ALL doors open so the hostler can see inside (David) —
+    // except a trailer waiting to be pulled, which blocks its door
+    return (this.doorFill.get(door.def.num) ?? "filled") === "full" ? 0 : 1;
   }
   private applyShutter(door: (typeof this.warehouse.doors)[number], t: number) {
     door.shutterPanel.position.y = 1.675 + t * 2.95;
@@ -14652,6 +15299,324 @@ export class Game {
     }
     return 5; // N6, the always-empty spot
   }
+
+  // ---- hostler dispatch queue (David): dock chucks a finished
+  // trailer -> job queues with trailer/door/full-empty/weight/
+  // yard spot -> hostler accepts (or skips) -> completion clears
+  // it for everyone and queues a fresh empty for the door. Synced
+  // through worldState merge; AI David works it with no human.
+  private rollTrailerWeight(t: YardTrailer, buildingPull: boolean) {
+    // building pulls: majority EMPTY, sometimes FULL (David)
+    const full = buildingPull ? rnd() < 0.32 : rnd() < 0.45;
+    t.loadState = full ? "FULL" : "EMPTY";
+    t.weightLb = Math.round((t.pup
+      ? full ? rr(19000, 26000) : rr(8000, 11500)
+      : full ? rr(33000, 44500) : rr(11000, 15500)) / 100) * 100;
+    return full;
+  }
+  private enqueueDispatch(job: Omit<DispatchJob,
+    "id" | "status" | "acceptedBy" | "version" | "createdAt">): DispatchJob {
+    const existing = this.dispatchQueue.find((j) =>
+      j.status !== "done" && j.kind === job.kind &&
+      j.doorNum === job.doorNum && j.trailerId === job.trailerId &&
+      job.doorNum !== 0);
+    if (existing) return existing;
+    const made: DispatchJob = {
+      ...job,
+      id: `dq${Date.now().toString(36)}-${this.dispatchSeq++}`,
+      status: "queued", acceptedBy: "", version: 1,
+      createdAt: Date.now(),
+    };
+    this.dispatchQueue.push(made);
+    this.emitHud();
+    return made;
+  }
+  /** Dock player finished with a trailer: chuck it to dispatch. */
+  chuckTrailer(doorNum?: number, forcedFull = false) {
+    const num = doorNum ?? this.myDoor;
+    if (!num) {
+      this.showToast("No door assigned — nothing to chuck.", true);
+      return;
+    }
+    if ((this.doorFill.get(num) ?? "filled") === "empty") {
+      this.showToast(`Door ${num} has no trailer to chuck.`, true);
+      return;
+    }
+    const tid = this.doorTrailer.get(num);
+    const van = tid !== undefined ? this.yardTrailers[tid] : undefined;
+    const full = forcedFull || rnd() < 0.32;
+    const weightLb = van
+      ? (van.loadState = full ? "FULL" : "EMPTY",
+         van.weightLb = Math.round((van.pup
+           ? full ? rr(19000, 26000) : rr(8000, 11500)
+           : full ? rr(33000, 44500) : rr(11000, 15500)) / 100) * 100)
+      : Math.round((full ? rr(33000, 44500) : rr(11000, 15500)) / 100) * 100;
+    const spot = this.emptyYardSpot();
+    const job = this.enqueueDispatch({
+      kind: "pull", trailerId: tid ?? -1,
+      trailerNum: van?.num ?? `Door ${num} van`,
+      fromLabel: `Door ${num}`, toLabel: `Yard N${spot + 1}`,
+      doorNum: num, full, weightLb,
+    });
+    this.doorFill.set(num, "full");
+    this.refreshDoorFillVisual(num);
+    this.emitDoor(num,
+      `ready to pull — ${full ? "FULL" : "EMPTY"} ${weightLb.toLocaleString()} lb → Yard N${spot + 1}`);
+    this.events.onRadio?.(
+      `Dispatch: ${job.trailerNum} chucked at Door ${num} — ${full ? "FULL" : "EMPTY"}, ${weightLb.toLocaleString()} lb, pull to Yard N${spot + 1}`);
+    this.showToast(
+      `🚛 Chucked ${job.trailerNum} — dispatch queued: ${full ? "FULL" : "EMPTY"} ${weightLb.toLocaleString()} lb → Yard N${spot + 1}. Hostler's on it.`,
+      false);
+    this.ensureDoorJobs();
+    this.emitHud();
+  }
+  /** Hostler accepts a queued job: it becomes the current move,
+   *  beacon/objective switch to it. No duplicate accepts. */
+  acceptDispatch(id: string) {
+    const job = this.dispatchQueue.find((j) => j.id === id);
+    if (!job || job.status === "done") return;
+    const me = this.hostlerName();
+    if (job.status === "accepted" && job.acceptedBy !== me) {
+      this.showToast(
+        `${job.trailerNum} already accepted by ${job.acceptedBy} — pick another.`,
+        true);
+      return;
+    }
+    job.status = "accepted";
+    job.acceptedBy = me;
+    job.version += 1;
+    if (this.gameMode === "hostler" && job.trailerId >= 0) {
+      const van = this.yardTrailers[job.trailerId];
+      if (van) {
+        van.weightLb = job.weightLb;
+        van.loadState = job.full ? "FULL" : "EMPTY";
+        const def = DOORS.find((d) => d.num === job.doorNum);
+        const entry = {
+          trailer: job.trailerId, toLabel: job.toLabel,
+          x: job.kind === "spot" && def ? def.x
+            : SITE.northRowX[this.emptyYardSpot()] ?? 35,
+          z: job.kind === "spot"
+            ? HALL.south + 0.34 + van.halfLen : SITE.northRowZ,
+          heading: Math.PI, kind: job.kind, dispatchId: job.id,
+        };
+        const at = this.hostler.coupled
+          ? this.hostler.jobIdx + 1 : this.hostler.jobIdx;
+        const dup = this.hostlerJobs.findIndex(
+          (j) => j.dispatchId === job.id);
+        if (dup >= 0) this.hostlerJobs.splice(dup, 1);
+        this.hostlerJobs.splice(
+          Math.min(at, this.hostlerJobs.length), 0, entry);
+        if (!this.hostler.coupled) this.hostler.jobIdx = Math.min(
+          at, this.hostlerJobs.length - 1);
+      }
+    }
+    this.showToast(
+      `✅ Accepted: ${job.kind === "pull" ? "pull" : "spot"} ${job.trailerNum} ${job.fromLabel} → ${job.toLabel} (${job.full ? "FULL" : "EMPTY"} ${job.weightLb.toLocaleString()} lb)`,
+      false);
+    this.events.onRadio?.(
+      `${me} accepted ${job.trailerNum}: ${job.fromLabel} → ${job.toLabel}`);
+    this.emitHud();
+  }
+  /** Skip: job goes to the back of the queue for the next driver. */
+  skipDispatch(id: string) {
+    const idx = this.dispatchQueue.findIndex((j) => j.id === id);
+    const job = this.dispatchQueue[idx];
+    if (!job || job.status !== "queued") return;
+    job.version += 1;
+    this.dispatchQueue.splice(idx, 1);
+    this.dispatchQueue.push(job);
+    this.showToast(
+      `Skipped ${job.trailerNum} — back of the queue.`, false);
+    this.emitHud();
+  }
+  mergeDispatchQueue(incoming: DispatchJob[]) {
+    let changed = false;
+    for (const inc of incoming) {
+      if (!inc || typeof inc.id !== "string") continue;
+      const cur = this.dispatchQueue.find((j) => j.id === inc.id);
+      if (!cur) {
+        this.dispatchQueue.push({ ...inc });
+        changed = true;
+        continue;
+      }
+      if (cur.status === "done") continue; // terminal
+      if (inc.version > cur.version ||
+          inc.status === "done") {
+        Object.assign(cur, inc);
+        changed = true;
+      } else if (inc.status === "accepted" &&
+          cur.status === "accepted" &&
+          inc.acceptedBy && cur.acceptedBy &&
+          inc.acceptedBy < cur.acceptedBy) {
+        // simultaneous accepts: deterministic first-wins by name
+        cur.acceptedBy = inc.acceptedBy;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.dispatchQueue.sort((a, b) =>
+        (a.status === "done" ? 1 : 0) - (b.status === "done" ? 1 : 0) ||
+        a.createdAt - b.createdAt);
+      this.emitHud();
+    }
+  }
+  private completeDispatch(id: string | undefined) {
+    if (!id) return;
+    const job = this.dispatchQueue.find((j) => j.id === id);
+    if (!job || job.status === "done") return;
+    job.status = "done";
+    job.version += 1;
+    this.events.onRadio?.(
+      `Dispatch clear: ${job.trailerNum} ${job.fromLabel} → ${job.toLabel} done ✓`);
+    // a pulled door needs a fresh empty spotted
+    if (job.kind === "pull" && job.doorNum) {
+      const van = this.yardTrailers.find((t) =>
+        !t.coupled && t.spot.startsWith("Yard") &&
+        t.id !== job.trailerId);
+      this.enqueueDispatch({
+        kind: "spot", trailerId: van?.id ?? -1,
+        trailerNum: van?.num ?? "next empty",
+        fromLabel: van?.spot ?? "Yard",
+        toLabel: `Door ${job.doorNum}`, doorNum: job.doorNum,
+        full: false, weightLb: van?.weightLb ?? 12500,
+      });
+    }
+    this.emitHud();
+  }
+  /** AI David works the queue when no human hostler is on. */
+  private updateAiDispatch(dt: number) {
+    if (!this.aiHostlerOn || this.gameMode === "hostler") return;
+    if (!this.aiDispatch) {
+      const job = this.dispatchQueue.find((j) => j.status === "queued");
+      if (!job) return;
+      job.status = "accepted";
+      job.acceptedBy = "David (AI)";
+      job.version += 1;
+      const van0 = job.trailerId >= 0
+        ? this.yardTrailers[job.trailerId] : undefined;
+      const def0 = DOORS.find((d) => d.num === job.doorNum);
+      this.aiDispatch = {
+        id: job.id, t: 0,
+        dur: Math.max(24, 16 + job.weightLb / 2600),
+        sx: this.aiHostlerState.x, sz: this.aiHostlerState.z,
+        sh: this.aiHostlerState.heading,
+        dx: job.kind === "pull"
+          ? (SITE.northRowX[this.emptyYardSpot()] ?? 35)
+          : (def0?.x ?? van0?.x ?? 0),
+        dz: job.kind === "pull" ? SITE.northRowZ
+          : HALL.south + 0.34 + (van0?.halfLen ?? 8.1),
+      };
+      this.events.onRadio?.(
+        `David (AI hostler) accepted ${job.trailerNum}: ${job.fromLabel} → ${job.toLabel} (${job.full ? "FULL" : "EMPTY"} ${job.weightLb.toLocaleString()} lb)`);
+      this.emitHud();
+      return;
+    }
+    this.aiDispatch.t += dt;
+    // He actually does the job (David): drive to the trailer, back
+    // under the kingpin, tow it to the destination, pull away —
+    // no teleporting vans in single player.
+    {
+      const ad = this.aiDispatch;
+      const job0 = this.dispatchQueue.find((j) => j.id === ad.id);
+      const van = job0 && job0.trailerId >= 0
+        ? this.yardTrailers[job0.trailerId] : undefined;
+      const a = this.aiHostlerState;
+      if (van) {
+        const k = Math.min(1, ad.t / ad.dur);
+        const smooth = (x: number) => x * x * (3 - 2 * x);
+        const vh = van.heading;
+        const hookX = van.x - Math.sin(vh) * (van.kingpin + SEMI.fifthWheelZ);
+        const hookZ = van.z - Math.cos(vh) * (van.kingpin + SEMI.fifthWheelZ);
+        const apprX = hookX - Math.sin(vh) * 9;
+        const apprZ = hookZ - Math.cos(vh) * 9;
+        const destHookX = ad.dx -
+          Math.sin(Math.PI) * (van.kingpin + SEMI.fifthWheelZ);
+        const destHookZ = ad.dz -
+          Math.cos(Math.PI) * (van.kingpin + SEMI.fifthWheelZ);
+        let px = a.x, pz = a.z, ph = a.heading;
+        const lerpA = (x0: number, x1: number, u: number) => {
+          let d = x1 - x0;
+          while (d > Math.PI) d -= Math.PI * 2;
+          while (d < -Math.PI) d += Math.PI * 2;
+          return x0 + d * u;
+        };
+        if (k < 0.35) { // drive to in front of the nose
+          const u = smooth(k / 0.35);
+          px = ad.sx + (apprX - ad.sx) * u;
+          pz = ad.sz + (apprZ - ad.sz) * u;
+          ph = lerpA(ad.sh, vh, u);
+        } else if (k < 0.5) { // back under the kingpin
+          const u = smooth((k - 0.35) / 0.15);
+          px = apprX + (hookX - apprX) * u;
+          pz = apprZ + (hookZ - apprZ) * u;
+          ph = vh;
+        } else if (k < 0.9) { // tow to destination
+          const u = smooth((k - 0.5) / 0.4);
+          px = hookX + (destHookX - hookX) * u;
+          pz = hookZ + (destHookZ - hookZ) * u;
+          ph = lerpA(vh, Math.PI, u);
+          van.heading = ph;
+          van.x = px + Math.sin(ph) * (SEMI.fifthWheelZ + van.kingpin);
+          van.z = pz + Math.cos(ph) * (SEMI.fifthWheelZ + van.kingpin);
+          van.group.position.set(van.x, RAMP.yardY + 0.06, van.z);
+          van.group.rotation.y = van.heading;
+          van.group.visible = true;
+        } else { // drop + pull clear
+          const u = smooth((k - 0.9) / 0.1);
+          px = destHookX - Math.sin(Math.PI) * 8 * u;
+          pz = destHookZ - Math.cos(Math.PI) * 8 * u;
+          ph = Math.PI;
+        }
+        a.x = px; a.z = pz; a.heading = ph; a.speed = 2;
+        this.aiHostlerRig.group.position.set(a.x, RAMP.yardY, a.z);
+        this.aiHostlerRig.group.rotation.y = a.heading;
+      }
+    }
+    if (this.aiDispatch.t < this.aiDispatch.dur) return;
+    const job = this.dispatchQueue.find(
+      (j) => j.id === this.aiDispatch?.id);
+    this.aiDispatch = null;
+    if (!job) return;
+    const van = job.trailerId >= 0
+      ? this.yardTrailers[job.trailerId] : undefined;
+    if (job.kind === "pull") {
+      if (van) {
+        const s = this.emptyYardSpot();
+        van.x = SITE.northRowX[s] ?? 35;
+        van.z = SITE.northRowZ;
+        van.heading = Math.PI;
+        van.spot = `Yard N${s + 1}`;
+        van.group.position.set(van.x, RAMP.yardY, van.z);
+        van.group.rotation.y = van.heading;
+        van.group.visible = true;
+      }
+      if (job.doorNum) {
+        this.doorFill.set(job.doorNum, "empty");
+        this.doorTrailer.delete(job.doorNum);
+        this.refreshDoorFillVisual(job.doorNum);
+        this.emitDoor(job.doorNum, "waiting on hostler — no trailer");
+      }
+    } else if (job.doorNum) {
+      const def = DOORS.find((d) => d.num === job.doorNum);
+      if (van && def) {
+        van.x = def.x;
+        van.z = HALL.south + 0.34 + van.halfLen;
+        van.heading = Math.PI;
+        van.spot = `Door ${job.doorNum}`;
+        van.group.position.set(van.x, RAMP.yardY, van.z);
+        van.group.rotation.y = van.heading;
+        this.doorTrailer.set(job.doorNum, van.id);
+      }
+      this.doorFill.set(job.doorNum, "filled");
+      this.doorLoads.set(job.doorNum, 0);
+      this.refreshDoorFillVisual(job.doorNum);
+      this.emitDoor(job.doorNum, "spotted — ready to work");
+      this.showToast(
+        `Door ${job.doorNum} has a fresh empty ✓ — back to loading.`, false);
+    }
+    this.completeDispatch(job.id);
+  }
+
   /** Hostler client: make sure every empty/full crew door has a
    * job in the queue (fill it / pull it), ahead of dispatch work. */
   private ensureDoorJobs() {
@@ -14674,10 +15639,18 @@ export class Game {
         const tid = this.doorTrailer.get(num);
         if (tid === undefined) continue;
         const s = this.emptyYardSpot();
+        const van = this.yardTrailers[tid];
+        const dq = this.enqueueDispatch({
+          kind: "pull", trailerId: tid,
+          trailerNum: van?.num ?? `Door ${num} van`,
+          fromLabel: `Door ${num}`, toLabel: `Yard N${s + 1}`,
+          doorNum: num, full: van?.loadState === "FULL",
+          weightLb: van?.weightLb ?? 24000,
+        });
         this.hostlerJobs.splice(insertAt, 0, {
           trailer: tid, toLabel: `Yard N${s + 1}`,
           x: SITE.northRowX[s] ?? 35, z: SITE.northRowZ,
-          heading: Math.PI, kind: "pull",
+          heading: Math.PI, kind: "pull", dispatchId: dq.id,
         });
         committed.add(tid);
       } else {
@@ -14685,9 +15658,15 @@ export class Game {
           !committed.has(t.id) && !t.coupled &&
           t.spot.startsWith("Yard"));
         if (!van) continue; // road semi will drop one back
+        const dq = this.enqueueDispatch({
+          kind: "spot", trailerId: van.id, trailerNum: van.num,
+          fromLabel: van.spot, toLabel: `Door ${num}`, doorNum: num,
+          full: false, weightLb: van.weightLb,
+        });
         this.hostlerJobs.splice(insertAt, 0, {
           trailer: van.id, toLabel: `Door ${num}`,
-          x: def.x, z: HALL.south + 0.34 + van.halfLen, heading: Math.PI, kind: "spot",
+          x: def.x, z: HALL.south + 0.34 + van.halfLen, heading: Math.PI,
+          kind: "spot", dispatchId: dq.id,
         });
         committed.add(van.id);
       }
@@ -14703,15 +15682,10 @@ export class Game {
     const n = (this.doorLoads.get(dest) ?? 0) + 1;
     this.doorLoads.set(dest, n);
     if (n >= 4) {
-      this.doorFill.set(dest, "full");
-      this.refreshDoorFillVisual(dest);
       this.showToast(
-        `Door ${dest} is FULL — hostler pulls that van and spots a fresh one. Stage freight in the drop-off box`,
+        `Door ${dest} is FULL — chucked to dispatch. Stage freight in the drop-off box`,
         false);
-      this.events.onRadio?.(
-        `Door ${dest} full — hostler, pull it and spot a fresh van`);
-      this.emitDoor(dest, "full — hostler pull it");
-      this.ensureDoorJobs();
+      this.chuckTrailer(dest, true);
     }
   }
   private trafficOwner(): boolean {
@@ -14830,8 +15804,13 @@ export class Game {
           });
         }
       }
+      const priOf = (p: string) =>
+        ["hook", "drop", "backIn", "backUnder", "pullOut", "pullUp", "align"].includes(p) ? 2 : 1;
       for (const other of this.traffic) {
-        if (other !== tr && other.active) {
+        if (other !== tr && other.active &&
+            priOf(other.phase) >= priOf(tr.phase)) {
+          // equal/higher priority: he finishes, I yield. Lower
+          // priority than me: he yields, I keep rolling.
           obstacles.push({ x: other.x, z: other.z });
         }
       }
@@ -14877,8 +15856,11 @@ export class Game {
             }
           }
         } else {
+          // stop well short and wait for him to clear, don't
+          // nose into him (David: AI drivers hitting each other)
           cap = Math.min(cap,
-            ahead < 4 ? 0 : ahead < 8 ? 0.9 : 2.2);
+            ahead < 8 ? 0 : ahead < 11 ? 0.9 : 2.2);
+          if (ahead < 8) yielding = true;
         }
       }
       // player anywhere close (side/behind): just stop and wait
@@ -15352,6 +16334,23 @@ export class Game {
               : "",
           }
         : null,
+      dest: (() => {
+        if (!c || !c.scanned || this.gameMode !== "dock") return null;
+        const tgt = this.objectiveInfo().target;
+        if (!tgt) return null;
+        const dx = tgt.x - this.pos.x;
+        const dz = tgt.z - this.pos.z;
+        const distM = Math.hypot(dx, dz);
+        const worldAng = Math.atan2(-dx, -dz);
+        let rel = worldAng - this.heading;
+        while (rel > Math.PI) rel -= Math.PI * 2;
+        while (rel < -Math.PI) rel += Math.PI * 2;
+        return {
+          label: c.dest === 99 ? "WILL CALL" : `DOOR ${c.dest}`,
+          distM: Math.round(distM),
+          bearingDeg: Math.round(THREE.MathUtils.radToDeg(rel)),
+        };
+      })(),
       objective: this.countdown > 0
         ? `Crew at the wall — shift starts in ${Math.ceil(this.countdown)}… get on ${this.gameMode === "hostler" ? "in the semi" : "your lift"} [${this.binds.mount.toUpperCase()}]`
         : this.gameMode === "hostler"
@@ -15500,6 +16499,9 @@ export class Game {
       doors: this.doorBoard(),
       myDoor: this.myDoor,
       yard: this.yardBoard(),
+      dispatch: this.dispatchQueue
+        .filter((j) => j.status !== "done").slice(0, 10)
+        .map((j) => ({ ...j })),
       osha: this.osha,
       perf: {
         fps: Math.round(this.fpsEma),

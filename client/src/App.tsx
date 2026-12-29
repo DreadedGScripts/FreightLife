@@ -26,6 +26,31 @@ const AIRCRAFT_BUTTONS: Array<{
   { id: "plane", label: "✈ TINY PLANE", bg: "bg-[#6d28d9]",
     blurb: "tiny trainer, throttle is speed" },
 ];
+/** Garage stage (David): every ride, one fancy customize screen —
+ *  vehicle big and centred on stage, controls in a side panel. */
+const GARAGE_VEHICLES: Array<{
+  id: CustomVehicle; label: string; blurb: string;
+}> = [
+  { id: "lift", label: "🏭 Forklift", blurb: "your dock ride" },
+  { id: "quad", label: "🛸 Drone", blurb: "survey quad" },
+  { id: "heli", label: "🚁 Little Bird", blurb: "agile scout" },
+  { id: "bubble", label: "🫧 DG Bubble", blurb: "glass-nose floater" },
+  { id: "huey", label: "🚁 UH-1Y", blurb: "heavy Venom" },
+  { id: "plane", label: "✈ Tiny Plane", blurb: "tiny trainer" },
+];
+/** One-tap looks: paint combo + accessory set, applied live. */
+const GARAGE_LOOKS: Array<{
+  name: string; body: number; accent: number; allAccessories?: boolean;
+}> = [
+  { name: "🏭 Stock Dock", body: 0xe85d04, accent: 0xff6200 },
+  { name: "🟣 Royal Freight", body: 0x4d148c, accent: 0xff6200 },
+  { name: "🌑 Midnight", body: 0x171a20, accent: 0xb8bec8 },
+  { name: "🦺 Hi-Vis Hero", body: 0xf5c518, accent: 0x171a20 },
+  { name: "🌸 Bubblegum", body: 0xec4899, accent: 0xf2f0ea },
+  { name: "🪖 Olive Ops", body: 0x4c5548, accent: 0xf5c518 },
+  { name: "🌊 Lagoon", body: 0x0e7490, accent: 0xf2f0ea },
+  { name: "🔥 Full Send", body: 0xc0272d, accent: 0xf5c518, allAccessories: true },
+];
 const isHeliAircraft = (a: AircraftKind) =>
   a === "heli" || a === "bubble" || a === "huey";
 
@@ -38,8 +63,9 @@ const GRAPHICS_OPTIONS: Array<{
   { id: "medium", label: "Medium", blurb: "bloom, 900p" },
   { id: "low", label: "Low", blurb: "weak GPUs" },
 ];
-// Brendon has one voice (David picked the original/casual
-// recording) — no style picker anywhere in the menu.
+// Brendon has one voice: sample #1, the one David chose in chat
+// ("perfect for him") — test clip is that exact recording, every
+// bark plays at rate 1 through a gentle chain, no style picker.
 const isGraphicsMode = (v: unknown): v is GraphicsMode =>
   v === "auto" || v === "ultra" || v === "high" ||
   v === "medium" || v === "low";
@@ -780,7 +806,7 @@ export function App() {
   }, [boot]);
   const [name, setName] = useState("");
   const [menuTab, setMenuTab] = useState<
-    "play" | "garage" | "coop" | "log" | "settings">("play");
+    "play" | "garage" | "coop" | "log" | "settings" | "extras">("play");
   // garage customization (David): lift + every aircraft, saved
   const [customization, setCustomization] = useState<Customization>(() => {
     try {
@@ -798,6 +824,9 @@ export function App() {
   customizationRef.current = customization;
   const [garageVehicle, setGarageVehicle] =
     useState<CustomVehicle>("lift");
+  const [garageCat, setGarageCat] =
+    useState<"paint" | "accessories" | "looks">("paint");
+  const [garageSpinOn, setGarageSpinOn] = useState(true);
   const changeCustom = (
     vehicle: CustomVehicle,
     patch: Partial<Customization[CustomVehicle]>,
@@ -1332,6 +1361,9 @@ export function App() {
   };
   const playVoice = (clipId: string, who: string, force = false) => {
     if (!force && (mutedRef.current || !voiceOnRef.current)) return;
+    // Jon never cuts Brendon off mid-line (David: voice cuts out)
+    const cur = barkAudioRef.current;
+    if (!force && who !== "Brendon" && cur && !cur.paused && !cur.ended) return;
     const clip = BARK_CLIPS[clipId] ?? BARK_CLIPS["voiceTest-0"];
     if (!clip) {
       setVoiceStatus("Voice clip missing from the build — banner still shows.");
@@ -1870,6 +1902,14 @@ export function App() {
     if (hostlerRow && hostlerRow.playerId !== myPlayerId) {
       game.applyWorldState(hostlerRow.worldState,
         { npcs: false, yard: true, traffic: true });
+    }
+    // dispatch queue: merge from EVERY player's row so a dock
+    // chuck, hostler accept and completion all converge
+    for (const p of activePlayers) {
+      if (p.playerId !== myPlayerId && p.worldState) {
+        game.applyWorldState(p.worldState,
+          { npcs: false, yard: false, traffic: false });
+      }
     }
     // shared boombox: apply station changes from teammates
     for (const e of data.events) {
@@ -2771,6 +2811,35 @@ export function App() {
           </div>
         )}
 
+        {/* destination banner (David): after dimensioning, where
+            this skid goes is the biggest thing on screen — door,
+            distance and a live arrow to it. Top-centre, clear of
+            the centre view and the marker. */}
+        {phase === "playing" && hud?.dest && (
+          <div className="pointer-events-none mt-1.5 flex justify-center px-2">
+            <div className="plate-sm flex items-center gap-2.5 bg-[#ff6200]/92 px-3.5 py-1.5 shadow-[0_6px_24px_rgba(255,98,0,0.45)] backdrop-blur-sm">
+              <span
+                aria-hidden="true"
+                className="inline-block text-2xl leading-none text-white transition-transform duration-150"
+                style={{ transform: `rotate(${hud.dest.bearingDeg}deg)` }}
+              >
+                ⬆
+              </span>
+              <span className="font-cond text-[clamp(1.35rem,4.5vw,2rem)] leading-none font-extrabold tracking-wide text-white">
+                {hud.dest.label}
+              </span>
+              <span className="font-cond tnum text-lg leading-none font-bold text-white/90">
+                {hud.dest.distM}m
+              </span>
+              {hud.carrying?.deck && (
+                <span className="bg-[#4d148c] px-1.5 py-0.5 text-[11px] font-extrabold text-white">
+                  DECK
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* aircraft banner: altitude, HOTAS status, recall */}
         {phase === "playing" && hud?.drone.active && (
           <div className="pointer-events-auto mx-2 mt-1.5 flex flex-wrap items-center gap-1.5 sm:mx-3">
@@ -2940,6 +3009,16 @@ export function App() {
                 {AIRCRAFT_INFO[hotas.aircraft].name.toUpperCase()} [N]
               </button>
             )}
+            {hud && hud.gameMode === "dock" && hud.myDoor > 0 && !hud.rcMode && (
+              <button
+                type="button"
+                aria-label={`Chuck trailer at door ${hud.myDoor} and call the hostler`}
+                onClick={() => gameRef.current?.chuckTrailer()}
+                className="plate-sm bg-sky-600 px-2 py-1 font-cond text-[11px] font-bold tracking-[0.12em] text-white backdrop-blur-sm"
+              >
+                🚛 CHUCK TRAILER — CALL HOSTLER
+              </button>
+            )}
             {/* urgent door alerts stay visible even with panels closed */}
             {!hud?.rcMode && hud?.doors.filter((d) => d.status.includes("waiting") || d.status.includes("ready to pull")).map((d) => (
               <span
@@ -2999,6 +3078,60 @@ export function App() {
                         </span>
                       ))}
                     </div>
+                  </div>
+                  <div className="mt-2 w-full">
+                    <div className="font-cond text-[11px] font-bold tracking-[0.18em] text-sky-300">
+                      🚛 DISPATCH QUEUE — HOSTLER ACCEPTS / SKIPS
+                    </div>
+                    {hud.dispatch.length === 0 ? (
+                      <div className="mt-1 text-[11px] font-bold text-white/60">
+                        Queue clear — chuck a finished trailer to call the hostler.
+                      </div>
+                    ) : (
+                      <div className="mt-1 flex flex-col gap-1">
+                        {hud.dispatch.map((j) => (
+                          <div
+                            key={j.id}
+                            className={`flex flex-wrap items-center gap-1.5 px-2 py-1 text-[11px] font-bold ${
+                              j.status === "accepted"
+                                ? "bg-[#ff6200] text-white"
+                                : "bg-white/10 text-white/90"}`}
+                          >
+                            <span>
+                              {j.kind === "pull" ? "⬆ PULL" : "⬇ SPOT"}{" "}
+                              {j.trailerNum} · {j.fromLabel} → {j.toLabel} ·{" "}
+                              {j.full ? "FULL" : "EMPTY"}{" "}
+                              {j.weightLb.toLocaleString()} lb
+                              {j.status === "accepted"
+                                ? ` · ✓ ${j.acceptedBy}` : ""}
+                            </span>
+                            {hud.gameMode === "hostler" &&
+                              j.status === "queued" && (
+                              <>
+                                <button
+                                  type="button"
+                                  aria-label={`Accept dispatch ${j.trailerNum} ${j.fromLabel} to ${j.toLabel}`}
+                                  onClick={() =>
+                                    gameRef.current?.acceptDispatch(j.id)}
+                                  className="bg-emerald-500 px-2 py-0.5 font-extrabold text-black"
+                                >
+                                  ✓ ACCEPT
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Skip dispatch ${j.trailerNum}`}
+                                  onClick={() =>
+                                    gameRef.current?.skipDispatch(j.id)}
+                                  className="bg-white/20 px-2 py-0.5 font-extrabold text-white"
+                                >
+                                  SKIP ▸
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -3123,8 +3256,8 @@ export function App() {
 
       {/* ---------- load / scanner readout ---------- */}
       {phase === "playing" && hud?.carrying && (
-        <div className="absolute top-[34%] right-2 z-20 sm:right-3">
-          <div className={`plate-sm w-44 px-3 py-2 backdrop-blur-sm ${hud.carrying.overweight && hud.carrying.scanned ? "bg-red-950/85" : "bg-black/75"}`}>
+        <div className="absolute bottom-40 left-2 z-20 sm:left-3">
+          <div className={`plate-sm w-40 px-2.5 py-1.5 backdrop-blur-sm ${hud.carrying.overweight && hud.carrying.scanned ? "bg-red-950/85" : "bg-black/70"}`}>
             <div className="font-cond text-[11px] font-semibold tracking-[0.18em] text-orange-400">
               {hud.carrying.scanned ? "DWS SCAN ✓" : "NOT SCANNED"}
             </div>
@@ -3262,24 +3395,24 @@ export function App() {
       {/* camera / seatbelt / get off / reset camera: right-side
           rail (David) — out of the middle, thumb-reachable */}
       {phase === "playing" && hud && (
-        <div className="absolute top-[34%] right-2 z-20 flex w-[7.6rem] flex-col gap-1.5 sm:right-3">
+        <div className="absolute top-[30%] right-1.5 z-20 flex w-14 flex-col gap-1 sm:right-2">
           <button
             type="button"
             aria-label={`Camera: ${hud.camera}. Tap to change camera`}
             onClick={() => gameRef.current?.toggleCamera()}
-            className="plate-sm bg-black/70 px-2 py-2 text-[11px] leading-tight font-bold text-white backdrop-blur-sm"
+            className="plate-sm bg-black/60 px-1 py-1.5 text-[10px] leading-tight font-bold text-white backdrop-blur-sm"
           >
-            🎥 CAMERA [C]
-            <span className="block text-[10px] font-semibold text-amber-300">{hud.camera}</span>
+            🎥 CAM
+            <span className="block text-[8.5px] leading-tight font-semibold break-words text-amber-300">{hud.camera}</span>
           </button>
           {hud.mode === "drive" && hud.gameMode === "dock" && (
             <button
               type="button"
               aria-label={hud.seatbelt ? "Seatbelt on. Tap to unbuckle" : "Seatbelt off. Tap to buckle"}
               onClick={() => gameRef.current?.toggleSeatbelt()}
-              className={`plate-sm px-2 py-2 text-[11px] font-bold backdrop-blur-sm ${hud.seatbelt ? "bg-emerald-900/80 text-emerald-100" : "bg-red-800/90 text-red-50"}`}
+              className={`plate-sm px-1 py-1.5 text-[10px] leading-tight font-bold backdrop-blur-sm ${hud.seatbelt ? "bg-emerald-900/80 text-emerald-100" : "bg-red-800/90 text-red-50"}`}
             >
-              {hud.seatbelt ? "✓ SEATBELT [B]" : "✗ SEATBELT [B]"}
+              {hud.seatbelt ? "✓ BELT" : "✗ BELT"}
             </button>
           )}
           <button
@@ -3288,19 +3421,19 @@ export function App() {
               ? (hud.gameMode === "hostler" ? "Get out of the semi" : "Get off the lift")
               : (hud.gameMode === "hostler" ? "Get back in the semi" : "Get back on the lift")}
             onClick={() => gameRef.current?.toggleMount()}
-            className="plate-sm bg-[#4d148c]/85 px-2 py-2 text-[11px] font-bold text-white backdrop-blur-sm"
+            className="plate-sm bg-[#4d148c]/85 px-1 py-1.5 text-[10px] leading-tight font-bold text-white backdrop-blur-sm"
           >
             {hud.mode === "drive"
-              ? `🚶 GET OFF [${binds.mount.toUpperCase()}]`
-              : `🚜 GET ON [${binds.mount.toUpperCase()}]`}
+              ? `🚶 OFF [${binds.mount.toUpperCase()}]`
+              : `🚜 ON [${binds.mount.toUpperCase()}]`}
           </button>
           <button
             type="button"
             aria-label="Reset camera view"
             onClick={() => gameRef.current?.resetCamera()}
-            className="plate-sm bg-black/70 px-2 py-2 text-[11px] font-bold text-white backdrop-blur-sm"
+            className="plate-sm bg-black/60 px-1 py-1.5 text-[10px] leading-tight font-bold text-white backdrop-blur-sm"
           >
-            ⟲ RESET CAM [V]
+            ⟲ CAM [V]
           </button>
         </div>
       )}
@@ -3630,10 +3763,10 @@ export function App() {
           docked left on wide screens so the character preview beside
           the lift stays visible; content scrolls inside the panel,
           never the page, at any resolution. ---------- */}
-      {phase === "menu" && boot === "done" && (
+      {phase === "menu" && boot === "done" && menuTab !== "garage" && (
         <div className="pt-safe pb-safe absolute inset-0 z-30">
           <div className="flex h-full items-end justify-center p-2 sm:items-center sm:p-4 lg:justify-start lg:p-6">
-            <div className={`plate fl-door-glow rise-in flex w-full max-w-[36rem] flex-col bg-[#14161c]/97 shadow-[0_18px_50px_rgba(0,0,0,0.65)] lg:w-[min(72rem,68vw)] lg:max-w-none xl:w-[min(74rem,64vw)] ${menuTab === "garage" ? "max-h-[64dvh] sm:max-h-full" : "max-h-full"}`}>
+            <div className={`plate fl-door-glow rise-in flex w-full max-w-[36rem] flex-col bg-[#14161c]/97 shadow-[0_18px_50px_rgba(0,0,0,0.65)] lg:w-[min(56rem,52vw)] lg:max-w-none xl:w-[min(58rem,50vw)] max-h-full`}>
               <div className="hazard h-2 shrink-0" />
               <div className="shrink-0 px-4 pt-3 sm:px-5">
                 <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
@@ -3709,33 +3842,24 @@ export function App() {
                   aria-label="Menu sections"
                 >
                   {([
-                    ["play", "PLAY"],
-                    ["garage", "GARAGE"],
+                    ["play", "▶ PLAY"],
                     ["coop", roomCode
-                      ? `${coopUiMode === "rc" ? "🛸 RC" : "CO-OP"} · ${roomCode}`
-                      : "CO-OP"],
-                    ["log", "LOG"],
-                    ["settings", "SETTINGS"],
+                      ? `👥 CO-OP · ${roomCode}`
+                      : "👥 CO-OP"],
+                    ["settings", "⚙ SETTINGS"],
+                    ["extras", "✦ EXTRAS"],
                   ] as const).map(([id, label]) => (
                     <button
                       key={id}
                       type="button"
                       role="tab"
-                      aria-selected={menuTab === id}
+                      aria-selected={menuTab === id || (id === "extras" && (menuTab as string) !== "play" && (menuTab as string) !== "coop" && (menuTab as string) !== "settings")}
                       aria-label={`Menu: ${label}`}
                       onClick={() => {
                         setMenuTab(id);
-                        if (id === "log") {
-                          sendPresence(activityRef.current);
-                          window.setTimeout(() => {
-                            void queryClient.invalidateQueries(
-                              { queryKey: ["playerLog"] });
-                          }, 350);
-                        }
                       }}
-                      style={{ flexGrow: id === "settings" ? 1.45 : id === "garage" ? 1.15 : id === "log" ? 0.65 : id === "play" ? 0.8 : 1 }}
-                      className={`font-cond flex min-h-10 min-w-0 flex-1 items-center justify-center px-1 py-2 text-center text-[clamp(0.68rem,3vw,0.98rem)] leading-tight font-extrabold tracking-wide break-words ${
-                        menuTab === id
+                      className={`font-cond plate-sm flex min-h-12 min-w-0 flex-1 items-center justify-center px-1 py-2.5 text-center text-[clamp(0.85rem,3.6vw,1.15rem)] leading-tight font-extrabold tracking-wide break-words ${
+                        menuTab === id || (id === "extras" && (menuTab as string) !== "play" && (menuTab as string) !== "coop" && (menuTab as string) !== "settings")
                           ? "bg-[#ff6200] text-white"
                           : "bg-white/8 text-white/75"
                       }`}
@@ -3863,7 +3987,7 @@ export function App() {
                       className="plate-sm mt-2 w-full bg-[#ff6200] px-5 py-3.5"
                     >
                       <span className="font-cond block text-[clamp(1.2rem,5.6vw,1.7rem)] leading-tight font-extrabold tracking-wide break-words text-white lg:text-[1.5rem] xl:text-[1.65rem]">
-                        START SHIFT AS {characterLabel.toUpperCase()} ▸
+                        🏗 FORKLIFT — DOCK WORKER ▸
                       </span>
                     </button>
                     </div>
@@ -3875,51 +3999,9 @@ export function App() {
                       className="plate-sm mt-2 w-full bg-[#4d148c] px-5 py-3"
                     >
                       <span className="font-cond block text-[clamp(1rem,4.6vw,1.35rem)] leading-tight font-extrabold tracking-wide break-words text-white lg:text-[1.15rem] xl:text-[1.3rem]">
-                        SOLO HOSTLER — DAY-CAB SEMI
+                        🚛 HOSTLER — DAY-CAB SEMI ▸
                       </span>
                     </button>
-                    <div className="mt-2 font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
-                      🛸 FLYING FUN
-                    </div>
-                    <div className="mt-1.5 grid grid-cols-2 gap-1.5">
-                      {AIRCRAFT_BUTTONS.map(({ id, label, bg, blurb }) => (
-                        <button
-                          key={id}
-                          type="button"
-                          aria-label={`Start flying fun mode in the ${AIRCRAFT_INFO[id].name} — ${blurb}`}
-                          onClick={() => {
-                            changeHotas({ aircraft: id });
-                            startRc();
-                          }}
-                          className={`plate-sm ${bg} min-w-0 px-3 py-2.5 text-left ${id === "plane" ? "col-span-2" : ""}`}
-                        >
-                          <span className="font-cond block text-[clamp(0.95rem,4.2vw,1.15rem)] leading-tight font-extrabold tracking-wide break-words text-white lg:text-[1.05rem]">
-                            {label}
-                          </span>
-                          <span className="block text-[11px] font-semibold text-white/85">
-                            {blurb}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                    <button
-                      type="button"
-                      aria-label="Co-op RC flying: create or join a room with a code"
-                      onClick={() => {
-                        setCoopMode("rc");
-                        setMenuTab("coop");
-                      }}
-                      className="plate-sm mt-1.5 w-full min-w-0 bg-[#155e75] px-2.5 py-2.5"
-                    >
-                      <span className="font-cond block text-[clamp(0.95rem,4.2vw,1.15rem)] leading-tight font-extrabold tracking-wide break-words text-white lg:text-[1.08rem]">
-                        👥 CO-OP RC FLYING — CREATE OR JOIN
-                      </span>
-                    </button>
-                    <p className="mt-1.5 text-[12px] leading-snug text-[var(--dim)]">
-                      Whole building and yard open. K autorotation ·
-                      C cockpit · M swap aircraft.
-                    </p>
-                    <HotasChip onOpen={() => setMenuTab("settings")} />
                     <p className="mt-2 text-[12px] leading-snug text-[var(--dim)]">
                       Break inbound, dimension every skid, load your
                       door before cutoff. Team game?{" "}
@@ -3953,129 +4035,17 @@ export function App() {
                 )}
 
 
-                {menuTab === "garage" && (
-                  <div>
-                    <div className="font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
-                      🔧 GARAGE — PIMP YOUR RIDE
-                    </div>
-                    <p className="mt-1 text-[12px] leading-snug text-[var(--dim)]">
-                      Pick a vehicle — paint and accessories save
-                      automatically.
-                    </p>
-                    <div className="mt-2 grid grid-cols-3 gap-1.5"
-                      role="group" aria-label="Garage vehicle">
-                      {([
-                        ["lift", "🏭 Forklift"],
-                        ["quad", "🛸 Drone"],
-                        ["heli", "🚁 Little Bird"],
-                        ["bubble", "🫧 DG Bubble"],
-                        ["huey", "🚁 UH-1Y"],
-                        ["plane", "✈ Tiny Plane"],
-                      ] as Array<[CustomVehicle, string]>).map(([id, label]) => (
-                        <button
-                          key={id}
-                          type="button"
-                          aria-pressed={garageVehicle === id}
-                          aria-label={`Customize the ${label.replace(/^\S+\s/, "")}`}
-                          onClick={() => setGarageVehicle(id)}
-                          className={`plate-sm min-w-0 px-2 py-2 text-[12px] leading-tight font-extrabold break-words ${
-                            garageVehicle === id
-                              ? "bg-[#ff6200] text-white"
-                              : "bg-white/10 text-white/75"
-                          }`}
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                    {(["body", "accent"] as const).map((slot) => (
-                      <div key={slot} className="mt-3">
-                        <div className="text-[11px] font-bold tracking-[0.14em] text-white/80">
-                          {slot === "body" ? "BODY PAINT" : "ACCENT / TRIM"}
-                          {" — "}
-                          {CUSTOM_COLORS.find(
-                            (c) => c.hex ===
-                              customization[garageVehicle][slot],
-                          )?.name ?? "Custom"}
-                        </div>
-                        <div className="mt-1.5 flex flex-wrap gap-1.5">
-                          {CUSTOM_COLORS.map((c) => (
-                            <button
-                              key={c.name}
-                              type="button"
-                              aria-label={`${slot === "body" ? "Body" : "Accent"} colour: ${c.name}`}
-                              aria-pressed={
-                                customization[garageVehicle][slot] === c.hex}
-                              onClick={() => changeCustom(
-                                garageVehicle, { [slot]: c.hex })}
-                              className={`h-8 w-8 rounded-full border-2 ${
-                                customization[garageVehicle][slot] === c.hex
-                                  ? "border-white" : "border-white/25"
-                              }`}
-                              style={{ background: c.css }}
-                            />
-                          ))}
-                        </div>
-                      </div>
-                    ))}
-                    <div className="mt-3">
-                      <div className="text-[11px] font-bold tracking-[0.14em] text-white/80">
-                        ACCESSORIES
-                      </div>
-                      <div className="mt-1.5 grid grid-cols-2 gap-1.5">
-                        {(ACCESSORY_SETS[garageVehicle] ?? []).map(({ id, label }) => {
-                          const on = customization[garageVehicle]
-                            .accessories.includes(id);
-                          return (
-                            <button
-                              key={id}
-                              type="button"
-                              aria-pressed={on}
-                              aria-label={`${label}: ${on ? "fitted" : "not fitted"}`}
-                              onClick={() => changeCustom(garageVehicle, {
-                                accessories: on
-                                  ? customization[garageVehicle]
-                                      .accessories.filter((a) => a !== id)
-                                  : [...customization[garageVehicle]
-                                      .accessories, id],
-                              })}
-                              className={`plate-sm min-w-0 px-2.5 py-2 text-left text-[12px] leading-tight font-extrabold break-words ${
-                                on
-                                  ? "bg-[#4d148c] text-white"
-                                  : "bg-white/10 text-white/75"
-                              }`}
-                            >
-                              {label}{on ? " ✓" : ""}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      aria-label="Reset this vehicle to stock"
-                      onClick={() => changeCustom(garageVehicle, {
-                        ...structuredClone(
-                          DEFAULT_CUSTOMIZATION[garageVehicle]),
-                      })}
-                      className="plate-sm mt-3 bg-white/10 px-3 py-2 text-[12px] font-extrabold text-white/80"
-                    >
-                      ↺ BACK TO STOCK
-                    </button>
-                  </div>
-                )}
-
                 {menuTab === "coop" && (
                   <div>
                     <div className="font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
                       {coopUiMode === "rc"
-                        ? "CO-OP RC FLYING 🛸"
-                        : "CO-OP TEAM SHIFT"}
+                        ? "CO-OP — RC FLYING 🛸"
+                        : "CO-OP — FORKLIFT JOB"}
                     </div>
                     {!roomCode && (
                       <div className="mt-2 grid grid-cols-2 gap-1.5" role="group" aria-label="Co-op game type">
                         {([
-                          ["shift", "🏭 TEAM SHIFT"],
+                          ["shift", "🏗 FORKLIFT JOB"],
                           ["rc", "🛸 RC FLYING"],
                         ] as const).map(([id, label]) => (
                           <button
@@ -4307,6 +4277,96 @@ export function App() {
                         {roomError}
                       </p>
                     )}
+                  </div>
+                )}
+
+                {menuTab === "extras" && (
+                  <div className="lg:grid lg:grid-cols-2 lg:items-start lg:gap-x-6">
+                    <div className="min-w-0">
+                      <div className="font-cond text-sm font-extrabold tracking-[0.2em] text-amber-300">
+                        🛸 RC FLYING
+                      </div>
+                    <div className="mt-2 font-cond text-xs font-bold tracking-[0.2em] text-amber-300">
+                      PICK YOUR AIRCRAFT
+                    </div>
+                    <div className="mt-1.5 grid grid-cols-2 gap-1.5">
+                      {AIRCRAFT_BUTTONS.map(({ id, label, bg, blurb }) => (
+                        <button
+                          key={id}
+                          type="button"
+                          aria-label={`Start flying fun mode in the ${AIRCRAFT_INFO[id].name} — ${blurb}`}
+                          onClick={() => {
+                            changeHotas({ aircraft: id });
+                            startRc();
+                          }}
+                          className={`plate-sm ${bg} min-w-0 px-3 py-2.5 text-left ${id === "plane" ? "col-span-2" : ""}`}
+                        >
+                          <span className="font-cond block text-[clamp(0.95rem,4.2vw,1.15rem)] leading-tight font-extrabold tracking-wide break-words text-white lg:text-[1.05rem]">
+                            {label}
+                          </span>
+                          <span className="block text-[11px] font-semibold text-white/85">
+                            {blurb}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      aria-label="Co-op RC flying: create or join a room with a code"
+                      onClick={() => {
+                        setCoopMode("rc");
+                        setMenuTab("coop");
+                      }}
+                      className="plate-sm mt-1.5 w-full min-w-0 bg-[#155e75] px-2.5 py-2.5"
+                    >
+                      <span className="font-cond block text-[clamp(0.95rem,4.2vw,1.15rem)] leading-tight font-extrabold tracking-wide break-words text-white lg:text-[1.08rem]">
+                        👥 CO-OP RC FLYING — CREATE OR JOIN
+                      </span>
+                    </button>
+                    <p className="mt-1.5 text-[12px] leading-snug text-[var(--dim)]">
+                      Whole building and yard open. K autorotation ·
+                      C cockpit · M swap aircraft.
+                    </p>
+                    <HotasChip onOpen={() => setMenuTab("settings")} />
+                    </div>
+                    <div className="mt-4 min-w-0 lg:mt-0">
+                      <div className="font-cond text-sm font-extrabold tracking-[0.2em] text-amber-300">
+                        MORE
+                      </div>
+                      <button
+                        type="button"
+                        aria-label="Open the garage to customize your lift and aircraft"
+                        onClick={() => setMenuTab("garage")}
+                        className="plate-sm mt-1.5 w-full bg-[#4d148c] px-4 py-3.5 text-left"
+                      >
+                        <span className="font-cond block text-lg leading-tight font-extrabold tracking-wide text-white">
+                          🎨 GARAGE — CUSTOMIZE
+                        </span>
+                        <span className="block text-[12px] font-semibold text-white/85">
+                          Paint, accessories and looks for your lift and every aircraft.
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Open the crew log"
+                        onClick={() => {
+                          setMenuTab("log");
+                          sendPresence(activityRef.current);
+                          window.setTimeout(() => {
+                            void queryClient.invalidateQueries(
+                              { queryKey: ["playerLog"] });
+                          }, 350);
+                        }}
+                        className="plate-sm mt-1.5 w-full bg-white/10 px-4 py-3.5 text-left"
+                      >
+                        <span className="font-cond block text-lg leading-tight font-extrabold tracking-wide text-white">
+                          📋 CREW LOG
+                        </span>
+                        <span className="block text-[12px] font-semibold text-white/85">
+                          Who's on the dock now and who played recently.
+                        </span>
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -4635,6 +4695,358 @@ export function App() {
                     </p>
                   </div>
                 )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ---------- GARAGE STAGE (David): customize screen rebuilt —
+          vehicle big and centred on an open stage, never behind a
+          panel. Controls dock right on desktop, bottom sheet on
+          phones. The stage itself is pointer-transparent so drag
+          spins / wheel zooms reach the 3D canvas. ---------- */}
+      {phase === "menu" && boot === "done" && menuTab === "garage" && (
+        <div className="pt-safe pb-safe pointer-events-none absolute inset-0 z-30">
+          {/* stage vignette + floor glow, purely decorative */}
+          <div
+            aria-hidden="true"
+            className="absolute inset-0"
+            style={{
+              background:
+                "radial-gradient(90% 70% at 34% 42%, transparent 55%, rgba(5,6,10,0.55) 100%), linear-gradient(180deg, rgba(77,20,140,0.20), transparent 32%)",
+            }}
+          />
+          {/* stage title plate */}
+          <div className="absolute top-3 left-3 sm:top-5 sm:left-5">
+            <div className="font-cond text-[10px] font-bold tracking-[0.35em] text-[#b78bff]">
+              DG-SCRIPTS GARAGE
+            </div>
+            <div className="font-cond text-[clamp(1.7rem,5vw,2.9rem)] leading-none font-extrabold tracking-wide text-white drop-shadow-[0_3px_14px_rgba(0,0,0,0.8)]">
+              {GARAGE_VEHICLES.find((v) => v.id === garageVehicle)?.label
+                .replace(/^\S+\s/, "").toUpperCase()}
+            </div>
+            <div className="mt-1 text-[12.5px] font-semibold text-white/85 drop-shadow-[0_2px_8px_rgba(0,0,0,0.9)]">
+              {CUSTOM_COLORS.find(
+                (c) => c.hex === customization[garageVehicle].body)?.name
+                ?? "Custom"} ·{" "}
+              {CUSTOM_COLORS.find(
+                (c) => c.hex === customization[garageVehicle].accent)?.name
+                ?? "Custom"} trim ·{" "}
+              {customization[garageVehicle].accessories.length} accessories
+            </div>
+            <div className="mt-1 hidden text-[11.5px] font-semibold text-white/60 sm:block">
+              Drag to spin · scroll or pinch to zoom · saves automatically
+            </div>
+          </div>
+          {/* stage camera controls */}
+          <div className="pointer-events-auto absolute bottom-[calc(54dvh+0.75rem)] left-3 flex gap-1.5 sm:left-5 lg:bottom-5">
+            <button
+              type="button"
+              aria-label={garageSpinOn ? "Pause turntable spin" : "Resume turntable spin"}
+              aria-pressed={garageSpinOn}
+              onClick={() => {
+                const next = !garageSpinOn;
+                setGarageSpinOn(next);
+                gameRef.current?.setGarageSpin(next);
+              }}
+              className="plate-sm bg-[#14161c]/85 px-3 py-2 text-[12px] font-extrabold text-white backdrop-blur-md"
+            >
+              {garageSpinOn ? "⏸ SPIN" : "▶ SPIN"}
+            </button>
+            <button
+              type="button"
+              aria-label="Zoom in on the vehicle"
+              onClick={() => gameRef.current?.garageZoomBy(1.25)}
+              className="plate-sm bg-[#14161c]/85 px-3 py-2 text-[12px] font-extrabold text-white backdrop-blur-md"
+            >
+              ＋ ZOOM
+            </button>
+            <button
+              type="button"
+              aria-label="Zoom out from the vehicle"
+              onClick={() => gameRef.current?.garageZoomBy(0.8)}
+              className="plate-sm bg-[#14161c]/85 px-3 py-2 text-[12px] font-extrabold text-white backdrop-blur-md"
+            >
+              －
+            </button>
+            <button
+              type="button"
+              aria-label="Reset garage camera view"
+              onClick={() => gameRef.current?.resetGarageView()}
+              className="plate-sm bg-[#14161c]/85 px-3 py-2 text-[12px] font-extrabold text-white backdrop-blur-md"
+            >
+              ⌂ VIEW
+            </button>
+          </div>
+
+          {/* control panel: right dock on desktop, bottom sheet on phones */}
+          <div className="pointer-events-auto absolute inset-x-2 bottom-2 flex max-h-[54dvh] flex-col sm:inset-x-4 sm:bottom-4 lg:inset-x-auto lg:top-4 lg:right-4 lg:bottom-4 lg:max-h-none lg:w-[min(24rem,34vw)]">
+            <div className="plate fl-door-glow rise-in flex min-h-0 flex-1 flex-col bg-[#12141a]/92 shadow-[0_18px_50px_rgba(0,0,0,0.65)] backdrop-blur-md">
+              <div className="hazard h-2 shrink-0" />
+              <div className="shrink-0 px-4 pt-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-cond text-lg leading-none font-extrabold tracking-wide text-white">
+                    🔧 CUSTOMIZE
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Done customizing, back to menu"
+                    onClick={() => setMenuTab("play")}
+                    className="plate-sm bg-[#ff6200] px-3.5 py-1.5 text-[12.5px] font-extrabold text-white"
+                  >
+                    DONE ✓
+                  </button>
+                </div>
+                <div
+                  className="mt-2.5 grid grid-cols-3 gap-1.5"
+                  role="group"
+                  aria-label="Garage vehicle"
+                >
+                  {GARAGE_VEHICLES.map(({ id, label }) => (
+                    <button
+                      key={id}
+                      type="button"
+                      aria-pressed={garageVehicle === id}
+                      aria-label={`Customize the ${label.replace(/^\S+\s/, "")}`}
+                      onClick={() => setGarageVehicle(id)}
+                      className={`plate-sm min-w-0 px-1.5 py-2 text-[12px] leading-tight font-extrabold break-words ${
+                        garageVehicle === id
+                          ? "bg-[#ff6200] text-white"
+                          : "bg-white/10 text-white/75"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <div
+                  className="mt-2 flex gap-1"
+                  role="tablist"
+                  aria-label="Customize categories"
+                >
+                  {([
+                    ["paint", "🎨 PAINT"],
+                    ["accessories", "✨ ACCESSORIES"],
+                    ["looks", "👀 LOOKS"],
+                  ] as const).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      role="tab"
+                      aria-selected={garageCat === id}
+                      aria-label={`Customize category: ${label}`}
+                      onClick={() => setGarageCat(id)}
+                      className={`font-cond min-h-9 min-w-0 flex-1 px-1 py-1.5 text-center text-[12.5px] leading-tight font-extrabold tracking-wide break-words ${
+                        garageCat === id
+                          ? "bg-[#4d148c] text-white"
+                          : "bg-white/8 text-white/70"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div
+                key={garageCat}
+                className="panel-in min-h-0 flex-1 overflow-y-auto px-4 py-3"
+              >
+                {garageCat === "paint" && (
+                  <div>
+                    {([["body", "BODY PAINT"], ["accent", "ACCENT / TRIM"]] as const)
+                      .map(([slot, label]) => (
+                        <div key={slot} className="mb-4">
+                          <div className="flex items-baseline justify-between gap-2">
+                            <span className="text-[11px] font-bold tracking-[0.14em] text-white/80">
+                              {label}
+                            </span>
+                            <span className="text-[12px] font-extrabold text-amber-300">
+                              {CUSTOM_COLORS.find(
+                                (c) => c.hex ===
+                                  customization[garageVehicle][slot],
+                              )?.name ?? "Custom"}
+                            </span>
+                          </div>
+                          <div className="mt-2 grid grid-cols-6 gap-2">
+                            {CUSTOM_COLORS.map((c) => {
+                              const on =
+                                customization[garageVehicle][slot] === c.hex;
+                              return (
+                                <button
+                                  key={c.name}
+                                  type="button"
+                                  aria-label={`${slot === "body" ? "Body" : "Accent"} colour: ${c.name}`}
+                                  aria-pressed={on}
+                                  title={c.name}
+                                  onClick={() => changeCustom(
+                                    garageVehicle, { [slot]: c.hex })}
+                                  className={`aspect-square w-full rounded-full border-[3px] ${
+                                    on
+                                      ? "scale-110 border-white shadow-[0_0_0_2px_rgba(255,98,0,0.9),0_4px_14px_rgba(0,0,0,0.5)]"
+                                      : "border-white/25"
+                                  }`}
+                                  style={{ background: c.css }}
+                                />
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ))}
+                    <p className="text-[12px] leading-snug text-[var(--dim)]">
+                      Paint applies live on stage and in game — the lift
+                      keeps its colour on the dock, aircraft keep theirs
+                      in the air.
+                    </p>
+                  </div>
+                )}
+
+                {garageCat === "accessories" && (
+                  <div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {(ACCESSORY_SETS[garageVehicle] ?? []).map(
+                        ({ id, label }) => {
+                          const on = customization[garageVehicle]
+                            .accessories.includes(id);
+                          return (
+                            <button
+                              key={id}
+                              type="button"
+                              aria-pressed={on}
+                              aria-label={`${label}: ${on ? "fitted" : "not fitted"}`}
+                              onClick={() => changeCustom(garageVehicle, {
+                                accessories: on
+                                  ? customization[garageVehicle]
+                                      .accessories.filter((a) => a !== id)
+                                  : [...customization[garageVehicle]
+                                      .accessories, id],
+                              })}
+                              className={`plate-sm flex min-h-12 min-w-0 items-center justify-between gap-1 px-2.5 py-2 text-left text-[12.5px] leading-tight font-extrabold break-words ${
+                                on
+                                  ? "bg-[#4d148c] text-white shadow-[inset_0_0_0_1px_rgba(255,98,0,0.65)]"
+                                  : "bg-white/10 text-white/75"
+                              }`}
+                            >
+                              <span className="min-w-0">{label}</span>
+                              <span aria-hidden="true" className="shrink-0">
+                                {on ? "✓" : "＋"}
+                              </span>
+                            </button>
+                          );
+                        })}
+                    </div>
+                    <div className="mt-2.5 flex gap-1.5">
+                      <button
+                        type="button"
+                        aria-label="Fit every accessory"
+                        onClick={() => changeCustom(garageVehicle, {
+                          accessories: (ACCESSORY_SETS[garageVehicle] ?? [])
+                            .map((a) => a.id),
+                        })}
+                        className="plate-sm flex-1 bg-white/10 px-3 py-2 text-[12px] font-extrabold text-white/85"
+                      >
+                        ✨ FIT EVERYTHING
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Remove every accessory"
+                        onClick={() => changeCustom(garageVehicle, {
+                          accessories: [],
+                        })}
+                        className="plate-sm flex-1 bg-white/10 px-3 py-2 text-[12px] font-extrabold text-white/85"
+                      >
+                        STRIP IT BARE
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {garageCat === "looks" && (
+                  <div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {GARAGE_LOOKS.map((look) => (
+                        <button
+                          key={look.name}
+                          type="button"
+                          aria-label={`Apply look: ${look.name}`}
+                          onClick={() => changeCustom(garageVehicle, {
+                            body: look.body,
+                            accent: look.accent,
+                            ...(look.allAccessories
+                              ? {
+                                  accessories:
+                                    (ACCESSORY_SETS[garageVehicle] ?? [])
+                                      .map((a) => a.id),
+                                }
+                              : {}),
+                          })}
+                          className="plate-sm flex min-h-12 min-w-0 items-center gap-2 bg-white/10 px-2.5 py-2 text-left text-[12.5px] leading-tight font-extrabold break-words text-white"
+                        >
+                          <span className="flex shrink-0 -space-x-1.5">
+                            <span
+                              aria-hidden="true"
+                              className="h-5 w-5 rounded-full border-2 border-white/40"
+                              style={{
+                                background: `#${look.body.toString(16).padStart(6, "0")}`,
+                              }}
+                            />
+                            <span
+                              aria-hidden="true"
+                              className="h-5 w-5 rounded-full border-2 border-white/40"
+                              style={{
+                                background: `#${look.accent.toString(16).padStart(6, "0")}`,
+                              }}
+                            />
+                          </span>
+                          <span className="min-w-0">{look.name}</span>
+                        </button>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      aria-label="Randomize paint and accessories"
+                      onClick={() => {
+                        const pickC = () =>
+                          CUSTOM_COLORS[
+                            Math.floor(Math.random() * CUSTOM_COLORS.length)
+                          ]?.hex ?? 0xe85d04;
+                        changeCustom(garageVehicle, {
+                          body: pickC(),
+                          accent: pickC(),
+                          accessories: (ACCESSORY_SETS[garageVehicle] ?? [])
+                            .filter(() => Math.random() > 0.45)
+                            .map((a) => a.id),
+                        });
+                      }}
+                      className="plate-sm mt-2.5 w-full bg-[#4d148c] px-3 py-2.5 text-[13px] font-extrabold text-white"
+                    >
+                      🎲 SURPRISE ME
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex shrink-0 gap-1.5 px-4 pb-3.5">
+                <button
+                  type="button"
+                  aria-label="Reset this vehicle to stock"
+                  onClick={() => changeCustom(garageVehicle, {
+                    ...structuredClone(
+                      DEFAULT_CUSTOMIZATION[garageVehicle]),
+                  })}
+                  className="plate-sm flex-1 bg-white/10 px-3 py-2.5 text-[12.5px] font-extrabold text-white/85"
+                >
+                  ↺ BACK TO STOCK
+                </button>
+                <button
+                  type="button"
+                  aria-label="Done customizing, back to menu"
+                  onClick={() => setMenuTab("play")}
+                  className="plate-sm flex-1 bg-[#ff6200] px-3 py-2.5 text-[12.5px] font-extrabold text-white"
+                >
+                  ✓ LOOKS GOOD
+                </button>
               </div>
             </div>
           </div>

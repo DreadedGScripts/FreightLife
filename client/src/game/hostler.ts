@@ -5,8 +5,8 @@
 // A human drives David first; AI David only fills in when nobody does.
 import * as THREE from "three";
 import {
-  MAT, ball, box, buildOperator, fenderShell, canvasTex, contactShadow, cyl, glowSprite,
-  headlightCone, mat, paintMat,
+  MAT, ball, boltRow, box, buildOperator, fenderShell, canvasTex, contactShadow, cyl, glowSprite,
+  headlightCone, hose, isLowDetail, mat, paintMat, rivetLine, weldBead,
   mergeStaticMeshes, nameSprite, rbox, rodBetween, type CharacterLook,
 } from "./builders";
 import { RAMP } from "./warehouse";
@@ -19,13 +19,19 @@ export interface HostlerRig {
   frontWheels: THREE.Group[];
   rearWheels: THREE.Group[];
   steerWheel: THREE.Mesh;
+  /** Live main mirror glass L/R (engine feeds rear render targets). */
+  mirrors: THREE.Mesh[];
+  /** Spotter + rearview materials sharing the main mirror feed. */
+  mirrorShareMats: Array<{ mat: THREE.MeshStandardMaterial; side: number }>;
+  /** Fifth-wheel release handle group (animated on disconnect). */
+  releaseHandle: THREE.Group;
   /** Dash radio display — same station as the dock boombox. */
   setRadioDisplay: (genre: string, station: string) => void;
 }
 
 /** Semi geometry (metres, forward = -Z): steer axle z=-2.9, drive
  *  tandems z=1.7/3.0, fifth wheel z=2.35, bumper z=-4.6. */
-export const SEMI = { fifthWheelZ: 2.19, wheelbase: 4.0, steerMax: 0.72 }; // x0.93 rig scale
+export const SEMI = { fifthWheelZ: 2.19, wheelbase: 4.0, steerMax: 0.88 }; // x0.93 rig scale
 /** 53' van: kingpin 6.9m ahead of centre, tandem centre 5.65m behind. */
 export const VAN = { halfLen: 8.1, kingpin: 6.9, axle: 5.65 };
 
@@ -107,7 +113,32 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
   fifthWheel.add(plate);
   fifthWheel.add(box(0.16, 0.06, 0.55, MAT.blackPlastic, 0, 0.16, 0.3)); // slot
   fifthWheel.add(box(0.7, 0.14, 0.5, dark, 0, -0.02, 0)); // pivot mount
+  // locking jaws either side of the kingpin slot — they swing shut
+  // around the pin during the coupling animation (engine drives
+  // jawL/jawR rotation; open = angled out, locked = closed in)
+  for (const sd of [-1, 1]) {
+    const jaw = new THREE.Group();
+    jaw.name = sd < 0 ? "jawL" : "jawR";
+    jaw.position.set(sd * 0.14, 0.17, 0.1);
+    const jawArm = rbox(0.09, 0.07, 0.34, MAT.steel, sd * -0.03, 0, -0.1, 0.02);
+    jaw.add(jawArm);
+    jaw.add(ball(0.045, MAT.darkSteel, 0, 0.01, 0.06));
+    jaw.rotation.y = sd * -0.55; // open
+    fifthWheel.add(jaw);
+  }
   g.add(fifthWheel);
+  // fifth-wheel release handle on the driver's side frame rail —
+  // the character reaches under and pulls this to uncouple
+  const releaseHandle = new THREE.Group();
+  releaseHandle.name = "releaseHandle";
+  releaseHandle.position.set(-0.58, 0.98, SEMI.fifthWheelZ - 0.25);
+  releaseHandle.add(rodBetween(
+    new THREE.Vector3(0.3, 0.06, 0), new THREE.Vector3(0, 0, 0),
+    0.018, MAT.steel));
+  const grip = cyl(0.028, 0.028, 0.22, mat(0xc0272d, 0.55), -0.06, 0, 0, 12);
+  grip.rotation.z = Math.PI / 2;
+  releaseHandle.add(grip);
+  g.add(releaseHandle);
   for (const sx of [-0.45, 0.45]) {
     g.add(box(0.12, 0.1, 1.6, MAT.steel, sx, 1.08, SEMI.fifthWheelZ));
   }
@@ -138,14 +169,70 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
     g.add(box(0.06, 0.5, 0.9, purple, sx * 1.16, 1.62, -3.5)); // hood stripe
   }
 
-  // ---- cab shell
+  // ---- cab shell: HOLLOW, panel-built (David: proper interior,
+  // not a block). Floor, cowl, door skins + inner trim, back wall,
+  // raked pillars, roof + headliner — the driver sits IN it and
+  // the cab camera sees dash/wheel/mirrors, not solid geometry.
+  const mirrors: THREE.Mesh[] = [];
+  const mirrorShareMats: Array<{
+    mat: THREE.MeshStandardMaterial; side: number;
+  }> = [];
   const cab = new THREE.Group();
   cab.position.set(0, 0, -0.95);
-  cab.add(rbox(2.5, 1.2, 2.3, white, 0, 1.66, 0, 0.16)); // lower cab
-  cab.add(rbox(2.52, 0.34, 2.32, purple, 0, 1.24, 0, 0.12)); // purple band
-  cab.add(rbox(2.52, 0.12, 2.32, orange, 0, 1.47, 0, 0.05)); // orange pinstripe
-  cab.add(rbox(2.42, 1.08, 2.16, glass, 0, 2.76, 0.02, 0.18)); // glasshouse
+  const trim = mat(0x3a3f46, 0.92); // interior trim grey
+  const trimDark = mat(0x26292f, 0.95);
+  cab.add(rbox(2.44, 0.12, 2.26, trimDark, 0, 1.08, 0, 0.04)); // floor pan
+  cab.add(box(2.3, 0.03, 2.1, mat(0x1c1d20, 0.98), 0, 1.16, 0)); // floor mat
+  cab.add(rbox(2.5, 1.24, 0.12, white, 0, 1.66, -1.1, 0.05)); // front cowl
+  cab.add(rbox(2.5, 2.34, 0.1, white, 0, 2.22, 1.12, 0.05)); // back wall
+  cab.add(box(1.5, 0.62, 0.04, glass, 0, 2.78, 1.1)); // rear window
+  cab.add(box(2.34, 2.2, 0.04, trim, 0, 2.2, 1.05)); // back wall trim
+  cab.add(box(1.5, 0.62, 0.03, glass, 0, 2.78, 1.06));
+  for (const sx of [-1, 1]) {
+    // door skin + rear quarter skin, purple/orange livery bands
+    cab.add(rbox(0.08, 1.24, 1.06, white, sx * 1.22, 1.66, -0.42, 0.035));
+    cab.add(rbox(0.08, 1.24, 1.1, white, sx * 1.22, 1.66, 0.6, 0.035));
+    cab.add(box(0.03, 0.34, 2.26, purple, sx * 1.27, 1.24, 0));
+    cab.add(box(0.03, 0.12, 2.26, orange, sx * 1.27, 1.47, 0));
+    cab.add(box(2.52, 0.34, 0.03, purple, 0, 1.24, -1.17));
+    cab.add(box(2.52, 0.12, 0.03, orange, 0, 1.47, -1.17));
+    // inner door trim: panel, armrest, pocket, speaker, pull handle
+    cab.add(rbox(0.05, 1.05, 0.98, trim, sx * 1.16, 1.72, -0.42, 0.02));
+    cab.add(rbox(0.09, 0.07, 0.55, trimDark, sx * 1.12, 1.98, -0.35, 0.03));
+    cab.add(box(0.04, 0.28, 0.6, trimDark, sx * 1.14, 1.38, -0.4));
+    const speaker = cyl(0.11, 0.11, 0.03, MAT.blackPlastic, sx * 1.13, 1.32, -0.78, 18);
+    speaker.rotation.z = Math.PI / 2;
+    cab.add(speaker);
+    cab.add(box(0.04, 0.05, 0.24, MAT.chrome, sx * 1.12, 2.14, -0.05));
+    cab.add(box(0.04, 0.16, 0.05, trimDark, sx * 1.13, 2.2, -0.82)); // window switches
+    // raked A-pillar + B/C pillars (shaped, not a glass box)
+    const aPillar = rbox(0.09, 1.2, 0.11, white, sx * 1.2, 2.78, -1.0, 0.035);
+    aPillar.rotation.x = 0.16;
+    cab.add(aPillar);
+    cab.add(rbox(0.08, 1.14, 0.1, white, sx * 1.22, 2.78, 0.12, 0.03));
+    cab.add(rbox(0.09, 1.14, 0.12, white, sx * 1.22, 2.78, 1.08, 0.03));
+    cab.add(box(0.06, 0.09, 2.2, white, sx * 1.22, 3.3, 0.02)); // cant rail
+    // interior grab handle on the A-pillar
+    cab.add(rodBetween(
+      new THREE.Vector3(sx * 1.1, 2.95, -0.92),
+      new THREE.Vector3(sx * 1.1, 2.55, -0.98), 0.016, MAT.chrome));
+  }
   cab.add(rbox(2.58, 0.17, 2.4, white, 0, 3.38, 0, 0.085)); // roof
+  cab.add(box(2.36, 0.05, 2.2, mat(0x9aa0a8, 0.95), 0, 3.27, 0)); // headliner
+  // overhead console + dome light + sun visors + rearview mirror
+  cab.add(rbox(1.1, 0.12, 0.34, trimDark, 0, 3.2, -0.85, 0.04));
+  cab.add(ball(0.045, MAT.headlamp, 0, 3.13, -0.85));
+  for (const sx of [-1, 1]) {
+    const visor = rbox(0.72, 0.03, 0.3, trim, sx * 0.52, 3.18, -1.0, 0.012);
+    visor.rotation.x = -0.35;
+    cab.add(visor);
+  }
+  cab.add(rbox(0.44, 0.15, 0.04, MAT.blackPlastic, 0, 3.08, -1.02, 0.02));
+  const rearviewMat = MAT.mirror.clone();
+  mirrorShareMats.push({ mat: rearviewMat, side: -1 });
+  const rearview = new THREE.Mesh(new THREE.PlaneGeometry(0.4, 0.12), rearviewMat);
+  rearview.position.set(0, 3.08, -0.995);
+  cab.add(rearview);
   cab.add(rbox(2.3, 0.07, 0.42, purple, 0, 3.24, -1.28, 0.03)); // sun visor
   for (let i = 0; i < 5; i++) {
     cab.add(ball(0.035, MAT.amberBeacon, -0.72 + i * 0.36, 3.3, -1.22));
@@ -157,8 +244,6 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
   for (const sx of [-1, 1]) {
     cab.add(box(0.05, 0.92, 1.0, glass, sx * 1.22, 2.78, -0.42)); // door glass
     cab.add(box(0.05, 0.7, 0.62, glass, sx * 1.22, 2.82, 0.62)); // rear side glass
-    cab.add(box(0.07, 1.06, 0.09, white, sx * 1.23, 2.76, -1.02)); // A pillar
-    cab.add(box(0.07, 1.06, 0.09, white, sx * 1.23, 2.76, 0.12)); // B pillar
     // door outline, handle, steps, grab rail
     cab.add(box(0.03, 1.9, 0.04, dark, sx * 1.26, 2.1, -0.95));
     cab.add(box(0.03, 1.9, 0.04, dark, sx * 1.26, 2.1, 0.08));
@@ -175,9 +260,20 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
       new THREE.Vector3(sx * 1.58, 2.98, -1.14), 0.024, dark,
     ));
     cab.add(rbox(0.08, 0.52, 0.3, MAT.blackPlastic, sx * 1.6, 2.72, -1.14, 0.03));
-    cab.add(box(0.02, 0.46, 0.24, MAT.mirror, sx * 1.555, 2.72, -1.14));
+    // live mirror glass facing the driver (normal to cab centre),
+    // kept unmerged; engine renders the trailer behind into it
+    const mGlass = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.24, 0.46), MAT.mirror.clone());
+    mGlass.position.set(sx * 1.555, 2.72, -1.14);
+    mGlass.rotation.y = sx < 0 ? Math.PI / 2 : -Math.PI / 2;
+    mGlass.userData.side = sx;
+    mGlass.userData.fov = 58;
+    cab.add(mGlass);
+    mirrors.push(mGlass);
     cab.add(ball(0.11, MAT.blackPlastic, sx * 1.58, 2.36, -1.12, 0.55, 1, 1));
-    cab.add(ball(0.095, MAT.mirror, sx * 1.545, 2.36, -1.12, 0.4, 0.92, 0.92));
+    const spotMat = MAT.mirror.clone();
+    mirrorShareMats.push({ mat: spotMat, side: sx });
+    cab.add(ball(0.095, spotMat, sx * 1.545, 2.36, -1.12, 0.4, 0.92, 0.92));
     // door decal
     const decal = new THREE.Mesh(
       new THREE.PlaneGeometry(0.95, 0.42),
@@ -260,10 +356,10 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
   // ---- driver in the LEFT seat (US day cab), wheel/dash aligned
   // to his hands and to the first-person cab camera eye
   const operator = buildOperator(look);
-  operator.position.set(-0.38, 1.84, -0.72);
+  operator.position.set(-0.52, 1.84, -0.72); // LEFT seat (David)
   operator.scale.setScalar(0.96);
   g.add(operator);
-  for (const seatX of [-0.38, 0.48]) { // driver + passenger seats
+  for (const seatX of [-0.52, 0.52]) { // driver + passenger seats
     g.add(rbox(0.7, 0.15, 0.6, MAT.seatVinyl, seatX, 1.78, -0.72, 0.05));
     const seatBack = rbox(0.7, 0.85, 0.15, MAT.seatVinyl, seatX, 2.24, -0.38, 0.05);
     seatBack.rotation.x = 0.1;
@@ -275,13 +371,23 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
   const steerWheel = new THREE.Mesh(
     new THREE.TorusGeometry(0.23, 0.03, 12, 36), MAT.blackPlastic,
   );
-  steerWheel.position.set(-0.38, wheelY, wheelZ);
+  steerWheel.position.set(-0.52, wheelY, wheelZ);
   steerWheel.rotation.x = Math.PI / 2 - 0.5;
   steerWheel.castShadow = true;
+  // spokes + hub + horn pad as children: they turn with the rim
+  for (const a of [Math.PI / 2, Math.PI / 2 + 2.25, Math.PI / 2 - 2.25]) {
+    const spoke = box(0.045, 0.21, 0.03, MAT.blackPlastic,
+      Math.cos(a) * 0.105, Math.sin(a) * 0.105, 0);
+    spoke.rotation.z = a - Math.PI / 2;
+    steerWheel.add(spoke);
+  }
+  const hornPad = cyl(0.075, 0.085, 0.045, MAT.blackPlastic, 0, 0, 0.012, 18);
+  hornPad.rotation.x = Math.PI / 2;
+  steerWheel.add(hornPad);
   g.add(steerWheel);
   g.add(rodBetween(
-    new THREE.Vector3(-0.38, 1.92, -1.72),
-    new THREE.Vector3(-0.38, wheelY, wheelZ), 0.04, dark, 0.034,
+    new THREE.Vector3(-0.52, 1.92, -1.72),
+    new THREE.Vector3(-0.52, wheelY, wheelZ), 0.04, dark, 0.034,
   ));
   // dash with gauge cluster
   const dash = rbox(2.2, 0.42, 0.5, MAT.blackPlastic, 0, 2.12, -1.78, 0.06);
@@ -313,7 +419,7 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
       emissive: 0xffffff, emissiveIntensity: 0.35, roughness: 0.4,
     }),
   );
-  gauges.position.set(-0.38, 2.2, -1.52);
+  gauges.position.set(-0.52, 2.2, -1.52);
   gauges.rotation.x = -0.25;
   g.add(gauges);
   // dash radio (David): same station as the dock boombox, synced,
@@ -365,11 +471,104 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
   g.add(ball(0.045, MAT.blackPlastic, 0.46, 2.05, -1.12));
   g.add(ball(0.04, mat(0xf5c518, 0.5), 0.62, 2.08, -1.55));
   g.add(ball(0.04, mat(0xc0272d, 0.5), 0.78, 2.08, -1.55));
-  for (const px of [-0.25, 0.05, 0.32]) {
-    const pedal = rbox(0.14, 0.03, 0.26, MAT.rubber, px, 1.28, -1.62, 0.01);
+  // pedals under the operator's actual boots (left boot x~-0.53
+  // clutch, right boot x~-0.23 brake/throttle), toe height matched
+  for (const [px, pw] of [[-0.54, 0.15], [-0.3, 0.17], [-0.1, 0.11]] as const) {
+    const pedal = rbox(pw, 0.03, 0.27, MAT.rubber, px, 1.3, -1.48, 0.01);
     pedal.rotation.x = -0.55;
     g.add(pedal);
+    g.add(rodBetween(
+      new THREE.Vector3(px, 1.42, -1.58),
+      new THREE.Vector3(px, 1.32, -1.47), 0.016, MAT.steel));
+    for (let rib = 0; rib < 3; rib++) {
+      g.add(box(pw * 0.8, 0.012, 0.03, MAT.darkSteel,
+        px, 1.315 + rib * 0.028, -1.53 + rib * 0.045));
+    }
   }
+
+  // ---- interior finish: seat bolsters/headrests/armrests/belts,
+  // air-ride bellows, dash top pad + vents + switch row, console
+  for (const seatX of [-0.38, 0.48]) {
+    for (const sd of [-1, 1]) {
+      g.add(rbox(0.09, 0.62, 0.16, MAT.seatVinyl, seatX + sd * 0.32, 2.22, -0.42, 0.04));
+      g.add(rbox(0.1, 0.12, 0.5, MAT.seatVinyl, seatX + sd * 0.3, 1.86, -0.72, 0.045));
+    }
+    g.add(rbox(0.34, 0.2, 0.11, MAT.seatVinyl, seatX, 2.82, -0.34, 0.045)); // headrest
+    g.add(cyl(0.018, 0.018, 0.14, MAT.chrome, seatX - 0.09, 2.66, -0.36, 8));
+    g.add(cyl(0.018, 0.018, 0.14, MAT.chrome, seatX + 0.09, 2.66, -0.36, 8));
+    // armrest (inner) + seatbelt diagonal + buckle
+    g.add(rbox(0.08, 0.06, 0.44, MAT.seatVinyl,
+      seatX + (seatX < 0 ? 0.42 : -0.42), 2.08, -0.66, 0.025));
+    const belt = box(0.055, 0.78, 0.015, mat(0x2a2d33, 0.9), seatX + 0.08, 2.28, -0.5);
+    belt.rotation.z = seatX < 0 ? 0.42 : -0.42;
+    belt.rotation.x = 0.1;
+    g.add(belt);
+    g.add(rbox(0.07, 0.1, 0.04, MAT.darkSteel, seatX - 0.14, 1.92, -0.52, 0.012));
+    // air-ride bellows under the pedestal
+    for (let bI = 0; bI < 3; bI++) {
+      const bel = cyl(0.21 - bI * 0.015, 0.23 - bI * 0.015, 0.07, MAT.rubber,
+        seatX, 1.24 + bI * 0.075, -0.72, 16);
+      g.add(bel);
+    }
+  }
+  g.add(rbox(2.24, 0.07, 0.56, trimDark, 0, 2.36, -1.78, 0.03)); // dash top pad
+  g.add(rbox(1.06, 0.3, 0.1, trimDark, -0.52, 2.32, -1.66, 0.04)); // cluster hood
+  for (const vx of [-0.95, -0.05, 0.85]) { // dash vents
+    g.add(rbox(0.24, 0.09, 0.04, MAT.blackPlastic, vx, 2.28, -1.56, 0.015));
+    for (let slat = 0; slat < 3; slat++) {
+      g.add(box(0.2, 0.012, 0.015, MAT.darkSteel, vx, 2.255 + slat * 0.025, -1.535));
+    }
+  }
+  for (let sw = 0; sw < 6; sw++) { // switch row + telltales
+    g.add(rbox(0.055, 0.075, 0.03, MAT.blackPlastic, -0.02 + sw * 0.085, 2.02, -1.54, 0.008));
+    g.add(ball(0.011, sw % 3 === 0 ? MAT.amberBeacon : MAT.greenLamp,
+      -0.02 + sw * 0.085, 2.075, -1.52));
+  }
+  g.add(rbox(0.62, 0.34, 0.05, trim, 0.72, 1.95, -1.58, 0.02)); // glovebox door
+  g.add(box(0.18, 0.025, 0.03, MAT.chrome, 0.72, 2.06, -1.55));
+  // centre console between seats: cupholders, storage, CB mic
+  g.add(rbox(0.42, 0.42, 0.95, trimDark, 0.05, 1.62, -0.95, 0.05));
+  for (const cz of [-1.22, -0.98]) {
+    const cup = cyl(0.055, 0.048, 0.05, MAT.blackPlastic, 0.05, 1.85, cz, 16);
+    g.add(cup);
+  }
+  g.add(rbox(0.3, 0.05, 0.4, trim, 0.05, 1.85, -0.62, 0.02));
+  g.add(rbox(0.07, 0.16, 0.05, MAT.blackPlastic, 0.3, 2.05, -1.5, 0.015)); // CB mic
+  g.add(hose([[0.3, 1.98, -1.5], [0.36, 1.8, -1.42], [0.28, 1.66, -1.3]], 0.008, MAT.rubber));
+
+  // ---- exterior shaping: sloped hood nose, side vents, wheel-arch
+  // flares, grille surround/badge, headlight buckets, bumper valance
+  // + fog lamps, roof/side air deflectors (not a block)
+  const hoodNose = rbox(2.1, 0.34, 0.7, white, 0, 1.86, -4.18, 0.14);
+  hoodNose.rotation.x = 0.32;
+  g.add(hoodNose);
+  g.add(rbox(1.86, 1.08, 0.08, MAT.darkSteel, 0, 1.5, -4.5, 0.06)); // grille surround
+  g.add(ball(0.11, orange, 0, 1.98, -4.56, 1.25, 0.75, 0.35)); // badge
+  for (const sx of [-1, 1]) {
+    for (let vI = 0; vI < 4; vI++) { // hood side vents
+      g.add(box(0.03, 0.035, 0.55, dark, sx * 1.155, 1.78 - vI * 0.09, -3.55));
+    }
+    const arch = new THREE.Mesh(
+      new THREE.TorusGeometry(0.66, 0.07, 10, 24, Math.PI), purple);
+    arch.position.set(sx * 1.14, 0.58, -2.9);
+    arch.rotation.y = Math.PI / 2;
+    arch.castShadow = true;
+    g.add(arch);
+    g.add(rbox(0.58, 0.3, 0.1, MAT.blackPlastic, sx * 0.88, 1.32, -4.44, 0.04));
+    const lensRing = new THREE.Mesh(
+      new THREE.TorusGeometry(0.13, 0.022, 8, 22), MAT.chrome);
+    lensRing.position.set(sx * 0.88, 1.32, -4.51);
+    g.add(lensRing);
+    g.add(ball(0.075, MAT.headlamp, sx * 0.62, 0.62, -4.66, 1, 0.85, 0.45)); // fog
+    // side air deflector behind cab + roof deflector
+    const sideDef = rbox(0.05, 1.7, 0.55, white, sx * 1.24, 2.45, 0.32, 0.02);
+    sideDef.rotation.y = sx * -0.12;
+    g.add(sideDef);
+  }
+  g.add(rbox(2.3, 0.22, 0.3, dark, 0, 0.38, -4.5, 0.06)); // bumper valance
+  const roofDef = rbox(2.2, 0.65, 0.07, white, 0, 3.72, -1.55, 0.03);
+  roofDef.rotation.x = -0.42;
+  g.add(roofDef);
 
   // ---- finishing details: wipers, cab marker lights, tow hooks,
   // quarter fenders, air bags + driveshaft, plate, reflective tape
@@ -412,18 +611,62 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
   frontPlate.rotation.y = Math.PI;
   g.add(frontPlate);
 
+  // modeling swarm: tractor hardware — bumper/grille bolts, hood
+  // latches, hinge bolts, catwalk + mudflap fasteners, air tank,
+  // battery box, fifth-wheel grease ring, mirror clamps
+  if (!isLowDetail()) {
+    for (const sx of [-1, 1]) {
+      g.add(boltRow([sx * 0.35, 0.62, -4.65], [sx * 1.05, 0.62, -4.65], 3, 0.022));
+      g.add(rivetLine([sx * 0.82, 1.95, -4.54], [sx * 0.82, 1.05, -4.54], 6, 0.014));
+      // hood side latch + hinge
+      g.add(rbox(0.05, 0.16, 0.07, MAT.chrome, sx * 1.16, 1.5, -2.35, 0.015));
+      g.add(box(0.04, 0.06, 0.3, MAT.darkSteel, sx * 1.15, 2.02, -3.4));
+      // mudflap bolts + tandem fender rivets
+      g.add(boltRow([sx * 0.75, 0.72, 3.72], [sx * 1.2, 0.72, 3.72], 3, 0.016));
+      g.add(rivetLine([sx * 1.44, 1.16, 1.5], [sx * 1.44, 1.16, 3.2], 7, 0.012));
+      // cab step tread bolts + grab-rail mounts
+      g.add(boltRow([sx * 1.58, 0.56, -1.25], [sx * 1.58, 0.56, -0.65], 3, 0.014));
+      g.add(ball(0.035, MAT.darkSteel, sx * 1.28, 1.05, -0.77));
+      g.add(ball(0.035, MAT.darkSteel, sx * 1.28, 2.5, -0.77));
+      // frame rail rivets
+      g.add(rivetLine([sx * 0.51, 0.88, -3.6], [sx * 0.51, 0.88, 3.4], 14, 0.016));
+      // exhaust heat-shield perforation rivets (right side stack)
+      if (sx > 0) {
+        g.add(rivetLine([1.27, 1.85, 0.42], [1.27, 3.15, 0.42], 8, 0.012));
+      }
+    }
+    // catwalk perimeter bolts + fifth-wheel grease ring + jaw
+    g.add(boltRow([-0.65, 1.11, 0.3], [0.65, 1.11, 0.3], 5, 0.015));
+    const grease = new THREE.Mesh(
+      new THREE.TorusGeometry(0.4, 0.025, 8, 30), mat(0x14161a, 0.35, 0.2));
+    grease.rotation.x = Math.PI / 2;
+    grease.position.set(0, 1.32, SEMI.fifthWheelZ);
+    g.add(grease);
+    g.add(weldBead([-0.45, 1.14, SEMI.fifthWheelZ - 0.7],
+      [-0.45, 1.14, SEMI.fifthWheelZ + 0.7], 0.016));
+    g.add(weldBead([0.45, 1.14, SEMI.fifthWheelZ - 0.7],
+      [0.45, 1.14, SEMI.fifthWheelZ + 0.7], 0.016));
+    // air reservoir + battery box under the cab
+    const airTank = cyl(0.19, 0.19, 0.85, MAT.steel, -0.72, 0.62, -0.4, 18);
+    airTank.rotation.x = Math.PI / 2;
+    g.add(airTank);
+    g.add(rbox(0.55, 0.42, 0.7, MAT.blackPlastic, 0.78, 0.66, -0.35, 0.04));
+    g.add(box(0.57, 0.05, 0.72, MAT.darkSteel, 0.78, 0.9, -0.35));
+  }
+
   const tag = nameSprite(label, "#ffd27f");
   tag.position.y = 4.15;
   g.add(tag);
   mergeStaticMeshes(g, new Set<THREE.Object3D>([
-    fifthWheel, operator, beacon, steerWheel, ...frontWheels, ...rearWheels,
+    fifthWheel, operator, beacon, steerWheel, releaseHandle,
+    ...frontWheels, ...rearWheels, ...mirrors,
   ]));
   // headlight beams + halos + contact shadow (post-merge, transparent)
   for (const sx of [-1, 1]) {
-    const beam = headlightCone(8, 1.45, 0.03);
+    const beam = headlightCone(8, 1.3, 0.02);
     beam.position.set(sx * 0.88, 1.32, -4.55);
     g.add(beam);
-    const halo = glowSprite(1.1, 0xffe2ae, 0.55);
+    const halo = glowSprite(0.5, 0xffe2ae, 0.3);
     halo.position.set(sx * 0.88, 1.32, -4.6);
     g.add(halo);
   }
@@ -436,7 +679,7 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
   g.add(semiShadow);
   return {
     group: g, fifthWheel, beacon, operator, frontWheels, rearWheels,
-    steerWheel, setRadioDisplay,
+    steerWheel, mirrors, mirrorShareMats, releaseHandle, setRadioDisplay,
   };
 }
 
@@ -461,6 +704,12 @@ export interface YardTrailer {
   chocked: boolean;
   wheels: THREE.Group[]; // tandem wheels — roll when the van moves
   spot: string; // where it currently sits ("Yard N3", "Door 28", "coupled")
+  /** Gross trailer weight (lb) — varies per trailer (David);
+   *  drives semi accel/braking feel and shows on dispatch. */
+  weightLb: number;
+  /** FULL or EMPTY — building pulls are mostly empty, sometimes
+   *  full; shown on the dispatch queue either way. */
+  loadState: "FULL" | "EMPTY";
 }
 
 let vanSideMat: THREE.MeshStandardMaterial | null = null;
@@ -650,9 +899,24 @@ export function buildYardTrailer(
     gearParts.push(chock);
     g.add(chock);
   }
-  // kingpin plate + pin, glad hands + coiled lines on the nose
+  // kingpin plate + REAL kingpin (David: show me the pin and a
+  // line where it is): flanged steel pin hanging below the apron,
+  // red/white target ring around it, centre stripe running the
+  // apron and up the nose face so the driver can line up on it
   g.add(box(1.2, 0.07, 1.5, MAT.darkSteel, 0, 1.24, -kp));
-  g.add(cyl(0.045, 0.055, 0.24, MAT.chrome, 0, 1.1, -kp, 12));
+  g.add(cyl(0.16, 0.16, 0.05, MAT.steel, 0, 1.19, -kp, 20)); // flange
+  g.add(cyl(0.05, 0.062, 0.3, MAT.chrome, 0, 1.02, -kp, 14)); // pin shaft
+  g.add(cyl(0.075, 0.075, 0.07, mat(0xc0272d, 0.45, 0.3), 0, 0.9, -kp, 14)); // red collar
+  const ring = new THREE.Mesh(
+    new THREE.RingGeometry(0.3, 0.42, 28),
+    new THREE.MeshBasicMaterial({ color: 0xff6200, side: THREE.DoubleSide }));
+  ring.rotation.x = Math.PI / 2;
+  ring.position.set(0, 1.2, -kp);
+  g.add(ring);
+  // centre line: apron stripe nose->pin + vertical stripe up the nose
+  g.add(box(0.09, 0.015, hl - kp + 0.4, mat(0xff6200, 0.6), 0, 1.2, -(kp + hl) / 2 + 0.1));
+  g.add(box(0.09, 2.6, 0.015, mat(0xff6200, 0.6), 0, 2.6, -hl - 0.02));
+  g.add(box(0.5, 0.09, 0.015, mat(0xff6200, 0.6), 0, 1.32, -hl - 0.02));
   g.add(ball(0.07, mat(0xc0272d, 0.5, 0.4), -0.35, 1.62, -hl - 0.04));
   g.add(ball(0.07, mat(0x2456a6, 0.5, 0.4), 0.35, 1.62, -hl - 0.04));
   for (const [hx, hc] of [[-0.35, 0xc0272d], [0.35, 0x2456a6], [0, 0x17181a]] as const) {
@@ -691,6 +955,27 @@ export function buildYardTrailer(
   tag.position.set(0, 4.75, 0);
   tag.scale.setScalar(0.85);
   g.add(tag);
+
+  // modeling swarm: van hardware — side-rail rivet lines, rear
+  // hinge bolts, ICC bumper bolts, skirt fasteners, nose plate
+  // screws, landing-gear brace bolts (all merged static)
+  if (!isLowDetail()) {
+    for (const sd of [-1, 1]) {
+      g.add(rivetLine([sd * 1.315, 4.08, -hl + 0.4], [sd * 1.315, 4.08, hl - 0.4],
+        pup ? 16 : 30, 0.013));
+      g.add(rivetLine([sd * 1.315, 1.36, -hl + 0.4], [sd * 1.315, 1.36, hl - 0.4],
+        pup ? 16 : 30, 0.013));
+      g.add(boltRow([sd * 1.27, 0.52, (pup ? 0.2 : 0.6) - (pup ? 1.4 : 3.0)],
+        [sd * 1.27, 0.52, (pup ? 0.2 : 0.6) + (pup ? 1.4 : 3.0)], pup ? 6 : 12, 0.014));
+      for (const hy of [1.7, 2.45, 3.2, 3.85]) {
+        g.add(boltRow([sd * 1.3, hy - 0.07, hl + 0.07],
+          [sd * 1.3, hy + 0.07, hl + 0.07], 2, 0.015));
+      }
+      g.add(rivetLine([sd * 1.1, 3.95, -hl - 0.02], [sd * 1.1, 1.7, -hl - 0.02], 8, 0.013));
+    }
+    g.add(boltRow([-0.95, 0.62, hl + 0.18], [0.95, 0.62, hl + 0.18], 7, 0.02));
+    g.add(weldBead([-1.1, 0.52, hl + 0.1], [1.1, 0.52, hl + 0.1], 0.015));
+  }
   mergeStaticMeshes(g, new Set<THREE.Object3D>(
     [...gearParts, ...wheels]));
   g.add(contactShadow(3.6, hl * 2 + 1.2, 0.32));
@@ -701,5 +986,6 @@ export function buildYardTrailer(
     coupled: false, tugTested: false, gearDown: true, gearT: 0,
     gladHands: false,
     chocked: true, wheels, spot: "yard",
+    weightLb: pup ? 14000 : 24000, loadState: "EMPTY",
   };
 }

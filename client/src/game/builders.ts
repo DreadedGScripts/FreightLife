@@ -264,11 +264,11 @@ export const MAT = {
   skin: new THREE.MeshStandardMaterial({ color: 0xc98e64, roughness: 0.66, metalness: 0, ...detailMaps(0.04) }),
   denim: new THREE.MeshStandardMaterial({ color: 0x2e4057, roughness: 0.95, metalness: 0, ...detailMaps(0.14) }),
   amberBeacon: new THREE.MeshStandardMaterial({
-    color: 0xffa200, emissive: 0xff8c00, emissiveIntensity: 2.1,
+    color: 0xffa200, emissive: 0xff8c00, emissiveIntensity: 1.3,
     roughness: 0.3, transparent: true, opacity: 0.92,
   }),
   headlamp: new THREE.MeshStandardMaterial({
-    color: 0xfff3cf, emissive: 0xffe9a8, emissiveIntensity: 2.8, roughness: 0.25,
+    color: 0xfff3cf, emissive: 0xffe9a8, emissiveIntensity: 1.5, roughness: 0.25,
   }),
   redLamp: new THREE.MeshStandardMaterial({
     color: 0xaa1111, emissive: 0xdd2222, emissiveIntensity: 1.7, roughness: 0.3,
@@ -502,6 +502,221 @@ export function hose(
   m.castShadow = true;
   m.receiveShadow = true;
   return m;
+}
+
+/**
+ * Human hand (David: actual hands, not mitts). Origin at the wrist,
+ * fingers extending -Y, palm facing +Z. Tapered palm with thenar
+ * (thumb) mound, knuckle row, four two-segment fingers with joint
+ * balls + nails, and an opposing two-segment thumb. `curl` 0 =
+ * relaxed open hand, 1 = full grip (wheel / can / release handle /
+ * transmitter). `side` +1 = right hand (thumb on -X), -1 = left.
+ * Everything merges static with the arm it hangs from.
+ */
+export function buildHand(
+  material: THREE.Material, side: -1 | 1, curl = 0.25, scale = 1,
+): THREE.Group {
+  const g = new THREE.Group();
+  const c = Math.max(0, Math.min(1, curl));
+  // wrist taper into the palm
+  const wrist = cyl(0.034, 0.04, 0.05, material, 0, 0.012, 0, 12);
+  g.add(wrist);
+  // palm: rounded, slightly cupped (thenar + hypothenar mounds)
+  const palm = rbox(0.088, 0.108, 0.034, material, 0, -0.058, 0, 0.016);
+  palm.rotation.x = c * 0.18;
+  g.add(palm);
+  g.add(ball(0.034, material, -side * 0.026, -0.045, 0.012, 0.85, 1.25, 0.62));
+  g.add(ball(0.028, material, side * 0.03, -0.062, 0.01, 0.8, 1.2, 0.58));
+  // finger lengths: index, middle, ring, pinky (from thumb side out)
+  const lens = [0.072, 0.082, 0.076, 0.056];
+  for (let f = 0; f < 4; f++) {
+    // x across the knuckle row; index nearest the thumb
+    const fx = -side * 0.033 + side * f * 0.022;
+    const len = lens[f] ?? 0.07;
+    const r0 = f === 3 ? 0.0095 : 0.0115;
+    // knuckle bump
+    g.add(ball(r0 * 1.18, material, fx, -0.112, -0.004, 1, 0.9, 0.9));
+    // two segments curling toward the palm (+Z)
+    let p = new THREE.Vector3(fx, -0.112, 0.002);
+    const segLens = [len * 0.55, len * 0.45];
+    const segCurl = [c * 1.15 + 0.08, c * 1.5 + 0.14];
+    let ang = 0;
+    for (let sIdx = 0; sIdx < 2; sIdx++) {
+      ang += segCurl[sIdx] ?? 0;
+      const sl = segLens[sIdx] ?? 0.03;
+      const q = new THREE.Vector3(
+        p.x + (f - 1.5) * 0.0022 * (1 - c),
+        p.y - Math.cos(ang) * sl,
+        p.z + Math.sin(ang) * sl,
+      );
+      g.add(rodBetween(p, q, r0 * (sIdx === 0 ? 1 : 0.86), material,
+        r0 * (sIdx === 0 ? 0.88 : 0.7)));
+      g.add(ball(r0 * 0.92, material, q.x, q.y, q.z));
+      p = q;
+    }
+    // nail on the back of the fingertip (visible when open)
+    if (c < 0.75) {
+      const nail = ball(r0 * 0.72, mat(0xe8d8c8, 0.45),
+        p.x, p.y + 0.004, p.z - r0 * 0.85, 0.9, 1.15, 0.4);
+      g.add(nail);
+    }
+  }
+  // thumb: two segments opposing across the palm front
+  {
+    const base = new THREE.Vector3(-side * 0.04, -0.042, 0.012);
+    const mid = new THREE.Vector3(
+      -side * (0.058 - c * 0.02), -0.082 - c * 0.012, 0.026 + c * 0.014);
+    const tip = new THREE.Vector3(
+      -side * (0.052 - c * 0.045), -0.122 - c * 0.004, 0.03 + c * 0.02);
+    g.add(ball(0.016, material, base.x, base.y, base.z));
+    g.add(rodBetween(base, mid, 0.0145, material, 0.0125));
+    g.add(ball(0.013, material, mid.x, mid.y, mid.z));
+    g.add(rodBetween(mid, tip, 0.012, material, 0.0095));
+    g.add(ball(0.0105, material, tip.x, tip.y, tip.z));
+    if (c < 0.75) {
+      g.add(ball(0.008, mat(0xe8d8c8, 0.45),
+        tip.x - side * 0.006, tip.y + 0.005, tip.z - 0.006, 0.9, 1.1, 0.4));
+    }
+  }
+  g.scale.setScalar(scale);
+  return g;
+}
+
+/**
+ * Work boot (David: feet/shoes with toes and soles). Origin at the
+ * ground contact point under the ankle, toe toward -Z, sole bottom
+ * at y=0 so standing feet plant flat with no floating/sinking.
+ * Toe box + steel-toe sheen, sloped vamp, tongue + crossed laces,
+ * ankle collar, heel counter, welt stitching, tread lugs.
+ */
+export function buildBoot(
+  shoeMat: THREE.Material, opts: { shaft?: boolean; scale?: number } = {},
+): THREE.Group {
+  const g = new THREE.Group();
+  const soleMat = MAT.rubber;
+  // outsole + tread lugs + heel block
+  g.add(rbox(0.128, 0.034, 0.325, soleMat, 0, 0.02, -0.055, 0.016));
+  for (let i = 0; i < 6; i++) {
+    g.add(box(0.132, 0.016, 0.034, soleMat, 0, 0.006, -0.185 + i * 0.055));
+  }
+  g.add(rbox(0.12, 0.055, 0.09, soleMat, 0, 0.032, 0.075, 0.014)); // heel
+  // welt line where upper meets sole
+  g.add(rbox(0.132, 0.014, 0.33, mat(0x8a6a40, 0.9), 0, 0.042, -0.055, 0.006));
+  // upper: heel counter, quarter, sloped vamp down to the toe box
+  g.add(rbox(0.118, 0.115, 0.15, shoeMat, 0, 0.1, 0.045, 0.04));
+  const vamp = rbox(0.115, 0.085, 0.2, shoeMat, 0, 0.082, -0.085, 0.038);
+  vamp.rotation.x = 0.22;
+  g.add(vamp);
+  // toe box: rounded, wider than tall, steel-toe cap sheen on top
+  g.add(ball(0.06, shoeMat, 0, 0.058, -0.185, 1.02, 0.72, 1.05));
+  g.add(ball(0.052, mat(0x3a3f46, 0.32, 0.65), 0, 0.068, -0.19, 0.95, 0.55, 0.85));
+  // ankle collar + padded rim (shaft for Jeremy's brown boots)
+  const collarH = opts.shaft ? 0.24 : 0.13;
+  g.add(cyl(0.066, 0.074, collarH, shoeMat, 0, 0.1 + collarH / 2, 0.03, 14));
+  const rim = new THREE.Mesh(
+    new THREE.TorusGeometry(0.066, 0.014, 8, 18), shoeMat);
+  rim.position.set(0, 0.1 + collarH, 0.03);
+  rim.rotation.x = Math.PI / 2;
+  rim.castShadow = true;
+  g.add(rim);
+  // tongue + crossed laces up the vamp
+  const tongue = rbox(0.07, 0.02, 0.16, shoeMat, 0, 0.135, -0.075, 0.008);
+  tongue.rotation.x = 0.42;
+  g.add(tongue);
+  const laceMat = mat(0xc9c2b4, 0.95);
+  for (let i = 0; i < 4; i++) {
+    const ly = 0.105 + i * 0.024;
+    const lz = -0.145 + i * 0.038;
+    g.add(rodBetween(
+      new THREE.Vector3(-0.038, ly, lz),
+      new THREE.Vector3(0.038, ly + 0.012, lz + 0.02), 0.006, laceMat));
+    g.add(rodBetween(
+      new THREE.Vector3(0.038, ly, lz),
+      new THREE.Vector3(-0.038, ly + 0.012, lz + 0.02), 0.006, laceMat));
+    // eyelets
+    for (const sx of [-1, 1]) {
+      g.add(ball(0.007, MAT.chrome, sx * 0.044, ly, lz, 0.6, 1, 1));
+    }
+  }
+  // reflective heel strip + pull loop
+  g.add(box(0.09, 0.028, 0.012, MAT.chrome, 0, 0.1, 0.122));
+  const loop = new THREE.Mesh(
+    new THREE.TorusGeometry(0.02, 0.006, 6, 14), shoeMat);
+  loop.position.set(0, 0.12 + collarH, 0.1);
+  loop.castShadow = true;
+  g.add(loop);
+  g.scale.setScalar(opts.scale ?? 1);
+  return g;
+}
+
+/** Hex bolt heads along a line (instanced: one draw call for the
+ *  whole row). `axis` is the direction the bolt heads face. The
+ *  modeling-swarm hardware kit — panel bolts, guard foot bolts,
+ *  dock bumper bolts — all read as real fasteners up close. */
+export function boltRow(
+  from: [number, number, number], to: [number, number, number],
+  count: number, r = 0.016, material: THREE.Material = MAT.steel,
+): THREE.InstancedMesh {
+  const geo = new THREE.CylinderGeometry(r, r, r * 0.9, 6);
+  const inst = new THREE.InstancedMesh(geo, material, Math.max(1, count));
+  const a = new THREE.Vector3(...from);
+  const b = new THREE.Vector3(...to);
+  const m4 = new THREE.Matrix4();
+  for (let i = 0; i < count; i++) {
+    const p = a.clone().lerp(b, count === 1 ? 0 : i / (count - 1));
+    m4.makeRotationZ(Math.PI / 2).setPosition(p);
+    inst.setMatrixAt(i, m4);
+  }
+  inst.castShadow = true;
+  inst.receiveShadow = true;
+  return inst;
+}
+
+/** Rivet / screw line along a panel edge (instanced domes). */
+export function rivetLine(
+  from: [number, number, number], to: [number, number, number],
+  count: number, r = 0.011, material: THREE.Material = MAT.chrome,
+): THREE.InstancedMesh {
+  const geo = new THREE.SphereGeometry(r, lowDetail ? 6 : 10, lowDetail ? 5 : 8);
+  const inst = new THREE.InstancedMesh(geo, material, Math.max(1, count));
+  const a = new THREE.Vector3(...from);
+  const b = new THREE.Vector3(...to);
+  const m4 = new THREE.Matrix4();
+  for (let i = 0; i < count; i++) {
+    const p = a.clone().lerp(b, count === 1 ? 0 : i / (count - 1));
+    m4.identity().setPosition(p);
+    inst.setMatrixAt(i, m4);
+  }
+  inst.castShadow = false;
+  inst.receiveShadow = true;
+  return inst;
+}
+
+/** Weld bead: a rippled seam where two steel parts join (instanced
+ *  overlapping beads, slightly irregular like a real MIG pass). */
+export function weldBead(
+  from: [number, number, number], to: [number, number, number],
+  r = 0.014,
+): THREE.InstancedMesh {
+  const a = new THREE.Vector3(...from);
+  const b = new THREE.Vector3(...to);
+  const count = Math.max(3, Math.round(a.distanceTo(b) / (r * 1.5)));
+  const geo = new THREE.SphereGeometry(r, lowDetail ? 6 : 10, lowDetail ? 5 : 8);
+  const inst = new THREE.InstancedMesh(geo, MAT.steel, count);
+  const m4 = new THREE.Matrix4();
+  const q = new THREE.Quaternion();
+  for (let i = 0; i < count; i++) {
+    const t = count === 1 ? 0 : i / (count - 1);
+    const p = a.clone().lerp(b, t);
+    p.x += (hash01(i * 3.7) - 0.5) * r * 0.5;
+    p.y += (hash01(i * 5.1) - 0.5) * r * 0.5;
+    const sc = 0.85 + hash01(i * 7.3) * 0.4;
+    m4.compose(p, q, new THREE.Vector3(sc, sc * 0.75, sc));
+    inst.setMatrixAt(i, m4);
+  }
+  inst.castShadow = false;
+  inst.receiveShadow = true;
+  return inst;
 }
 
 let blobTexCache: THREE.CanvasTexture | null = null;
@@ -789,6 +1004,7 @@ export interface CharacterLook {
   female?: boolean;
   supreme?: boolean; // Driver Brock's Supreme sweatshirt
   jeremy?: boolean; // Driver Jeremy: camo bucket, stache+goatee, tattoo sleeve
+  glassesOnHead?: boolean; // Noah: sunglasses worn on his eyes
   tired?: boolean;
   worn?: boolean;
   gloves?: number;
@@ -800,7 +1016,7 @@ export const NOAH_LOOK: CharacterLook = {
   build: "heavy", hat: "cap", hatColor: 0x23262b,
   hairColor: 0x4a2c14, hairStyle: "long", hairLength: 0.42,
   beardColor: 0x4a2c14, beardLength: 0.4,
-  gloves: 0x6e5638, shoes: 0x2a2118,
+  gloves: 0x6e5638, shoes: 0x2a2118, glassesOnHead: true,
 };
 
 /**
@@ -1121,6 +1337,84 @@ export function buildHead(look: CharacterLook): THREE.Group {
     head.add(box(r * 0.5, r * 0.36, r * 0.06, mat(0x7a5c3a, 0.95),
       r * 0.72, r * 0.72, -r * 0.78));
   }
+  if (look.glassesOnHead) {
+    // Noah's sunglasses ON HIS EYES (David, corrected) — lenses
+    // over the eyes, bridge on the nose, temples back to the ears.
+    // Built in head space so preview, on foot and seated all wear
+    // the same pair. Nothing floats, nothing clips the beard.
+    const shades = new THREE.Group();
+    shades.name = "noahGlasses";
+    const frame = mat(0x14161a, 0.32, 0.35);
+    const lensMat = new THREE.MeshPhysicalMaterial({
+      color: 0x10151c, roughness: 0.06, metalness: 0.1,
+      transparent: true, opacity: 0.82,
+      clearcoat: 1, clearcoatRoughness: 0.08, envMapIntensity: 1.9,
+    });
+    // lens pair: rounded-rectangle rims (torus squashed to a
+    // wayfarer-ish oval) with tinted glass + a sky glint strip
+    for (const s of [-1, 1]) {
+      const rim = new THREE.Mesh(
+        new THREE.TorusGeometry(r * 0.34, r * 0.055, 10, lowDetail ? 18 : 30),
+        frame);
+      rim.position.set(s * r * 0.42, 0, 0);
+      rim.scale.set(1.18, 0.86, 1);
+      rim.castShadow = true;
+      shades.add(rim);
+      const lens = ball(r * 0.33, lensMat, s * r * 0.42, 0, r * 0.012,
+        1.16, 0.84, 0.16);
+      lens.castShadow = false;
+      shades.add(lens);
+      const glint = box(r * 0.34, r * 0.05, r * 0.012,
+        new THREE.MeshBasicMaterial({
+          color: 0xbfe0ff, transparent: true, opacity: 0.5,
+        }), s * r * 0.4, r * 0.13, -r * 0.045);
+      glint.rotation.z = s * -0.35;
+      glint.castShadow = false;
+      shades.add(glint);
+      // hinge block + temple arm sweeping back over the cap side,
+      // ear hook curling down behind the ear
+      shades.add(rbox(r * 0.12, r * 0.14, r * 0.16, frame,
+        s * r * 0.86, r * 0.1, r * 0.02, r * 0.04));
+      // temple arms are built in head space below (they have to
+      // hug the cap, which the tilted lens group can't describe)
+      // tiny hinge screw
+      const screw = cyl(r * 0.035, r * 0.035, r * 0.03, MAT.chrome,
+        s * r * 0.9, r * 0.1, -r * 0.05, 8);
+      screw.rotation.x = Math.PI / 2;
+      shades.add(screw);
+    }
+    // bridge + nose pads resting on the cap front
+    shades.add(rodBetween(
+      new THREE.Vector3(-r * 0.14, r * 0.14, 0),
+      new THREE.Vector3(r * 0.14, r * 0.14, 0), r * 0.05, frame));
+    for (const s of [-1, 1]) {
+      shades.add(ball(r * 0.06, mat(0x2a2d33, 0.7),
+        s * r * 0.13, -r * 0.08, r * 0.06, 0.8, 1.1, 0.6));
+    }
+    // worn ON HIS EYES (David, corrected): lenses centred on the
+    // eyes, bridge resting on the nose, slight downward tilt like
+    // real shades. Cap brim sits above the top rim, beard below.
+    shades.position.set(0, r * 0.18, -r * 0.94);
+    shades.rotation.x = 0.1;
+    head.add(shades);
+    // temples in head space: hinge at the lens corner -> straight
+    // back over the hair to the ear, hook curling behind it
+    for (const s of [-1, 1]) {
+      const pts: Array<[number, number, number]> = [
+        [s * r * 0.86, r * 0.28, -r * 0.9],
+        [s * r * 0.98, r * 0.24, -r * 0.35],
+        [s * r * 1.0, r * 0.16, r * 0.12],
+        [s * r * 0.97, -r * 0.16, r * 0.2],
+      ];
+      for (let i = 0; i + 1 < pts.length; i++) {
+        const a = pts[i] as [number, number, number];
+        const b = pts[i + 1] as [number, number, number];
+        head.add(rodBetween(
+          new THREE.Vector3(...a), new THREE.Vector3(...b),
+          r * 0.045, frame, r * 0.036));
+      }
+    }
+  }
   if (look.female) {
     for (const s of [-1, 1]) {
       head.add(ball(r * 0.09, mat(0xd8b25a, 0.3, 0.9),
@@ -1146,6 +1440,9 @@ export interface ForkliftRig {
   forkGroups: THREE.Group[]; // [left, right] — slide on carriage for spread
   cupCan: THREE.Group; // Bryant's Bud Light in the cupholder
   headlightFx: THREE.Object3D[]; // beam cones + halos (hidden in operator view)
+  /** Live mirror glass (David: mirrors actually work) — engine
+   *  feeds these a rear-facing render target. userData.side ±1. */
+  mirrors: THREE.Mesh[];
 }
 
 function wheel(r: number, width: number): THREE.Mesh {
@@ -1577,8 +1874,12 @@ export function buildOperator(look: CharacterLook = NOAH_LOOK): THREE.Group {
     op.add(rodBetween(shoulder, elbow, heavy ? 0.078 : 0.06, shirt, heavy ? 0.066 : 0.052));
     op.add(ball(heavy ? 0.066 : 0.052, shirt, elbow.x, elbow.y, elbow.z));
     op.add(rodBetween(elbow, hand, heavy ? 0.058 : 0.046, skin, heavy ? 0.05 : 0.04));
-    const fist = ball(0.055, glove, hand.x, hand.y, hand.z, 0.9, 0.85, 1.15);
-    op.add(fist);
+    // real gripping hand wrapped on the wheel rim: fingers curl
+    // over the rim, thumb opposes — not a fist ball
+    const gripHand = buildHand(glove, s as -1 | 1, 0.92, heavy ? 1.08 : 1);
+    gripHand.position.set(hand.x, hand.y + 0.055, hand.z + 0.028);
+    gripHand.rotation.set(-0.55, s * 0.25, s * 0.35);
+    op.add(gripHand);
     // legs: hip -> knee -> boot on the pedal
     const hip = new THREE.Vector3(s * (heavy ? 0.18 : 0.14), 0.02, -0.08);
     const knee = new THREE.Vector3(s * (heavy ? 0.21 : 0.16), 0.0, -0.46);
@@ -1586,11 +1887,29 @@ export function buildOperator(look: CharacterLook = NOAH_LOOK): THREE.Group {
     op.add(rodBetween(hip, knee, heavy ? 0.105 : 0.08, pants, heavy ? 0.09 : 0.068));
     op.add(ball(heavy ? 0.09 : 0.068, pants, knee.x, knee.y, knee.z));
     op.add(rodBetween(knee, ankle, heavy ? 0.078 : 0.06, pants, heavy ? 0.062 : 0.048));
-    const boot = rbox(0.115, 0.09, 0.3, mat(look.shoes ?? 0x1c1d20, 0.85),
-      ankle.x, -0.45, -0.62, 0.042);
-    boot.rotation.x = -0.18;
+    // full work boot on the pedal: toe box, sole, laces, collar —
+    // sole planted at floorboard height, toe reaching the pedal
+    const boot = buildBoot(mat(look.shoes ?? 0x1c1d20, 0.85),
+      { shaft: !!look.jeremy });
+    boot.position.set(ankle.x, -0.525, -0.545);
+    boot.rotation.x = -0.14;
     op.add(boot);
-    op.add(rbox(0.12, 0.035, 0.31, MAT.rubber, ankle.x, -0.5, -0.62, 0.016));
+  }
+  // wristwatch on the left wrist + belt keyring (same kit as the
+  // on-foot rig, so the person reads continuous seat <-> foot)
+  if (!lowDetail) {
+    const strap = new THREE.Mesh(
+      new THREE.TorusGeometry(0.052, 0.014, 8, 20), mat(0x1c1d20, 0.7));
+    strap.position.set(-0.185, 0.335, -0.44);
+    strap.rotation.set(1.1, 0, 0.5);
+    op.add(strap);
+    op.add(rbox(0.055, 0.02, 0.065, MAT.darkSteel, -0.2, 0.375, -0.46, 0.008));
+    const ring = new THREE.Mesh(
+      new THREE.TorusGeometry(0.032, 0.006, 6, 16), MAT.chrome);
+    ring.position.set(torsoW * 0.42, 0.02, -torsoD * 0.42);
+    op.add(ring);
+    op.add(box(0.016, 0.075, 0.004, MAT.chrome,
+      torsoW * 0.42, -0.055, -torsoD * 0.42));
   }
   return op;
 }
@@ -1866,6 +2185,7 @@ export function buildForklift(
   const beaconLight = new THREE.PointLight(0xff9500, 0, 9, 1.6);
   beaconLight.position.set(-0.42, 2.56, 0.66);
   group.add(beaconLight);
+  const mirrors: THREE.Mesh[] = [];
   for (const s of [-1, 1]) {
     group.add(box(0.16, 0.04, 0.04, MAT.darkSteel, s * 0.44, 2.12, -0.64)); // bracket
     group.add(rbox(0.15, 0.12, 0.09, MAT.darkSteel, s * 0.4, 2.06, -0.68, 0.02));
@@ -1876,7 +2196,19 @@ export function buildForklift(
     ));
     const mirror = rbox(0.04, 0.2, 0.13, MAT.blackPlastic, s * 0.68, 1.9, -0.7, 0.015);
     group.add(mirror);
-    group.add(box(0.015, 0.17, 0.1, MAT.mirror, s * 0.655, 1.9, -0.7));
+    // live mirror glass: plane facing the operator (normal toward
+    // cab centre), kept out of the static merge so the engine can
+    // swap in the rear render-target texture
+    const glass = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.105, 0.175),
+      MAT.mirror.clone(),
+    );
+    glass.position.set(s * 0.655, 1.9, -0.7);
+    glass.rotation.y = s < 0 ? Math.PI / 2 : -Math.PI / 2;
+    glass.userData.side = s;
+    glass.userData.fov = 62;
+    group.add(glass);
+    mirrors.push(glass);
     group.add(rbox(0.17, 0.13, 0.05, MAT.darkSteel, s * 0.36, 0.82, 1.42, 0.02));
     group.add(box(0.13, 0.09, 0.02, MAT.redLamp, s * 0.36, 0.82, 1.45));
   }
@@ -2103,6 +2435,57 @@ export function buildForklift(
     forkGroups.push(fg);
   }
 
+  // ---- modeling swarm: hardware pass (bolts, welds, gussets,
+  // seams, grease points) — the small stuff that makes a truck
+  // read as assembled steel instead of moulded plastic. All of it
+  // merges with the static body below; skipped in lowDetail.
+  if (!lowDetail) {
+    for (const s of [-1, 1]) {
+      // side-cover bolt rows top + bottom, access-door screws
+      group.add(boltRow([s * 0.558, 0.72, -0.28], [s * 0.558, 0.72, 0.84], 6, 0.013));
+      group.add(boltRow([s * 0.558, 0.32, -0.28], [s * 0.558, 0.32, 0.84], 6, 0.013));
+      // overhead-guard foot bolts + triangular gussets post->frame
+      for (const zz of [-0.62, 0.72]) {
+        group.add(boltRow(
+          [s * 0.5, 1.02, zz - 0.045], [s * 0.5, 1.02, zz + 0.045], 2, 0.014));
+        const gusset = box(0.02, 0.3, 0.3, MAT.darkSteel,
+          s * 0.5, 1.14, zz + (zz < 0 ? 0.13 : -0.13));
+        gusset.rotation.x = zz < 0 ? -0.6 : 0.6;
+        group.add(gusset);
+        group.add(weldBead(
+          [s * 0.462, 1.0, zz - 0.05], [s * 0.462, 1.0, zz + 0.05], 0.011));
+      }
+      // mast rail base welds + tilt-ram bracket bolts
+      group.add(weldBead([s * 0.44, 0.16, -0.86], [s * 0.44, 0.16, -0.7], 0.013));
+      group.add(boltRow([s * 0.575, 0.32, -0.48], [s * 0.575, 0.48, -0.48], 2, 0.013));
+      // grease nipples on the steer kingpins + lift-cylinder gland
+      group.add(cyl(0.008, 0.011, 0.035, MAT.chrome, s * 0.5, 0.52, 0.92, 8));
+      // counterweight side seam + rear panel screws
+      group.add(box(0.015, 0.02, 0.5, MAT.darkSteel, s * 0.525, 0.86, 1.12));
+      group.add(rivetLine([s * 0.4, 0.98, 1.435], [s * 0.4, 0.34, 1.435], 4, 0.01));
+      // fender edge bolts
+      group.add(boltRow([s * 0.72, 0.78, -0.82], [s * 0.72, 0.78, -0.26], 4, 0.011));
+      // hydraulic hose clamps up the guard post
+      for (const cy of [1.2, 1.55, 1.9]) {
+        const clamp = new THREE.Mesh(
+          new THREE.TorusGeometry(0.052, 0.009, 6, 16), MAT.steel);
+        clamp.position.set(s * 0.5, cy, -0.62);
+        clamp.rotation.x = Math.PI / 2;
+        group.add(clamp);
+      }
+    }
+    // dash cowl seam + gauge bezel screws, seat rail bolts
+    group.add(box(0.9, 0.015, 0.02, MAT.darkSteel, 0, 1.1, -0.74));
+    group.add(boltRow([-0.24, 0.62, 0.16], [-0.24, 0.62, 0.52], 3, 0.012));
+    group.add(boltRow([0.24, 0.62, 0.16], [0.24, 0.62, 0.52], 3, 0.012));
+    // tow-pin cotter + safety chain loop on the counterweight
+    const cotter = new THREE.Mesh(
+      new THREE.TorusGeometry(0.035, 0.008, 6, 14), MAT.chrome);
+    cotter.position.set(0.05, 0.42, 1.5);
+    cotter.rotation.y = Math.PI / 2;
+    group.add(cotter);
+  }
+
   const operator = buildOperator(operatorLook);
   operator.position.set(0, 1.08, 0.34);
   group.add(operator);
@@ -2137,17 +2520,18 @@ export function buildForklift(
   group.add(cupCan);
   mergeStaticMeshes(group, new Set<THREE.Object3D>([
     mast, operator, steerWheel, beacon, cupCan, ...frontWheels, ...rearWheels,
+    ...mirrors,
   ]));
   // work-light beams from the guard-post lamps + a soft contact
   // shadow under the truck (added after merging so they stay
   // transparent and unmerged)
   const headlightFx: THREE.Object3D[] = [];
   for (const s of [-1, 1]) {
-    const beam = headlightCone(3.4, 0.6, 0.032);
+    const beam = headlightCone(3.4, 0.55, 0.02);
     beam.position.set(s * 0.4, 2.06, -0.75);
     group.add(beam);
     headlightFx.push(beam);
-    const halo = glowSprite(0.42, 0xffe2ae, 0.4);
+    const halo = glowSprite(0.2, 0xffe2ae, 0.22);
     halo.position.set(s * 0.4, 2.06, -0.78);
     group.add(halo);
     headlightFx.push(halo);
@@ -2159,7 +2543,7 @@ export function buildForklift(
   return {
     group, mast, carriage, frontWheels, rearWheels,
     steerWheel, beacon, beaconLight, operator, loadBackrest, forkGroups, cupCan,
-    headlightFx,
+    headlightFx, mirrors,
   };
 }
 
@@ -2339,6 +2723,85 @@ export function buildFancyTrim(rig: ForkliftRig): FancyTrim {
   return { group, extras, neon: [neonA, neonB], flames, crown, underglow };
 }
 
+
+/** Modeling-swarm aircraft hardware: rivet lines along panel
+ *  breaks, pitot/static ports, antennas, fuel caps, step handles,
+ *  tie-down rings — per airframe, merged with the static body. */
+export function aircraftDetail(kind: string): THREE.Group {
+  const g = new THREE.Group();
+  if (lowDetail) return g;
+  const dark = mat(0x1c1f24, 0.5, 0.5);
+  if (kind === "quad") {
+    for (const sx of [-1, 1]) {
+      g.add(rivetLine([sx * 0.16, 0.1, -0.2], [sx * 0.16, 0.1, 0.2], 6, 0.008));
+      g.add(boltRow([sx * 0.3, 0.06, -0.3], [sx * 0.3, 0.06, 0.3], 4, 0.009));
+      // GPS puck + rear antenna whips
+      g.add(cyl(0.045, 0.055, 0.03, dark, sx * 0.08, 0.17, 0.12, 14));
+      g.add(rodBetween(new THREE.Vector3(sx * 0.1, 0.05, 0.24),
+        new THREE.Vector3(sx * 0.16, -0.16, 0.34), 0.006, dark));
+    }
+    g.add(rbox(0.2, 0.02, 0.3, dark, 0, 0.145, -0.02, 0.008)); // top plate seam
+    return g;
+  }
+  if (kind === "plane") {
+    for (const sx of [-1, 1]) {
+      // wing rivet rows + fuel cap + step handle + tie-down ring
+      g.add(rivetLine([sx * 0.18, 0.265, -0.16], [sx * 0.9, 0.265, -0.16], 10, 0.007));
+      g.add(rivetLine([sx * 0.18, 0.265, 0.06], [sx * 0.9, 0.265, 0.06], 10, 0.007));
+      const cap = cyl(0.035, 0.035, 0.012, MAT.chrome, sx * 0.55, 0.268, -0.05, 14);
+      g.add(cap);
+      g.add(rodBetween(new THREE.Vector3(sx * 0.16, -0.12, 0.28),
+        new THREE.Vector3(sx * 0.3, -0.12, 0.28), 0.011, MAT.steel));
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.03, 0.007, 6, 14), MAT.steel);
+      ring.position.set(sx * 0.82, 0.2, 0.02);
+      g.add(ring);
+      // fuselage panel rivets + exhaust stub
+      g.add(rivetLine([sx * 0.145, 0.08, -0.3], [sx * 0.145, 0.08, 0.45], 8, 0.006));
+    }
+    // pitot under the left wing + dorsal antenna + tail tie-down
+    g.add(rodBetween(new THREE.Vector3(-0.5, 0.2, -0.14),
+      new THREE.Vector3(-0.5, 0.2, -0.34), 0.007, MAT.chrome));
+    g.add(rodBetween(new THREE.Vector3(0, 0.24, 0.3),
+      new THREE.Vector3(0, 0.42, 0.38), 0.006, dark));
+    return g;
+  }
+  // helicopters (heli / bubble / huey): cabin rivets, door handles,
+  // steps, fuel cap, pitot, wire cutters, tie-downs
+  const big = kind === "huey" ? 1.35 : kind === "bubble" ? 1.05 : 1;
+  const tailZ = kind === "bubble" ? 2.3 : kind === "huey" ? 2.45 : 1.45;
+  for (const sx of [-1, 1]) {
+    g.add(rivetLine(
+      [sx * 0.27 * big, 0.18 * big, -0.42], [sx * 0.27 * big, 0.18 * big, 0.42], 9, 0.008));
+    g.add(rivetLine(
+      [sx * 0.27 * big, -0.22 * big, -0.42], [sx * 0.27 * big, -0.22 * big, 0.42], 9, 0.008));
+    // door handle + hinges
+    g.add(box(0.02, 0.025, 0.14, MAT.chrome, sx * 0.285 * big, 0.02, 0.18));
+    for (const hy of [0.24, -0.18]) {
+      g.add(box(0.025, 0.07, 0.04, dark, sx * 0.28 * big, hy * big, -0.4));
+    }
+    // cabin step + grab handle
+    g.add(rbox(0.16, 0.025, 0.3, dark, sx * 0.36 * big, -0.42 * big, 0.05, 0.01));
+    g.add(rodBetween(
+      new THREE.Vector3(sx * 0.28 * big, 0.3 * big, 0.34),
+      new THREE.Vector3(sx * 0.28 * big, -0.05, 0.34), 0.011, MAT.steel));
+    // tail boom rivet line
+    g.add(rivetLine(
+      [sx * 0.09 * big, 0.16, 0.7], [sx * 0.035, 0.3, tailZ - 0.25], 10, 0.007));
+  }
+  const fuelCap = cyl(0.05, 0.05, 0.02, MAT.chrome, 0.28 * big, 0.28 * big, 0.3, 16);
+  fuelCap.rotation.z = Math.PI / 2;
+  g.add(fuelCap);
+  // pitot on the nose + roof wire cutter + belly antenna
+  g.add(rodBetween(new THREE.Vector3(0.12, 0.05, -0.55 * big),
+    new THREE.Vector3(0.12, 0.05, -0.85 * big), 0.008, MAT.chrome));
+  const cutter = box(0.02, 0.22, 0.1, dark, 0, 0.62 * big, -0.3);
+  cutter.rotation.x = -0.35;
+  g.add(cutter);
+  g.add(rodBetween(new THREE.Vector3(0, -0.4 * big, 0.25),
+    new THREE.Vector3(0, -0.58 * big, 0.32), 0.007, dark));
+  return g;
+}
+
 // ------------------------------------------------------------------ drone
 export interface DroneRig {
   group: THREE.Group;
@@ -2456,6 +2919,7 @@ export function buildDrone(opts?: { spot?: boolean }): DroneRig {
     group.add(spot.target);
   }
   // merge the static airframe: ~40 primitives -> a handful of draws
+  group.add(aircraftDetail("quad"));
   mergeStaticMeshes(group, new Set<THREE.Object3D>([...props, gimbal]));
   return { group, props, strobe, gimbal };
 }
@@ -2710,7 +3174,10 @@ export function buildHeli(): HeliRig {
     new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0.23, -0.05),
     0.016, carbon));
   cyclic.add(rbox(0.045, 0.11, 0.055, darkTrim, 0, 0.27, -0.06, 0.015));
-  cyclic.add(ball(0.045, glove, 0.01, 0.26, -0.05));
+  const cyclicHand = buildHand(glove, 1, 0.95, 0.92);
+  cyclicHand.position.set(0.01, 0.315, -0.02);
+  cyclicHand.rotation.set(-0.5, 0.2, 0.3);
+  cyclic.add(cyclicHand);
   cyclic.add(rodBetween(
     new THREE.Vector3(0.24, 0.23, 0.17),
     new THREE.Vector3(0.03, 0.26, -0.04), 0.04, suit));
@@ -2724,7 +3191,10 @@ export function buildHeli(): HeliRig {
   const collGrip = cyl(0.026, 0.026, 0.13, darkTrim, 0, 0.16, -0.33, 10);
   collGrip.rotation.x = Math.PI / 2.4;
   collectiveLever.add(collGrip);
-  collectiveLever.add(ball(0.045, glove, 0, 0.16, -0.32));
+  const collHand = buildHand(glove, -1, 0.95, 0.92);
+  collHand.position.set(0, 0.215, -0.29);
+  collHand.rotation.set(-0.5, -0.2, -0.3);
+  collectiveLever.add(collHand);
   collectiveLever.add(rodBetween(
     new THREE.Vector3(0, 0.19, 0.01),
     new THREE.Vector3(0, 0.16, -0.3), 0.04, suit));
@@ -2735,9 +3205,9 @@ export function buildHeli(): HeliRig {
     const plate = rbox(0.09, 0.13, 0.02, carbon, 0, 0.05, 0, 0.01);
     plate.rotation.x = -0.5;
     pedal.add(plate);
-    const boot = rbox(0.075, 0.06, 0.17, mat(0x1c1a17, 0.9),
-      0, 0.03, 0.06, 0.02);
-    boot.rotation.x = -0.35;
+    const boot = buildBoot(mat(0x1c1a17, 0.9), { scale: 0.62 });
+    boot.position.set(0, 0.005, 0.1);
+    boot.rotation.x = -0.3;
     pedal.add(boot);
     cockpit.add(pedal);
     return pedal;
@@ -2921,6 +3391,7 @@ export function buildHeli(): HeliRig {
   led(0xff2222, -0.28, -0.05, -0.3);
   led(0x22ff66, 0.28, -0.05, -0.3);
   const strobe = led(0xffffff, 0, 0.46, 1.56);
+  group.add(aircraftDetail("heli"));
   mergeStaticMeshes(group, new Set<THREE.Object3D>([
     mainRotor, tailRotor, cyclic, collectiveLever, pedalL, pedalR,
     needleSpeed, needleAlt, needleColl, attitude, pilotBody, bubble,
@@ -3039,7 +3510,10 @@ function cockpitKit(
     new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0.23, -0.05),
     0.016, carbon));
   cyclic.add(rbox(0.045, 0.11, 0.055, darkTrim, 0, 0.27, -0.06, 0.015));
-  cyclic.add(ball(0.045, glove, 0.01, 0.26, -0.05));
+  const cyclicHand = buildHand(glove, 1, 0.95, 0.92);
+  cyclicHand.position.set(0.01, 0.315, -0.02);
+  cyclicHand.rotation.set(-0.5, 0.2, 0.3);
+  cyclic.add(cyclicHand);
   cyclic.add(rodBetween(
     new THREE.Vector3(0.24, 0.23, 0.17),
     new THREE.Vector3(0.03, 0.26, -0.04), 0.04, suit));
@@ -3052,7 +3526,10 @@ function cockpitKit(
   const collGrip = cyl(0.026, 0.026, 0.13, darkTrim, 0, 0.16, -0.33, 10);
   collGrip.rotation.x = Math.PI / 2.4;
   collectiveLever.add(collGrip);
-  collectiveLever.add(ball(0.045, glove, 0, 0.16, -0.32));
+  const collHand = buildHand(glove, -1, 0.95, 0.92);
+  collHand.position.set(0, 0.215, -0.29);
+  collHand.rotation.set(-0.5, -0.2, -0.3);
+  collectiveLever.add(collHand);
   collectiveLever.add(rodBetween(
     new THREE.Vector3(0, 0.19, 0.01),
     new THREE.Vector3(0, 0.16, -0.3), 0.04, suit));
@@ -3062,9 +3539,9 @@ function cockpitKit(
     const plate = rbox(0.09, 0.13, 0.02, carbon, 0, 0.05, 0, 0.01);
     plate.rotation.x = -0.5;
     pedal.add(plate);
-    const boot = rbox(0.075, 0.06, 0.17, mat(0x1c1a17, 0.9),
-      0, 0.03, 0.06, 0.02);
-    boot.rotation.x = -0.35;
+    const boot = buildBoot(mat(0x1c1a17, 0.9), { scale: 0.62 });
+    boot.position.set(0, 0.005, 0.1);
+    boot.rotation.x = -0.3;
     pedal.add(boot);
     cockpit.add(pedal);
     return pedal;
@@ -3325,6 +3802,7 @@ export function buildBubbleHeli(): HeliRig {
       o.castShadow = true;
     }
   });
+  group.add(aircraftDetail("bubble"));
   mergeStaticMeshes(group, new Set<THREE.Object3D>([
     mainRotor, tailRotor, bubble,
     kit.cyclic, kit.collectiveLever, kit.pedalL, kit.pedalR,
@@ -3552,6 +4030,7 @@ export function buildHuey(): HeliRig {
       o.castShadow = true;
     }
   });
+  group.add(aircraftDetail("huey"));
   mergeStaticMeshes(group, new Set<THREE.Object3D>([
     mainRotor, tailRotor, ...glassParts,
     kit.cyclic, kit.collectiveLever, kit.pedalL, kit.pedalR,
@@ -3740,6 +4219,7 @@ export function buildPlane(): PlaneRig {
   group.traverse((o) => {
     if (o instanceof THREE.Mesh) o.castShadow = true;
   });
+  group.add(aircraftDetail("plane"));
   mergeStaticMeshes(group, new Set<THREE.Object3D>([
     prop, elevator, rudder, aileronL, aileronR, canopy,
   ]));
@@ -4526,6 +5006,38 @@ export function buildFreight(kind: FreightKind, height: number): THREE.Group {
     placards.add(p);
   }
   g.add(placards);
+  // modeling swarm: corner edge-protectors, strap buckles and a
+  // document pouch on boxy freight (round/long loads keep their
+  // own banding) — sits on the same surface the placards use
+  if (!lowDetail && kind !== "drums" && kind !== "tires" && kind !== "long") {
+    const surfW = halfW - 0.012;
+    const surfD = halfD - 0.012;
+    const protector = mat(0x8a6a40, 0.92);
+    for (const sx of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        g.add(box(0.055, loadH * 0.96, 0.014, protector,
+          sx * (surfW - 0.028), top + loadH / 2, sz * (surfD + 0.004)));
+        g.add(box(0.014, loadH * 0.96, 0.055, protector,
+          sx * (surfW + 0.004), top + loadH / 2, sz * (surfD - 0.028)));
+      }
+      // strap buckle + tensioner on front/back faces
+      for (const sz of [-1, 1]) {
+        g.add(rbox(0.09, 0.13, 0.03, MAT.darkSteel,
+          sx * surfW * 0.66, top + loadH * 0.62, sz * (surfD + 0.012), 0.01));
+        g.add(box(0.05, 0.05, 0.014, MAT.chrome,
+          sx * surfW * 0.66, top + loadH * 0.62, sz * (surfD + 0.03)));
+      }
+    }
+    // clear document pouch beside the front placard
+    const pouch = box(0.2, 0.26, 0.012,
+      new THREE.MeshStandardMaterial({
+        color: 0xdfe8ee, roughness: 0.25, transparent: true, opacity: 0.55,
+      }), -surfW * 0.55, placardY, -(surfD + 0.008));
+    pouch.castShadow = false;
+    g.add(pouch);
+    g.add(box(0.17, 0.22, 0.006, MAT.whitePaint,
+      -surfW * 0.55, placardY, -(surfD + 0.004)));
+  }
   // engine reads these to place hazmat diamonds on the same faces
   g.userData.placardHalf = [halfW, halfD];
   g.userData.placardY = placardY;
