@@ -1323,7 +1323,7 @@ export function buildHead(look: CharacterLook): THREE.Group {
     dome.castShadow = true;
     head.add(dome);
     head.add(cyl(r * 1.42, r * 1.42, r * 0.14, MAT.whitePaint, 0, r * 0.42, 0, 26));
-    head.add(box(r * 0.34, r * 0.3, r * 1.5, MAT.whitePaint, 0, r * 1.28, 0));
+    head.add(box(r * 0.34, r * 0.26, r * 1.05, MAT.whitePaint, 0, r * 1.24, 0));
   } else if (hat === "cap") {
     const dome = new THREE.Mesh(
       new THREE.SphereGeometry(r * 1.12, 22, 12, 0, Math.PI * 2, 0, Math.PI / 2),
@@ -1337,11 +1337,22 @@ export function buildHead(look: CharacterLook): THREE.Group {
     brim.rotation.x = 0.1;
     head.add(brim);
     head.add(ball(r * 0.16, hatMat, 0, r * 1.42, r * 0.08));
-    // stitched panels
+    // stitched panels: curved seams hugging the dome (straight
+    // bars poked out through the cap — David's screenshot)
     for (const s of [-1, 1]) {
-      const seam = box(r * 0.05, r * 0.05, r * 1.7, mat(0x17181a, 0.9),
-        s * r * 0.52, r * 1.18, r * 0.08);
-      seam.rotation.x = 0.35;
+      const pts: THREE.Vector3[] = [];
+      for (let i = 0; i <= 12; i++) {
+        const phi = -1.12 + (i / 12) * 2.24;
+        pts.push(new THREE.Vector3(
+          s * r * 0.52,
+          r * 0.52 + r * 0.815 * Math.cos(phi),
+          r * 0.08 + r * 1.005 * Math.sin(phi),
+        ));
+      }
+      const seam = new THREE.Mesh(
+        new THREE.TubeGeometry(
+          new THREE.CatmullRomCurve3(pts), 16, r * 0.022, 6),
+        mat(0x17181a, 0.9));
       head.add(seam);
     }
   } else if (hat === "bucket") {
