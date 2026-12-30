@@ -19,7 +19,7 @@ import {
 // falls back to the hand-bumped date below. Bump BUILD_VERSION on
 // every edit.
 declare const __FREIGHTLIFE_BUILD__: string | undefined;
-const BUILD_VERSION = "v43";
+const BUILD_VERSION = "v44";
 const BUILD_STAMP =
   typeof __FREIGHTLIFE_BUILD__ === "string" && __FREIGHTLIFE_BUILD__
     ? `${__FREIGHTLIFE_BUILD__} · ${BUILD_VERSION}`
@@ -2386,7 +2386,12 @@ export function App() {
         .filter((p) => p.active)
         .map((p) => p.playerId === myPlayerId ? `${p.name} (you · ${p.role})` : `${p.name} (${p.role})`);
       if (!room.data.players.some((p) => p.active && p.role === "hostler")) {
-        names.push("David (AI hostler)");
+        const taken = new Set(room.data.players
+          .filter((p) => p.active).map((p) => p.character));
+        const aiHostler = ["david", "noah", "jeremy"]
+          .find((c) => !taken.has(c)) ?? "sam";
+        names.push(`${aiHostler === "sam" ? "Sam"
+          : aiHostler[0]?.toUpperCase() + aiHostler.slice(1)} (AI hostler)`);
       }
       const anyBrendon = character === "brendon" ||
         room.data.players.some((p) => p.active && p.character === "brendon");
@@ -2398,12 +2403,20 @@ export function App() {
       }
       return names;
     }
-    const names = new Set<string>([`${characterLabel} (you)`, "Marcus (AI)", "Sam (AI)", "David (AI hostler)", "Bryant", "Chantelle", ...(character === "brock" ? [] : ["Driver Brock"]), ...(character === "brendon" ? ["Damien (supervisor)"] : ["Brendon", "Jon"])]);
+    const aiHostlerName = character === "david" ? "Noah"
+      : character === "noah" ? "David" : "David";
+    const names = new Set<string>([`${characterLabel} (you)`,
+      character === "marcus" ? "Noah (AI)" : "Marcus (AI)", "Sam (AI)",
+      // you're the hostler: no AI fill-in on the crew list
+      ...(hud?.hostler ? [] : [`${aiHostlerName} (AI hostler)`]),
+      ...(character === "bryant" ? [] : ["Bryant"]), "Chantelle",
+      ...(character === "brock" ? [] : ["Driver Brock"]),
+      ...(character === "brendon" ? ["Damien (supervisor)"] : ["Brendon", "Jon"])]);
     for (const p of shift.data?.players ?? []) {
       if (!myIds.has(p.id)) names.add(p.name);
     }
     return [...names];
-  }, [shift.data, myIds, roomCode, room.data, myPlayerId, characterLabel, character]);
+  }, [shift.data, myIds, roomCode, room.data, myPlayerId, characterLabel, character, hud?.hostler]);
 
   const coopUiMode: "shift" | "rc" = roomCode ? roomMode : coopMode;
   const phase = !started || (!running && !ended)
@@ -2738,7 +2751,7 @@ export function App() {
           controls, crew) sits in a single collapsible panel. ------- */}
       <div className="pt-safe pointer-events-none absolute inset-x-0 top-0 z-20">
         {phase !== "menu" && (
-          <div className="flex items-center gap-1.5 px-2 pt-2 sm:px-3">
+          <div className="flex items-center gap-1 px-1.5 pt-2 sm:gap-1.5 sm:px-3">
             {hud?.rcMode ? (
               <div className="plate-sm flex items-baseline gap-1.5 bg-[#0e7490]/85 px-2.5 py-1 backdrop-blur-sm">
                 <span className="font-cond text-[15px] leading-none font-extrabold tracking-wide whitespace-nowrap text-white sm:text-lg">
@@ -2750,15 +2763,15 @@ export function App() {
                 </span>
               </div>
             ) : (<>
-            <div className="plate-sm flex items-baseline gap-1.5 bg-black/70 px-2.5 py-1 backdrop-blur-sm">
-              <span className="font-cond text-[10px] font-semibold tracking-[0.16em] text-orange-400">CUTOFF</span>
-              <span className={`font-cond tnum text-2xl leading-none font-bold ${hud && hud.timeLeft < 60 && running ? "text-red-400" : "text-white"}`}>
+            <div className="plate-sm flex shrink-0 items-baseline gap-1 bg-black/70 px-2 py-1 backdrop-blur-sm sm:gap-1.5 sm:px-2.5">
+              <span className="font-cond hidden text-[10px] font-semibold tracking-[0.16em] text-orange-400 min-[420px]:inline">CUTOFF</span>
+              <span className={`font-cond tnum text-xl leading-none font-bold sm:text-2xl ${hud && hud.timeLeft < 60 && running ? "text-red-400" : "text-white"}`}>
                 {hud ? fmtTime(hud.timeLeft) : "12:00"}
               </span>
             </div>
-            <div className="plate-sm min-w-0 flex-1 bg-black/70 px-2.5 py-1 backdrop-blur-sm">
+            <div className="plate-sm min-w-0 flex-1 bg-black/70 px-2 py-1 backdrop-blur-sm sm:px-2.5">
               <div className="flex items-baseline justify-between gap-2">
-                <span className="font-cond text-[10px] font-semibold tracking-[0.16em] text-orange-400">TEAM LOADS</span>
+                <span className="font-cond truncate text-[10px] font-semibold tracking-[0.16em] text-orange-400">TEAM LOADS</span>
                 <span className="font-cond tnum text-lg leading-none font-bold text-white">
                   {teamLoads}<span className="text-[var(--dim)]"> / {goal}</span>
                 </span>
@@ -2770,9 +2783,9 @@ export function App() {
                 />
               </div>
             </div>
-            <div className="plate-sm flex items-baseline gap-1.5 bg-black/70 px-2.5 py-1 backdrop-blur-sm">
-              <span className="font-cond text-[10px] font-semibold tracking-[0.16em] text-orange-400">{hud && !hud.osha ? "OSHA OFF" : "SAFETY"}</span>
-              <span className={`font-cond tnum text-2xl leading-none font-bold ${(hud?.safety ?? 100) < 70 ? "text-red-400" : (hud?.safety ?? 100) < 90 ? "text-amber-300" : "text-emerald-300"}`}>
+            <div className="plate-sm flex shrink-0 items-baseline gap-1 bg-black/70 px-2 py-1 backdrop-blur-sm sm:gap-1.5 sm:px-2.5">
+              <span className="font-cond hidden text-[10px] font-semibold tracking-[0.16em] text-orange-400 min-[420px]:inline">{hud && !hud.osha ? "OSHA OFF" : "SAFETY"}</span>
+              <span className={`font-cond tnum text-xl leading-none font-bold sm:text-2xl ${(hud?.safety ?? 100) < 70 ? "text-red-400" : (hud?.safety ?? 100) < 90 ? "text-amber-300" : "text-emerald-300"}`}>
                 {hud?.safety ?? 100}
               </span>
             </div>
@@ -3047,7 +3060,7 @@ export function App() {
 
         {phase === "playing" && hudPanel !== "none" && (
           <div className="pointer-events-auto mx-2 mt-1.5 sm:mx-3">
-            <div className="plate-sm hud-panel panel-in inline-block max-w-full px-2.5 py-2">
+            <div className="plate-sm hud-panel panel-in inline-block max-h-[46dvh] max-w-full overflow-y-auto px-2.5 py-2">
               {hudPanel === "doors" && hud && (
                 <div className="flex max-w-xl flex-wrap items-center gap-1.5">
                   {hud.myDoor > 0 && (
@@ -3642,12 +3655,12 @@ export function App() {
                     type="button"
                     aria-label="Horn"
                     onPointerDown={() => gameRef.current?.horn()}
-                    className="plate-sm h-16 w-14 bg-black/70 text-xl text-amber-300 backdrop-blur-sm active:bg-amber-400/40"
+                    className="plate-sm h-14 w-12 bg-black/70 text-xl text-amber-300 backdrop-blur-sm active:bg-amber-400/40 sm:h-16 sm:w-14"
                   >
                     <span className="leading-none">📯<span className="block text-[9px] font-bold tracking-wider">HORN [H]</span></span>
                   </button>
                 ) : (
-                  <div className="plate-sm flex h-16 w-14 items-center justify-center bg-black/70 text-center text-[10px] font-bold text-amber-200 backdrop-blur-sm">
+                  <div className="plate-sm flex h-14 w-12 items-center justify-center bg-black/70 text-center text-[10px] font-bold text-amber-200 backdrop-blur-sm sm:h-16 sm:w-14">
                     {hud.carryingBoard ? "🪵 BOARD" : "🚶 ON FOOT"}
                   </div>
                 )}
@@ -3656,7 +3669,7 @@ export function App() {
 
             {/* hydraulics + drive */}
             <div className="flex items-end gap-2">
-              {hud.mode === "drive" && (
+              {hud.mode === "drive" && hud.gameMode === "dock" && (
               <>
               <div className="flex flex-col gap-2">
                 <HoldButton
@@ -4607,7 +4620,7 @@ export function App() {
                       <div className="text-[11.5px] leading-snug text-[var(--dim)]">
                         Auto holds smooth frames; Ultra is the
                         full look on a real GPU.
-                        {hud ? ` Running: ${hud.perf.quality} · ${hud.perf.fps} fps.` : ""}
+                        {hud ? ` Running: ${hud.perf.quality} · ${hud.perf.fps} fps (menu preview — a shift runs heavier).` : ""}
                       </div>
                       <div className="mt-2 flex gap-1.5" role="group" aria-label="Graphics quality">
                         {GRAPHICS_OPTIONS.map((o) => (
@@ -5182,35 +5195,52 @@ export function App() {
 }
 
 function Gauges({ hud }: { hud: HudState }) {
+  const hostler = hud.gameMode === "hostler" ? hud.hostler : null;
   return (
-    <div className="plate-sm bg-black/70 px-3 py-1.5 backdrop-blur-sm">
-      <div className="flex items-baseline gap-3">
-        <span className="font-cond tnum text-2xl leading-none font-bold text-white">
-          {hud.speedMph.toFixed(0)}
+    <div className="plate-sm bg-black/70 px-2 py-1.5 backdrop-blur-sm sm:px-3">
+      <div className="flex items-baseline gap-2 sm:gap-3">
+        <span className="font-cond tnum text-xl leading-none font-bold text-white sm:text-2xl">
+          {hostler ? hostler.mph : hud.speedMph.toFixed(0)}
           <span className="ml-0.5 text-[11px] font-semibold text-[var(--dim)]">MPH</span>
         </span>
-        <span className="font-cond tnum text-lg leading-none font-semibold text-amber-200">
-          {hud.forkInches.toFixed(0)}″
-          <span className="ml-0.5 text-[10px] font-semibold text-[var(--dim)]">FORK</span>
-        </span>
-        <span className="font-cond tnum text-lg leading-none font-semibold text-sky-200">
-          {hud.tiltDeg >= 0 ? "+" : ""}{hud.tiltDeg.toFixed(0)}°
-          <span className="ml-0.5 text-[10px] font-semibold text-[var(--dim)]">TILT</span>
-        </span>
-        <span className="font-cond tnum text-lg leading-none font-semibold text-emerald-200">
-          {hud.sideShiftInches >= 0 ? "+" : ""}{hud.sideShiftInches.toFixed(1)}″
-          <span className="ml-0.5 text-[10px] font-semibold text-[var(--dim)]">SHIFT</span>
-        </span>
+        {hostler ? (<>
+          <span className="font-cond tnum text-base leading-none font-semibold text-amber-200 sm:text-lg">
+            {hostler.gear}
+            <span className="ml-0.5 text-[10px] font-semibold text-[var(--dim)]">GEAR</span>
+          </span>
+          <span className="font-cond tnum hidden text-base leading-none font-semibold text-sky-200 min-[420px]:inline sm:text-lg">
+            {hostler.rpm}
+            <span className="ml-0.5 text-[10px] font-semibold text-[var(--dim)]">RPM</span>
+          </span>
+          {hostler.coupled && (
+            <span className="font-cond text-base leading-none font-semibold text-emerald-200 sm:text-lg">
+              {hostler.coupled}
+            </span>
+          )}
+        </>) : (<>
+          <span className="font-cond tnum text-base leading-none font-semibold text-amber-200 sm:text-lg">
+            {hud.forkInches.toFixed(0)}″
+            <span className="ml-0.5 text-[10px] font-semibold text-[var(--dim)]">FORK</span>
+          </span>
+          <span className="font-cond tnum text-base leading-none font-semibold text-sky-200 sm:text-lg">
+            {hud.tiltDeg >= 0 ? "+" : ""}{hud.tiltDeg.toFixed(0)}°
+            <span className="ml-0.5 text-[10px] font-semibold text-[var(--dim)]">TILT</span>
+          </span>
+          <span className="font-cond tnum hidden text-base leading-none font-semibold text-emerald-200 min-[420px]:inline sm:text-lg">
+            {hud.sideShiftInches >= 0 ? "+" : ""}{hud.sideShiftInches.toFixed(1)}″
+            <span className="ml-0.5 text-[10px] font-semibold text-[var(--dim)]">SHIFT</span>
+          </span>
+        </>)}
       </div>
       <div className="mt-1 h-1.5 w-full bg-white/15">
         <div
           className="h-full bg-emerald-400"
-          style={{ width: `${Math.min(100, (hud.speedMph / 8) * 100)}%` }}
+          style={{ width: `${Math.min(100, ((hostler ? hostler.mph : hud.speedMph) / (hostler ? 28 : 8)) * 100)}%` }}
         />
       </div>
       <div className="mt-0.5 flex justify-between text-[9px] font-bold tracking-wider text-[var(--dim)]">
         <span>0</span>
-        <span>8</span>
+        <span>{hostler ? 28 : 8}</span>
       </div>
     </div>
   );
@@ -5226,11 +5256,14 @@ function HoldButton({
   tall?: boolean;
   accent?: boolean;
 }) {
+  // portrait: steer cluster + hydraulics + drive share ~360px,
+  // so every button steps down a size under sm (DRIVE used to
+  // clip off the right edge)
   const size = tall
-    ? "h-[76px] w-16 text-2xl"
+    ? "h-[68px] w-14 text-2xl sm:h-[76px] sm:w-16"
     : small
-      ? "h-[52px] w-14 text-xl"
-      : "h-16 w-16 text-2xl";
+      ? "h-[48px] w-11 text-lg sm:h-[52px] sm:w-14 sm:text-xl"
+      : "h-14 w-12 text-xl sm:h-16 sm:w-16 sm:text-2xl";
   return (
     <button
       type="button"

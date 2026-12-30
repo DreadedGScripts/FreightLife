@@ -1573,6 +1573,8 @@ export class Game {
   private mastBlend = 1; // mast assembly fades in operator view ALWAYS (David screenshot: solid mast hid the forks)
   private forkMats: THREE.MeshStandardMaterial[] = [];
   private playerTag: THREE.Sprite | null = null;
+  private walkerTag: THREE.Sprite | null = null;
+  private hostlerTag: THREE.Sprite | null = null;
   private ghostMats: Array<{
     mat: THREE.Material & { opacity: number; transparent: boolean; depthWrite: boolean };
     baseOpacity: number;
@@ -1900,6 +1902,12 @@ export class Game {
   private customerSeq = 0;
   private hudT = 0;
   private fpsEma = 60;
+  // displayed FPS: frames counted over a 0.5s window — the raw EMA
+  // jumped with refresh rate and made Settings (light menu render,
+  // 120) disagree with pause (heavy shift, 53-71) at a glance
+  private fpsDisplay = 60;
+  private fpsFrames = 0;
+  private fpsWindowT = 0;
   private lastDrawCalls = 0;
   private lastTris = 0;
   // Auto starts at step 2 (Balanced, no GTAO scene re-render) and
@@ -2436,6 +2444,7 @@ export class Game {
     const walkerLabel = nameSprite("DAVID", "#ffd27f");
     walkerLabel.position.y = 2.25;
     this.walker.group.add(walkerLabel);
+    this.walkerTag = walkerLabel;
     this.walker.group.visible = false;
     this.scene.add(this.walker.group);
 
@@ -4758,6 +4767,59 @@ export class Game {
       }
     }
     this.assignDoors();
+    this.refreshAiCrewIdentity();
+  }
+
+  /** AI fill-ins never duplicate a human's character: the AI
+   *  hostler was always David, so playing as David put two of him
+   *  on the crew (and Marcus doubled the same way). Identity =
+   *  first candidate nobody human is wearing; operator + tag swap
+   *  in place. */
+  private aiHostlerId = "david";
+  private aiMarcusId = "marcus";
+  private refreshAiCrewIdentity() {
+    const taken = new Set<string>([this.characterId]);
+    for (const r of this.remotes.values()) taken.add(r.character);
+    const hostlerId = ["david", "noah", "jeremy"]
+      .find((c) => !taken.has(c)) ?? "sam";
+    if (this.aiHostlerRig && hostlerId !== this.aiHostlerId) {
+      this.aiHostlerId = hostlerId;
+      const rig = this.aiHostlerRig;
+      const wasVisible = rig.operator.visible;
+      rig.group.remove(rig.operator);
+      const op = buildOperator(characterLook(hostlerId, 1));
+      op.position.set(0, 1.84, -0.72);
+      op.scale.setScalar(0.96);
+      op.visible = wasVisible;
+      rig.group.add(op);
+      (rig as { operator: THREE.Group }).operator = op;
+      for (const sp of rig.group.children.filter(
+        (c) => c instanceof THREE.Sprite)) rig.group.remove(sp);
+      const label = hostlerId === "sam" ? "SAM (AI)"
+        : `${(CHARACTER_NAMES[hostlerId] ?? hostlerId).toUpperCase()} (AI)`;
+      const tag = nameSprite(label, "#ffd27f");
+      tag.position.y = 4.15;
+      rig.group.add(tag);
+    }
+    const marcusId = taken.has("marcus") ? "noah" : "marcus";
+    if (marcusId !== this.aiMarcusId && this.ais.length > 0) {
+      const ai = this.ais[0];
+      if (ai) {
+        this.aiMarcusId = marcusId;
+        ai.name = marcusId.toUpperCase();
+        const rig = ai.rig;
+        rig.group.remove(rig.operator);
+        const op = buildOperator(characterLook(marcusId, 2));
+        op.position.set(0, 1.08, 0.34);
+        rig.group.add(op);
+        (rig as { operator: THREE.Group }).operator = op;
+        for (const sp of rig.group.children.filter(
+          (c) => c instanceof THREE.Sprite)) rig.group.remove(sp);
+        const tag = nameSprite(ai.name, "#ffd27f");
+        tag.position.y = 2.85;
+        rig.group.add(tag);
+      }
+    }
   }
 
   /** Spectate (David): ride along with another player — flyers
@@ -5624,6 +5686,13 @@ export class Game {
     this.lastT = now;
     if (rawDt > 0.001 && rawDt < 0.5) {
       this.fpsEma += (1 / rawDt - this.fpsEma) * 0.08;
+      this.fpsFrames += 1;
+      this.fpsWindowT += rawDt;
+      if (this.fpsWindowT >= 0.5) {
+        this.fpsDisplay = Math.round(this.fpsFrames / this.fpsWindowT);
+        this.fpsFrames = 0;
+        this.fpsWindowT = 0;
+      }
     }
     this.adaptQuality(rawDt);
     try {
@@ -6832,7 +6901,8 @@ export class Game {
           groundY(this.pos.x, this.pos.z) + 0.045;
         const off = channelH - this.forkH;
         if (Math.abs(off) > 0.004 && Math.abs(off) < 0.035) {
-          this.forkH += off * Math.min(1, dt * 5);
+          this.forkH = Math.max(FORK_MIN_H + tipDrop,
+            this.forkH + off * Math.min(1, dt * 5));
         }
       }
     }
@@ -8109,7 +8179,11 @@ export class Game {
       door.trailerGroup.rotation.z +=
         (rock - door.trailerGroup.rotation.z) * Math.min(1, dt * 4);
     }
-    rig.carriage.position.y = CARRIAGE_BASE_Y + this.forkH;
+    // visual floor guard: blade bevel (4mm) + suspension bounce
+    // (±9mm) used to dip fully-lowered blades through the floor;
+    // render them a hair proud — physics forkH is untouched
+    rig.carriage.position.y = CARRIAGE_BASE_Y +
+      Math.max(this.forkH, 0.016);
     rig.carriage.position.x = this.sideShift; // side shifter
     const fgL = rig.forkGroups[0];
     const fgR = rig.forkGroups[1];
@@ -9402,7 +9476,8 @@ export class Game {
           this.rcMode ? 0 : remote.rig.group.rotation.y,
           active.position, 0, 0, 0);
       }
-      remote.rig.carriage.position.y = CARRIAGE_BASE_Y + remote.forkH;
+      remote.rig.carriage.position.y = CARRIAGE_BASE_Y +
+        Math.max(remote.forkH, 0.016);
       remote.rig.carriage.position.x = flying ? 0 : remote.sideShift;
       remote.rig.mast.rotation.x = flying ? 0 : remote.tilt;
       if (remote.palletProp.visible) {
@@ -10116,7 +10191,15 @@ export class Game {
     const operatorView = (this.cameraMode === 2 || this.autoFpActive) &&
       !onFoot && !hostlerCam && this.gameMode !== "hostler";
     this.player.operator.visible = !operatorView && this.mode !== "foot";
-    if (this.playerTag) this.playerTag.visible = !operatorView;
+    // your own nameplate is menu dressing only — mid-shift it hung
+    // huge across the mast and blocked the forks (teammates get the
+    // overhead marker instead)
+    const showOwnTag = !this.running;
+    if (this.playerTag) {
+      this.playerTag.visible = showOwnTag && !operatorView;
+    }
+    if (this.walkerTag) this.walkerTag.visible = showOwnTag;
+    if (this.hostlerTag) this.hostlerTag.visible = showOwnTag;
     // arrow keys adjust the camera (David): Left/Right orbit around
     // the vehicle/character, Up/Down raise/lower the angle. Smooth
     // while held; counts as manual override for the auto approach cam.
@@ -13132,6 +13215,7 @@ export class Game {
   }
   setCharacter(id: string, vestIdx: number) {
     this.characterId = id;
+    this.refreshAiCrewIdentity();
     // Bryant's Bud Light rides in the cupholder while he drives
     this.player.cupCan.visible = id === "bryant";
     // face the menu camera first (drag/spin shows the rest) — a
@@ -13162,6 +13246,7 @@ export class Game {
       const label = nameSprite(id.toUpperCase(), "#ffd27f");
       label.position.y = 2.15;
       walker.group.add(label);
+      label.userData.ownTag = true;
       bodies = { op, walker, semiOp: null };
       this.characterCache.set(cacheKey, bodies);
       // keep the cache bounded; oldest non-current bodies drop out
@@ -13190,6 +13275,9 @@ export class Game {
     this.walker.group.position.y = 0;
     this.walker.group.visible = wasVisible;
     this.scene.add(this.walker.group);
+    this.walkerTag = (this.walker.group.children.find(
+      (c) => c instanceof THREE.Sprite) as THREE.Sprite | undefined)
+      ?? null;
     // hostler is a role, not a person: whoever is chosen sits in the
     // semi too (AI fill-in rig stays David)
     if (this.hostlerRig) {
@@ -13209,6 +13297,7 @@ export class Game {
       const tag = nameSprite(id.toUpperCase(), "#ffd27f");
       tag.position.y = 4.15;
       this.hostlerRig.group.add(tag);
+      this.hostlerTag = tag;
     }
     // forklift name tag follows too
     const liftSprites = this.player.group.children.filter(
@@ -14994,8 +15083,8 @@ export class Game {
           const { lx, lz } = toLocal(c.x, c.z);
           if (ci === 0) {
             // cab: full-length solid rect, push out the short way
-            const ex = hookApproach ? 1.95 : 1.3 + 1.05;
-            const ez = other.halfLen + (hookApproach ? 0.55 : 1.05);
+            const ex = hookApproach ? 2.2 : 1.3 + 1.05;
+            const ez = other.halfLen + (hookApproach ? 0.85 : 1.05);
             if (Math.abs(lx) < ex && Math.abs(lz) < ez) {
               const px = ex - Math.abs(lx);
               const pz = ez - Math.abs(lz);
@@ -15121,6 +15210,18 @@ export class Game {
         let rel = t.heading - h.heading;
         while (rel > Math.PI) rel -= Math.PI * 2;
         while (rel < -Math.PI) rel += Math.PI * 2;
+        // hard articulation stop: past ~66° backing, the van's nose
+        // corner reaches the cab/stack — she stops instead of
+        // clipping through (pull forward to straighten)
+        if (Math.abs(rel) > 1.15 && h.speed < 0) {
+          h.speed = 0;
+          if (this.elapsed > this.barkCd) {
+            this.showToast(
+              `Cab's about to kiss the van, ${this.hostlerName()} — pull forward and straighten her out`,
+              true);
+            this.barkCd = this.elapsed + 6;
+          }
+        }
         if (Math.abs(rel) > 1.12 && this.elapsed > this.barkCd) {
           this.bark("collision");
           this.showToast(`Jackknife! Pull forward and straighten her out, ${this.hostlerName()}.`, true);
@@ -16641,7 +16742,7 @@ export class Game {
         .map((j) => ({ ...j })),
       osha: this.osha,
       perf: {
-        fps: Math.round(this.fpsEma),
+        fps: this.fpsDisplay,
         drawCalls: this.lastDrawCalls,
         tris: this.lastTris,
         quality: this.qualityLabel,

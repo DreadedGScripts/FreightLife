@@ -852,7 +852,7 @@ export function nameSprite(name: string, color = "#ffffff"): THREE.Sprite {
   const sp = new THREE.Sprite(
     new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false }),
   );
-  sp.scale.set(1.9, 0.475, 1);
+  sp.scale.set(1.45, 0.36, 1); // was 1.9m — read as a billboard
   return sp;
 }
 

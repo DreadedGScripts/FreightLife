@@ -276,11 +276,12 @@ export class PostPipeline {
     this.ao.updatePdMaterial({ radius: 6 });
     this.composer.addPass(this.ao);
 
-    // threshold ~1.0: only things that actually emit (headlamps,
-    // beacons, neon, dock high-bays, the sun) bloom — bright paint
-    // and signage stay clean
+    // threshold above 1.0 and a tight radius: only things that
+    // actually emit (headlamps, beacons, neon, dock high-bays, the
+    // sun) bloom, and the halo stays on the lamp — the old
+    // 0.55/0.55 washed the whole area around every light out
     this.bloom = new UnrealBloomPass(
-      new THREE.Vector2(1280, 720), 0.55, 0.55, 0.98);
+      new THREE.Vector2(1280, 720), 0.34, 0.38, 1.05);
     this.composer.addPass(this.bloom);
 
     // ACES tonemap + sRGB, then the grade in display space where
@@ -297,7 +298,7 @@ export class PostPipeline {
     this.bloomScale = step.bloom;
     this.ao.enabled = step.ao > 0 && !menu;
     this.bloom.enabled = step.bloom > 0;
-    this.bloom.strength = menu ? 0.45 : 0.55;
+    this.bloom.strength = menu ? 0.28 : 0.34;
     if (this.lastW > 0) this.resize(this.lastW, this.lastH, this.lastPr);
   }
 
