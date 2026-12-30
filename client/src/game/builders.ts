@@ -590,10 +590,16 @@ export function buildHand(
  * ankle collar, heel counter, welt stitching, tread lugs.
  */
 export function buildBoot(
-  shoeMat: THREE.Material, opts: { shaft?: boolean; scale?: number } = {},
+  shoeMat: THREE.Material,
+  opts: { shaft?: boolean; scale?: number; leather?: boolean } = {},
 ): THREE.Group {
   const g = new THREE.Group();
   const soleMat = MAT.rubber;
+  // Jeremy's brown leather boots: plain flattened toe (no steel-cap
+  // ball reading as a clown shoe), dark laces, shaft forward enough
+  // that the pant leg stays inside it instead of poking through the
+  // front and leaving the laces crossed over black pants.
+  const leather = !!opts.leather;
   // outsole + tread lugs + heel block
   g.add(rbox(0.128, 0.034, 0.325, soleMat, 0, 0.02, -0.055, 0.016));
   for (let i = 0; i < 6; i++) {
@@ -601,41 +607,65 @@ export function buildBoot(
   }
   g.add(rbox(0.12, 0.055, 0.09, soleMat, 0, 0.032, 0.075, 0.014)); // heel
   // welt line where upper meets sole
-  g.add(rbox(0.132, 0.014, 0.33, mat(0x8a6a40, 0.9), 0, 0.042, -0.055, 0.006));
+  g.add(rbox(0.132, 0.014, 0.33,
+    mat(leather ? 0x5a4028 : 0x8a6a40, 0.9), 0, 0.042, -0.055, 0.006));
   // upper: heel counter, quarter, sloped vamp down to the toe box
   g.add(rbox(0.118, 0.115, 0.15, shoeMat, 0, 0.1, 0.045, 0.04));
   const vamp = rbox(0.115, 0.085, 0.2, shoeMat, 0, 0.082, -0.085, 0.038);
   vamp.rotation.x = 0.22;
   g.add(vamp);
-  // toe box: rounded, wider than tall, steel-toe cap sheen on top
-  g.add(ball(0.06, shoeMat, 0, 0.058, -0.185, 1.02, 0.72, 1.05));
-  g.add(ball(0.052, mat(0x3a3f46, 0.32, 0.65), 0, 0.068, -0.19, 0.95, 0.55, 0.85));
-  // ankle collar + padded rim (shaft for Jeremy's brown boots)
-  const collarH = opts.shaft ? 0.24 : 0.13;
-  g.add(cyl(0.066, 0.074, collarH, shoeMat, 0, 0.1 + collarH / 2, 0.03, 14));
+  if (leather) {
+    // plain leather toe: flattened and tucked back into the vamp,
+    // with a stitched cap seam instead of a steel-cap dome
+    g.add(ball(0.058, shoeMat, 0, 0.052, -0.172, 0.98, 0.6, 0.98));
+    const seam = new THREE.Mesh(
+      new THREE.TorusGeometry(0.052, 0.0035, 6, 20), mat(0x4a3018, 0.95));
+    seam.position.set(0, 0.055, -0.148);
+    seam.scale.set(1.05, 0.68, 1);
+    seam.castShadow = true;
+    g.add(seam);
+  } else {
+    // toe box: rounded, wider than tall, steel-toe cap sheen on top
+    g.add(ball(0.06, shoeMat, 0, 0.058, -0.185, 1.02, 0.72, 1.05));
+    g.add(ball(0.052, mat(0x3a3f46, 0.32, 0.65), 0, 0.068, -0.19, 0.95, 0.55, 0.85));
+  }
+  // ankle collar + padded rim. Jeremy's shaft tops out at ~0.22 m
+  // (a real 6-inch work boot), centred over the ankle so its front
+  // covers the shin instead of sitting behind it.
+  const collarH = opts.shaft ? 0.12 : 0.13;
+  const shaftZ = leather ? 0.012 : 0.03;
+  const shaftR = leather ? 0.07 : 0.066;
+  g.add(cyl(shaftR, shaftR + 0.008, collarH, shoeMat,
+    0, 0.1 + collarH / 2, shaftZ, 14));
   const rim = new THREE.Mesh(
-    new THREE.TorusGeometry(0.066, 0.014, 8, 18), shoeMat);
-  rim.position.set(0, 0.1 + collarH, 0.03);
+    new THREE.TorusGeometry(shaftR, 0.013, 8, 18), shoeMat);
+  rim.position.set(0, 0.1 + collarH, shaftZ);
   rim.rotation.x = Math.PI / 2;
   rim.castShadow = true;
   g.add(rim);
-  // tongue + crossed laces up the vamp
-  const tongue = rbox(0.07, 0.02, 0.16, shoeMat, 0, 0.135, -0.075, 0.008);
-  tongue.rotation.x = 0.42;
+  // tongue + crossed laces up the vamp. On the leather boot the
+  // lace run follows the tongue slope all the way to the shaft top
+  // and stays in front of the shaft; dark laces, dark eyelets.
+  const tongue = leather
+    ? rbox(0.066, 0.018, 0.17, shoeMat, 0, 0.145, -0.105, 0.008)
+    : rbox(0.07, 0.02, 0.16, shoeMat, 0, 0.135, -0.075, 0.008);
+  tongue.rotation.x = leather ? 0.52 : 0.42;
   g.add(tongue);
-  const laceMat = mat(0xc9c2b4, 0.95);
+  const laceMat = mat(leather ? 0x3a2a1a : 0xc9c2b4, 0.95);
+  const laceR = leather ? 0.0045 : 0.006;
   for (let i = 0; i < 4; i++) {
-    const ly = 0.105 + i * 0.024;
-    const lz = -0.145 + i * 0.038;
+    const ly = leather ? 0.095 + i * 0.032 : 0.105 + i * 0.024;
+    const lz = leather ? -0.152 + i * 0.028 : -0.145 + i * 0.038;
     g.add(rodBetween(
-      new THREE.Vector3(-0.038, ly, lz),
-      new THREE.Vector3(0.038, ly + 0.012, lz + 0.02), 0.006, laceMat));
+      new THREE.Vector3(-0.036, ly, lz),
+      new THREE.Vector3(0.036, ly + 0.014, lz + 0.014), laceR, laceMat));
     g.add(rodBetween(
-      new THREE.Vector3(0.038, ly, lz),
-      new THREE.Vector3(-0.038, ly + 0.012, lz + 0.02), 0.006, laceMat));
+      new THREE.Vector3(0.036, ly, lz),
+      new THREE.Vector3(-0.036, ly + 0.014, lz + 0.014), laceR, laceMat));
     // eyelets
     for (const sx of [-1, 1]) {
-      g.add(ball(0.007, MAT.chrome, sx * 0.044, ly, lz, 0.6, 1, 1));
+      g.add(ball(0.006, leather ? MAT.darkSteel : MAT.chrome,
+        sx * 0.042, ly, lz, 0.6, 1, 1));
     }
   }
   // reflective heel strip + pull loop
@@ -1118,8 +1148,10 @@ export function buildHead(look: CharacterLook): THREE.Group {
       head.add(ball(r * 0.19, mat(0x8a6a58, 0.8), s * r * 0.38, -r * 0.02, -r * 0.88, 1.05, 0.42, 0.4));
     }
   }
-  // mouth (hidden under a long beard / moustache)
-  if (!look.beardLength || look.beardLength < 0.12) {
+  // mouth (hidden under a long beard / moustache; Jeremy gets his
+  // own mouth line under the mustache below — the generic smile arc
+  // peeked out under his mustache wings like fangs)
+  if (!look.jeremy && (!look.beardLength || look.beardLength < 0.12)) {
     if (look.female) {
       head.add(ball(r * 0.24, mat(0xb04a52, 0.55), 0, -r * 0.58, -r * 0.9, 1.25, 0.42, 0.5));
     } else {
@@ -1134,19 +1166,31 @@ export function buildHead(look: CharacterLook): THREE.Group {
   }
 
   if (look.jeremy) {
-    // Driver Jeremy (reference): thick brows, big mustache, goatee
+    // Driver Jeremy (reference): thick brows, mustache, goatee.
+    // The mustache is two tapered sweeps hugging the face above the
+    // lip — the old flattened balls merged with the goatee into one
+    // black bat shape that swallowed his whole mouth. Mouth line
+    // stays visible between mustache and chin patch.
     for (const s of [-1, 1]) {
-      const brow = box(r * 0.52, r * 0.16, r * 0.12, hair,
+      const brow = box(r * 0.46, r * 0.12, r * 0.12, hair,
         s * r * 0.4, r * 0.44, -r * 0.92);
       brow.rotation.z = s * -0.12;
       head.add(brow);
-      const stache = ball(r * 0.34, hair, s * r * 0.3, -r * 0.44, -r * 0.94,
-        1.25, 0.42, 0.55);
-      stache.rotation.z = s * 0.35;
-      head.add(stache);
+      head.add(rodBetween(
+        new THREE.Vector3(s * r * 0.05, -r * 0.44, -r * 0.96),
+        new THREE.Vector3(s * r * 0.34, -r * 0.5, -r * 0.92),
+        r * 0.13, hair, r * 0.11));
+      head.add(rodBetween(
+        new THREE.Vector3(s * r * 0.34, -r * 0.5, -r * 0.92),
+        new THREE.Vector3(s * r * 0.56, -r * 0.62, -r * 0.82),
+        r * 0.11, hair, r * 0.06));
     }
-    head.add(ball(r * 0.3, hair, 0, -r * 0.78, -r * 0.78, 0.95, 1.15, 0.7));
-    head.add(ball(r * 0.2, hair, 0, -r * 1.05, -r * 0.66, 0.8, 0.9, 0.6));
+    // mouth line under the mustache
+    head.add(ball(r * 0.13, mat(0x7a4a3a, 0.7), 0, -r * 0.63, -r * 0.9,
+      1.5, 0.34, 0.42));
+    // goatee: chin patch + short tapered tip, clear of the mouth
+    head.add(ball(r * 0.26, hair, 0, -r * 0.88, -r * 0.72, 0.85, 0.85, 0.62));
+    head.add(ball(r * 0.17, hair, 0, -r * 1.06, -r * 0.62, 0.72, 0.78, 0.52));
   }
   // ---- hair
   const style = look.hairStyle ?? "short";
@@ -1328,10 +1372,11 @@ export function buildHead(look: CharacterLook): THREE.Group {
     for (const s of [-1, 1]) {
       head.add(rodBetween(
         new THREE.Vector3(s * r * 1.05, r * 0.45, r * 0.05),
-        new THREE.Vector3(s * r * 0.25, -r * 1.15, -r * 0.35),
+        new THREE.Vector3(s * r * 0.25, -r * 1.18, -r * 0.3),
         r * 0.045, mat(0x3a3826, 0.9)));
     }
-    head.add(ball(r * 0.11, mat(0x2e2c22, 0.8), 0, -r * 1.18, -r * 0.38));
+    // toggle tucked under the chin, behind the goatee
+    head.add(ball(r * 0.09, mat(0x2e2c22, 0.8), 0, -r * 1.2, -r * 0.3));
   } else if (hat === "beanie") {
     const dome = ball(r * 1.14, hatMat, 0, r * 0.48, r * 0.1, 0.98, 0.88, 1.02);
     head.add(dome);
@@ -1921,7 +1966,7 @@ export function buildOperator(look: CharacterLook = NOAH_LOOK): THREE.Group {
     // full work boot on the pedal: toe box, sole, laces, collar —
     // sole planted at floorboard height, toe reaching the pedal
     const boot = buildBoot(mat(look.shoes ?? 0x1c1d20, 0.85),
-      { shaft: !!look.jeremy });
+      { shaft: !!look.jeremy, leather: !!look.jeremy });
     boot.position.set(ankle.x - knee.x, -0.525 - knee.y, -0.545 - knee.z);
     boot.rotation.x = -0.14;
     kneeJoint.add(boot);
@@ -2219,8 +2264,20 @@ export function buildForklift(
   const mirrors: THREE.Mesh[] = [];
   for (const s of [-1, 1]) {
     group.add(box(0.16, 0.04, 0.04, MAT.darkSteel, s * 0.44, 2.12, -0.64)); // bracket
-    group.add(rbox(0.15, 0.12, 0.09, MAT.darkSteel, s * 0.4, 2.06, -0.68, 0.02));
-    group.add(box(0.12, 0.09, 0.02, MAT.headlamp, s * 0.4, 2.06, -0.735));
+    group.add(rbox(0.15, 0.12, 0.12, MAT.darkSteel, s * 0.4, 2.06, -0.69, 0.02));
+    group.add(box(0.12, 0.09, 0.02, MAT.headlamp, s * 0.4, 2.06, -0.755));
+    // lamp shield (David: block the light shining backwards):
+    // hood over the lens + side cheeks, so the emissive lens is
+    // only visible from in front of the truck, never from the
+    // operator's seat or the rear chase camera
+    const hood = box(0.17, 0.02, 0.17, MAT.darkSteel, s * 0.4, 2.135, -0.76);
+    hood.rotation.x = 0.18;
+    group.add(hood);
+    for (const cs of [-1, 1]) {
+      group.add(box(0.018, 0.13, 0.15, MAT.darkSteel,
+        s * 0.4 + cs * 0.082, 2.06, -0.76));
+    }
+    group.add(box(0.17, 0.018, 0.13, MAT.darkSteel, s * 0.4, 1.99, -0.75));
     group.add(rodBetween(
       new THREE.Vector3(s * 0.5, 1.95, -0.64), new THREE.Vector3(s * 0.66, 1.92, -0.7),
       0.014, MAT.darkSteel,
@@ -2559,11 +2616,13 @@ export function buildForklift(
   const headlightFx: THREE.Object3D[] = [];
   for (const s of [-1, 1]) {
     const beam = headlightCone(3.4, 0.55, 0.02);
-    beam.position.set(s * 0.4, 2.06, -0.75);
+    beam.position.set(s * 0.4, 2.06, -0.78);
+    beam.userData.baseOpacity = 0.02;
     group.add(beam);
     headlightFx.push(beam);
     const halo = glowSprite(0.2, 0xffe2ae, 0.22);
-    halo.position.set(s * 0.4, 2.06, -0.78);
+    halo.position.set(s * 0.4, 2.06, -0.8);
+    halo.userData.baseOpacity = 0.22;
     group.add(halo);
     headlightFx.push(halo);
   }

@@ -928,7 +928,12 @@ export function buildWarehouse(): WarehouseRig {
 
   // ---- walls
   // north wall segments between door openings (3.0m wide each)
-  const openings = DOORS.filter((d) => d.side === "north").map((d) => [d.x - 1.75, d.x + 1.75] as const).sort((a, b) => a[0] - b[0]);
+  // playable doors + modeled doors 20/27 — every semi door is a
+  // real opening into the dock, not a panel on a solid wall
+  const openings = [
+    ...DOORS.filter((d) => d.side === "north").map((d) => d.x),
+    -36, 36,
+  ].map((x) => [x - 1.75, x + 1.75] as const).sort((a, b) => a[0] - b[0]);
   let cursor = -HALL.halfW;
   const segments: Array<[number, number]> = [];
   for (const [a, b] of openings) {
@@ -937,9 +942,10 @@ export function buildWarehouse(): WarehouseRig {
   }
   if (cursor < HALL.halfW) segments.push([cursor, HALL.halfW]);
   for (const [a, b] of segments) {
-    // inset ends: corner posts own the joints, no overlapping
-    // coplanar wall corners z-fighting (David: legit building)
-    const w = b - a - 0.32;
+    // segments run 0.06 past each opening edge, tucked behind the
+    // door frame — the old 0.16 inset left a sky crack beside
+    // every door (David's screenshot)
+    const w = b - a + 0.12;
     const seg = wallBox(w, HALL.height, 0.3, "#b9bcc0", "#4d148c", (a + b) / 2, HALL.height / 2, HALL.north);
     group.add(seg);
     colliders.push({ minX: a, maxX: b, minZ: HALL.north - 0.4, maxZ: HALL.north + 0.4, top: HALL.height });
@@ -947,9 +953,13 @@ export function buildWarehouse(): WarehouseRig {
   // headers above door openings only — a full-width header band
   // overlapped the wall segments coplanar and z-fought/shimmered
   for (const [a, b] of openings) {
-    group.add(wallBox(b - a, HALL.height - 4.1, 0.3, "#b9bcc0", "#4d148c",
+    group.add(wallBox(b - a + 0.24, HALL.height - 4.1, 0.3, "#b9bcc0", "#4d148c",
       (a + b) / 2, 4.1 + (HALL.height - 4.1) / 2, HALL.north));
     solid(a, b, 4.1, HALL.height, HALL.north - 0.2, HALL.north + 0.2, "the wall");
+  }
+  for (const mx of [-36, 36]) {
+    colliders.push({ minX: mx - 1.75, maxX: mx + 1.75,
+      minZ: HALL.north - 0.4, maxZ: HALL.north + 0.4, top: HALL.height });
   }
   // south + side walls (west wall has the ramp doorway cut into it).
   // The walk-in office sits against the southwest stretch of the south
@@ -957,8 +967,10 @@ export function buildWarehouse(): WarehouseRig {
   // wall runs above the office roof and east of it.
   // south wall segments between the outbound door openings (43-46),
   // header above them; office stretch keeps its raised wall
-  const southOpenings = DOORS.filter((d) => d.side === "south")
-    .map((d) => [d.x - 1.75, d.x + 1.75] as const).sort((a, b) => a[0] - b[0]);
+  const southOpenings = [
+    ...DOORS.filter((d) => d.side === "south").map((d) => d.x),
+    -18, -6, 6, 18, 30, 36, // modeled doors, real openings too
+  ].map((x) => [x - 1.75, x + 1.75] as const).sort((a, b) => a[0] - b[0]);
   let sCursor = -28;
   const sSegments: Array<[number, number]> = [];
   for (const [a, b] of southOpenings) {
@@ -967,15 +979,19 @@ export function buildWarehouse(): WarehouseRig {
   }
   if (sCursor < HALL.halfW) sSegments.push([sCursor, HALL.halfW]);
   for (const [a, b] of sSegments) {
-    const w = b - a - 0.32;
+    const w = b - a + 0.12; // sealed seams, as north
     group.add(wallBox(w, HALL.height, 0.3, "#b4b7bb", "#ff6200",
       (a + b) / 2, HALL.height / 2, HALL.south));
     colliders.push({ minX: a, maxX: b, minZ: HALL.south - 0.4, maxZ: HALL.south + 0.4, top: HALL.height });
   }
   for (const [a, b] of southOpenings) {
-    group.add(wallBox(b - a, HALL.height - 4.1, 0.3, "#b4b7bb", "#ff6200",
+    group.add(wallBox(b - a + 0.24, HALL.height - 4.1, 0.3, "#b4b7bb", "#ff6200",
       (a + b) / 2, 4.1 + (HALL.height - 4.1) / 2, HALL.south));
     solid(a, b, 4.1, HALL.height, HALL.south - 0.2, HALL.south + 0.2, "the wall");
+  }
+  for (const mx of [-18, -6, 6, 18, 30, 36]) {
+    colliders.push({ minX: mx - 1.75, maxX: mx + 1.75,
+      minZ: HALL.south - 0.4, maxZ: HALL.south + 0.4, top: HALL.height });
   }
   group.add(wallBox(14, HALL.height - 3.6, 0.3, "#b4b7bb", "#ff6200",
     -35, 3.6 + (HALL.height - 3.6) / 2, HALL.south));
@@ -1364,8 +1380,50 @@ export function buildWarehouse(): WarehouseRig {
     envMapIntensity: 1.05,
     ...(isLowDetail() ? {} : { bumpMap: trailerBump, bumpScale: 0.45 }),
   });
+  // interior liner: paneled walls with seams, rub-rail line and
+  // scuffed lower panels, so the back/sides of the trailer read
+  // as a solid finished van from the dock — not flat grey sheets
+  // with posts floating on them (David's unloading screenshot)
   const trailerInner = new THREE.MeshStandardMaterial({
-    color: 0xd8d5cd, roughness: 0.75, metalness: 0.2, side: THREE.DoubleSide,
+    map: canvasTex(512, 256, (g, w, h) => {
+      g.fillStyle = "#cfccc2";
+      g.fillRect(0, 0, w, h);
+      for (let px = 0; px < w; px += 64) {
+        const grad = g.createLinearGradient(px, 0, px + 64, 0);
+        grad.addColorStop(0, "rgba(0,0,0,0.14)");
+        grad.addColorStop(0.18, "rgba(255,255,255,0.10)");
+        grad.addColorStop(1, "rgba(0,0,0,0.10)");
+        g.fillStyle = grad;
+        g.fillRect(px, 0, 64, h);
+        g.fillStyle = "rgba(70,68,60,0.55)";
+        g.fillRect(px, 0, 2, h);
+        // rivet rows down each panel seam
+        g.fillStyle = "rgba(90,88,80,0.8)";
+        for (let ry = 12; ry < h; ry += 28) {
+          g.beginPath(); g.arc(px + 7, ry, 2.2, 0, Math.PI * 2); g.fill();
+        }
+      }
+      // horizontal rub rail + scuffed kick zone at the bottom
+      g.fillStyle = "rgba(96,94,86,0.85)";
+      g.fillRect(0, h * 0.62, w, 5);
+      g.fillStyle = "rgba(255,255,255,0.25)";
+      g.fillRect(0, h * 0.62 + 5, w, 2);
+      const kick = g.createLinearGradient(0, h * 0.78, 0, h);
+      kick.addColorStop(0, "rgba(74,64,50,0.05)");
+      kick.addColorStop(1, "rgba(74,64,50,0.45)");
+      g.fillStyle = kick;
+      g.fillRect(0, h * 0.78, w, h * 0.22);
+      for (let i = 0; i < 46; i++) {
+        g.strokeStyle = `rgba(60,52,40,${0.10 + rnd() * 0.22})`;
+        g.lineWidth = 1 + rnd() * 2;
+        const sx = rnd() * w, sy = h * 0.55 + rnd() * h * 0.45;
+        g.beginPath();
+        g.moveTo(sx, sy);
+        g.lineTo(sx + rr(-46, 46), sy + rr(-7, 7));
+        g.stroke();
+      }
+    }, [4, 1]),
+    roughness: 0.78, metalness: 0.15, side: THREE.DoubleSide,
   });
   const trailerFloorMat = new THREE.MeshStandardMaterial({
     map: canvasTex(256, 512, (g, w, h) => {
@@ -1530,6 +1588,12 @@ export function buildWarehouse(): WarehouseRig {
     for (const bz of [1.6, 3.4, 5.2]) {
       deckBoard.add(box(2.8, 0.035, 0.12, MAT.woodDark,
         def.x, TRAILER.deckY + 0.028, (wz + dir * bz)));
+    }
+    // edge beams under the board's front/rear lips so it reads
+    // supported by the bars, not floating over the load
+    for (const bz of [1.52, 5.28]) {
+      deckBoard.add(box(2.85, 0.13, 0.09, MAT.woodDark,
+        def.x, TRAILER.deckY - 0.015, (wz + dir * bz)));
     }
     deckBoard.visible = false;
     group.add(deckBoard);
@@ -1713,8 +1777,11 @@ export function buildWarehouse(): WarehouseRig {
             def.x + s * (TRAILER.width / 2 - 0.13), h, (wz + dir * off)));
         }
       }
-      trailerGroup.add(box(0.05, 0.14, TRAILER.depth - 1.2, MAT.steel,
-        def.x + s * (TRAILER.width / 2 - 0.05), 2.35, tz));
+      // galvanized rub rail, flush with the liner — not a dark
+      // band floating across the wall
+      trailerGroup.add(box(0.04, 0.09, TRAILER.depth - 1.2,
+        mat(0xa8adb2, 0.45, 0.7),
+        def.x + s * (TRAILER.width / 2 - 0.045), 1.32, tz));
       // scuff liner
       trailerGroup.add(box(0.04, 0.5, TRAILER.depth, MAT.woodDark,
         def.x + s * (TRAILER.width / 2 - 0.04), 0.34, tz));
@@ -1741,9 +1808,11 @@ export function buildWarehouse(): WarehouseRig {
           def.x + s * (TRAILER.width / 2 - 0.035), TRAILER.height / 2 + 0.06, bz));
       }
     }
-    for (const fx of [-0.85, 0, 0.85]) {
-      trailerGroup.add(box(0.34, 0.015, TRAILER.depth - 0.6, MAT.darkSteel,
-        def.x + fx, 0.1, tz));
+    // floor wear strips where the lift tires run — worn steel,
+    // not black mats laid down the trailer
+    for (const fx of [-0.85, 0.85]) {
+      trailerGroup.add(box(0.24, 0.012, TRAILER.depth - 0.6,
+        mat(0x5c564c, 0.6, 0.45), def.x + fx, 0.098, tz));
     }
     // no swing-door panels on the trailer sides (David: removed)
     for (const s of [-1, 1]) {
@@ -1794,6 +1863,25 @@ export function buildWarehouse(): WarehouseRig {
     const nose = box(TRAILER.width, TRAILER.height, 0.08, trailerInner,
       def.x, TRAILER.height / 2 + 0.09, (wz + dir * TRAILER.depth));
     trailerGroup.add(nose);
+    // nose wall finish (the back of the trailer you unload
+    // toward): vertical posts, header rail, corner posts and a
+    // reflective tape line, all on the interior face
+    const noseFaceZ = wz + dir * (TRAILER.depth - 0.07);
+    for (const fx of [-1.16, -0.58, 0, 0.58, 1.16]) {
+      trailerGroup.add(box(0.09, TRAILER.height - 0.12, 0.05,
+        mat(0x9aa0a4, 0.5, 0.65),
+        def.x + fx, TRAILER.height / 2 + 0.06, noseFaceZ));
+    }
+    trailerGroup.add(box(TRAILER.width - 0.08, 0.14, 0.05,
+      mat(0x9aa0a4, 0.5, 0.65),
+      def.x, TRAILER.height - 0.12, noseFaceZ));
+    trailerGroup.add(box(TRAILER.width - 0.08, 0.1, 0.04,
+      mat(0x8a6a40, 0.85), def.x, 0.32, noseFaceZ));
+    for (let i = 0; i < 6; i++) {
+      trailerGroup.add(box(0.34, 0.07, 0.02,
+        mat(i % 2 ? 0xf2f0ea : 0xc0272d, 0.5),
+        def.x - 1.25 + i * 0.5, 0.58, noseFaceZ - dir * 0.02));
+    }
     // kingpin + orange centre line on EVERY trailer (David)
     const kpZ = wz + dir * (TRAILER.depth - 1.2);
     trailerGroup.add(box(1.2, 0.07, 1.5, MAT.darkSteel, def.x, -0.02, kpZ));
@@ -2652,20 +2740,29 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     knee.name = side < 0 ? "kneeL" : "kneeR";
     pivot.add(knee);
     knee.add(ball(thighR * 0.82, pantsMat, 0, 0, -0.005));
+    // Jeremy's pant leg ends over the top of his brown boot shaft
+    // (cuff at ~0.24 m, shaft top 0.22 m) instead of running down
+    // inside it and poking through the front of the shaft.
+    const shinEndY = opts.jeremy ? -0.17 : -0.32;
     knee.add(rodBetween(
-      new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, -0.32, 0.015),
+      new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, shinEndY, 0.015),
       thighR * 0.74, pantsMat, thighR * 0.58,
     ));
     // cuff (one rolled higher on Bryant)
-    const cuffY = opts.worn && side > 0 ? -0.62 : -0.71;
-    knee.add(cyl(thighR * 0.72, thighR * 0.76, 0.08, pantsMat, 0, cuffY + 0.42, 0.012, 14));
+    if (opts.jeremy) {
+      knee.add(cyl(0.074, 0.078, 0.09, pantsMat, 0, -0.145, 0.02, 14));
+    } else {
+      const cuffY = opts.worn && side > 0 ? -0.62 : -0.71;
+      knee.add(cyl(thighR * 0.72, thighR * 0.76, 0.08, pantsMat, 0, cuffY + 0.42, 0.012, 14));
+    }
     if (opts.worn) {
       pivot.add(box(0.09, 0.13, 0.02, mat(0x6e5638, 0.98),
         side * 0.03, -0.3, -thighR - 0.005));
     }
     // full work boot planted flat: sole bottom exactly at the
     // leg pivot's ground line (pivot y=0.8, boot origin -0.8)
-    const boot = buildBoot(shoeMat, { shaft: !!opts.jeremy });
+    const boot = buildBoot(shoeMat,
+      { shaft: !!opts.jeremy, leather: !!opts.jeremy });
     boot.position.set(0, -0.38, 0.015);
     knee.add(boot);
     group.add(pivot);
@@ -3787,23 +3884,67 @@ function buildTerminalSite(group: THREE.Group, airSolids: AirSolid[]) {
   group.add(box(0.4, skirtH, 32, foundMat, -HALL.halfW - 0.05, yardY / 2, -10));
   group.add(box(0.4, skirtH, 12, foundMat, -HALL.halfW - 0.05, yardY / 2, 20));
   // east end wall + north/south walls for the extension (x 42..70)
-  group.add(wallBox(0.3, HALL.height, 56, "#b9bcc0", "#4d148c", 70, HALL.height / 2, 0));
-  group.add(wallBox(28.3, HALL.height, 0.3, "#b9bcc0", "#4d148c", 56, HALL.height / 2, HALL.north));
-  group.add(wallBox(28.3, HALL.height, 0.3, "#b9bcc0", "#4d148c", 56, HALL.height / 2, HALL.south));
+  group.add(wallBox(0.3, HALL.height, 52.6, "#b9bcc0", "#4d148c", 70, HALL.height / 2, 0));
+  // extension long walls built as segments around real door
+  // openings (42..66 both sides) so the open roll-ups show the
+  // dock inside, not a black panel (David)
+  for (const wz of [HALL.north - 0.02, HALL.south + 0.02]) {
+    let cur = 41.85;
+    for (const dx of [42, 48, 54, 60, 66]) {
+      const a = dx - 1.75;
+      const b = dx + 1.75;
+      if (a > cur) {
+        group.add(wallBox(a - cur + 0.12, HALL.height, 0.3,
+          "#b9bcc0", "#4d148c", (cur + a) / 2, HALL.height / 2, wz));
+      }
+      group.add(wallBox(b - a + 0.24, HALL.height - 4.1, 0.3,
+        "#b9bcc0", "#4d148c", dx, 4.1 + (HALL.height - 4.1) / 2, wz));
+      cur = b;
+    }
+    if (cur < 70.15) {
+      group.add(wallBox(70.15 - cur + 0.12, HALL.height, 0.3,
+        "#b9bcc0", "#4d148c", (cur + 70.15) / 2, HALL.height / 2, wz));
+    }
+  }
   solid(69.8, 70.2, -1.2, HALL.height, -26, 26, "the wall");
   solid(42, 70, -1.2, HALL.height, HALL.north - 0.2, HALL.north + 0.2, "the wall");
   solid(42, 70, -1.2, HALL.height, HALL.south - 0.2, HALL.south + 0.2, "the wall");
   const doorPanel = (x: number, z: number, num: number, rotY: number) => {
-    const d = new THREE.Mesh(
-      new THREE.BoxGeometry(3.1, 3.9, 0.12),
-      new THREE.MeshStandardMaterial({ map: rollupDoorTex(num), roughness: 0.6, metalness: 0.4 }),
-    );
-    d.position.set(x, 1.95, z);
-    d.rotation.y = rotY;
-    group.add(d);
-    const bumperZ = z + (rotY === 0 ? -0.22 : 0.22);
-    for (const s of [-1, 1]) {
-      group.add(box(0.34, 0.55, 0.24, MAT.rubber, x + s * 1.35, 0.5, bumperZ));
+    // OPEN roll-up (David: all the building's semi doors open):
+    // real opening into the dock, slats rolled at the header,
+    // side tracks, number plate above. rotY 0 faces north (-z),
+    // PI faces south (+z); inside faces pass the opposite rotY.
+    const dir = rotY === 0 ? -1 : 1;
+    const g = new THREE.Group();
+    g.position.set(x, 0, z);
+    g.rotation.y = rotY;
+    // no recess panel: the opening is real, dock visible inside
+    // rolled bundle: stacked slats curling at the header
+    const slatMat = new THREE.MeshStandardMaterial({
+      map: rollupDoorTex(num), roughness: 0.6, metalness: 0.4,
+    });
+    const bundle = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.34, 0.34, 3.1, 14), slatMat);
+    bundle.rotation.z = Math.PI / 2;
+    bundle.position.set(0, 3.95, -0.05);
+    g.add(bundle);
+    const lip = new THREE.Mesh(new THREE.BoxGeometry(3.1, 0.5, 0.08), slatMat);
+    lip.position.set(0, 3.62, -0.14);
+    g.add(lip);
+    for (const sd of [-1, 1]) {
+      const track = new THREE.Mesh(
+        new THREE.BoxGeometry(0.14, 3.9, 0.16), MAT.darkSteel);
+      track.position.set(sd * 1.6, 1.95, -0.08);
+      g.add(track);
+    }
+    const plate = sign([String(num)], "#14161c", "#ffb35c", 0.9, 0.55, "#ff6200");
+    plate.position.set(0, 4.62, -0.1);
+    plate.rotation.y = Math.PI;
+    g.add(plate);
+    group.add(g);
+    const bumperZ = z + dir * 0.22;
+    for (const sd of [-1, 1]) {
+      group.add(box(0.34, 0.55, 0.24, MAT.rubber, x + sd * 1.35, 0.5, bumperZ));
     }
   };
   // North row: playable Doors 21-26 inside; modelled doors continue
@@ -3815,13 +3956,8 @@ function buildTerminalSite(group: THREE.Group, airSolids: AirSolid[]) {
   for (let i = 0; i < 6; i++) {
     const x = 36 + i * 6;
     doorPanel(x, HALL.north - 0.22, 27 + i, 0);
-    if (x > 42) { // inside face too — the east dock is real interior
-      const d = new THREE.Mesh(
-        new THREE.BoxGeometry(3.1, 3.9, 0.1),
-        new THREE.MeshStandardMaterial({ map: rollupDoorTex(27 + i), roughness: 0.6, metalness: 0.4 }),
-      );
-      d.position.set(x, 1.95, HALL.north + 0.22);
-      group.add(d);
+    if (x > 42) { // inside face too — open, same as outside
+      doorPanel(x, HALL.north + 0.22, 27 + i, Math.PI);
     }
     if (i >= 4) pupTrailer(group, x, HALL.north - 4.63, 0, 0xffffff, `P-22${31 + i}`, airSolids);
   }
@@ -3832,15 +3968,7 @@ function buildTerminalSite(group: THREE.Group, airSolids: AirSolid[]) {
     const x = -24 + i * 6;
     if ([41, 43, 45, 47, 49].includes(41 + i)) continue; // playable outbound
     doorPanel(x, HALL.south + 0.22, 41 + i, Math.PI);
-    {
-      const d = new THREE.Mesh(
-        new THREE.BoxGeometry(3.1, 3.9, 0.1),
-        new THREE.MeshStandardMaterial({ map: rollupDoorTex(41 + i), roughness: 0.6, metalness: 0.4 }),
-      );
-      d.position.set(x, 1.95, HALL.south - 0.22);
-      d.rotation.y = Math.PI;
-      group.add(d);
-    }
+    doorPanel(x, HALL.south - 0.22, 41 + i, 0); // inside face, open
     if ([48].includes(x)) {
       pupTrailer(group, x, HALL.south + 4.63, Math.PI, 0xf2f0ea, `P-23${Math.abs(x)}`, airSolids);
     }

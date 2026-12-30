@@ -244,6 +244,13 @@ export interface HudState {
   seatbelt: boolean;
   camera: string;
   actionLabel: string | null;
+  // hostler on-foot procedure: separate labelled options, each
+  // with its own key (David: glad hands / chocks / kingpin were
+  // confused as one contextual prompt)
+  hostlerOptions: Array<{
+    id: string; key: string; label: string; sub: string;
+    done: boolean; next: boolean;
+  }>;
   actionProgress: number;
   // contextual "Press [key] to ..." prompt with the player's current bind
   prompt: { key: string; text: string } | null;
@@ -1713,7 +1720,7 @@ export class Game {
   private hostlerRig!: HostlerRig;
   private aiHostlerRig!: HostlerRig;
   private aiHostlerOn = false;
-  private aiHostlerState = { x: -22, z: -40, heading: -Math.PI / 2, speed: 0, leg: 0, pauseT: 3, t: 0, jx: 0, jz: 0 };
+  private aiHostlerState = { x: -22, z: -52, heading: -Math.PI / 2, speed: 0, leg: 0, pauseT: 3, t: 0, jx: 0, jz: 0 };
   private yardTrailers: YardTrailer[] = [];
   private hostler = {
     x: -6, z: -52, heading: Math.PI / 2, speed: 0, steer: 0,
@@ -1722,13 +1729,14 @@ export class Game {
     beepT: 0, crashCd: 0, prevSpeed: 0, gear: 0, rpm: 900,
   };
   // coupling / disconnect animation state (David): back under the
-  // nose, hook up — jaws swing shut, apron settles onto the plate,
-  // trailer eases the last bit onto the fifth wheel, clunk. No
-  // kingpin line-up mechanic (removed: it walled him out). On drop
-  // the character reaches under and pulls the release handle.
+  // nose and press SPACE himself (David: no auto-hookup) — the
+  // SEMI slides back under the apron, fifth wheel wedging under
+  // the nose until the kingpin drops into the jaws, clunk. The
+  // trailer never slides to the truck. On drop the character
+  // reaches under and pulls the release handle.
   private coupleAnim: {
-    t: number; trailer: YardTrailer;
-    sx: number; sz: number; dx: number; dz: number;
+    t: number; dur: number; trailer: YardTrailer;
+    sx: number; sz: number; dx: number; dz: number; // semi slide
   } | null = null;
   private releaseAnim: { t: number } | null = null;
   // tug test (David: "tug test isnt working"): the old step was
@@ -1754,11 +1762,12 @@ export class Game {
   private mirrorFrame = 0;
   private dispatchQueue: DispatchJob[] = [];
   private dispatchSeq = 0;
-  private aiDispatch: {
-    id: string; t: number; dur: number;
-    sx: number; sz: number; sh: number; // AI start pose
-    dx: number; dz: number; // trailer destination centre
-  } | null = null;
+  // AI dispatch job in progress: timer only. David: skip the AI
+  // hostler hookup maneuvers — the scripted drive-to/back-under/
+  // tow/back-in cut straight through the building and behind the
+  // docked trailers. He works his north-apron loop bobtail and
+  // the trailer is simply spotted/pulled when the job timer ends.
+  private aiDispatch: { id: string; t: number; dur: number } | null = null;
   private spotGuide: THREE.Group | null = null;
   private destBeacon: THREE.Group | null = null;
   private rearGuides: THREE.Mesh[] = [];
@@ -2854,10 +2863,15 @@ export class Game {
     }
     if (k === this.binds.mount && !this.droneMode) this.toggleMount();
     if ((k === " " || k === "enter") && !this.droneMode) this.pressAction();
-    // X works the hostler procedure too (tug / hook-up / release
-    // pull on foot) — side-shift is a forklift bind, unused here
-    if (k === "x" && this.gameMode === "hostler" && !this.droneMode) {
-      this.pressAction();
+    // Hostler procedure keys (David: separate options, not one
+    // confused prompt): G glad hands, X wheel chocks, K kingpin
+    // release — SPACE stays crank / hook / tug. In the cab X still
+    // works the main action (tug / hook-up).
+    if (this.gameMode === "hostler" && !this.droneMode) {
+      if (this.hostler.onFoot && k === "g") this.pressHostlerOption("glad");
+      else if (this.hostler.onFoot && k === "x") this.pressHostlerOption("chock");
+      else if (this.hostler.onFoot && k === "k") this.pressHostlerOption("kingpin");
+      else if (!this.hostler.onFoot && k === "x") this.pressAction();
     }
   };
   private onKeyUp = (e: KeyboardEvent) => {
@@ -3893,20 +3907,67 @@ export class Game {
       can.quaternion.copy(q.invert());
     }
   }
+  /** Block headlights shining backwards (David): halo sprites
+   *  always face the camera, so ungated they glow just as hard
+   *  from behind the truck — one blinding white square over the
+   *  operator. Fade every lift/semi halo + beam by how head-on
+   *  the camera is to the lamp: full from in front, gone from
+   *  behind or the side. The real spotlight is untouched. */
+  private updateHeadlightFx(operatorView: boolean) {
+    const cam = this.camera.position;
+    const fadeRig = (
+      group: THREE.Group, fxList: THREE.Object3D[], hideAll: boolean,
+    ) => {
+      if (!group.visible) return;
+      const h = group.rotation.y;
+      const fwdX = -Math.sin(h), fwdZ = -Math.cos(h);
+      const dx = cam.x - group.position.x;
+      const dz = cam.z - group.position.z;
+      const dist = Math.max(0.001, Math.hypot(dx, dz));
+      // 1 = camera dead ahead of the lamps, -1 = dead behind
+      const facing = (dx * fwdX + dz * fwdZ) / dist;
+      const smooth = (a: number, b: number, x: number) => {
+        const t = THREE.MathUtils.clamp((x - a) / (b - a), 0, 1);
+        return t * t * (3 - 2 * t);
+      };
+      const haloK = smooth(0.02, 0.55, facing);
+      const beamK = 0.12 + 0.88 * smooth(-0.3, 0.3, facing);
+      for (const fx of fxList) {
+        const base = (fx.userData.baseOpacity as number) ?? 0.2;
+        const isSprite = fx.type === "Sprite";
+        const k = isSprite ? haloK : beamK;
+        fx.visible = !hideAll && k > 0.01;
+        const m = (fx as THREE.Mesh | THREE.Sprite).material as
+          THREE.Material & { opacity: number };
+        if (m) m.opacity = base * k;
+      }
+    };
+    fadeRig(this.player.group, this.player.headlightFx, operatorView);
+    if (this.brockLift) {
+      fadeRig(this.brockLift.group, this.brockLift.headlightFx, false);
+    }
+    for (const ai of this.ais) {
+      fadeRig(ai.rig.group, ai.rig.headlightFx, false);
+    }
+    for (const remote of this.remotes.values()) {
+      fadeRig(remote.rig.group, remote.rig.headlightFx, false);
+      fadeRig(remote.hostlerRig.group, remote.hostlerRig.headlightFx, false);
+    }
+    if (this.hostlerRig) {
+      fadeRig(this.hostlerRig.group, this.hostlerRig.headlightFx,
+        this.gameMode === "hostler" && operatorView);
+    }
+    if (this.aiHostlerRig) {
+      fadeRig(this.aiHostlerRig.group, this.aiHostlerRig.headlightFx, false);
+    }
+    for (const tr of this.traffic) {
+      if (tr.active) fadeRig(tr.rig.group, tr.rig.headlightFx, false);
+    }
+  }
   private updateGhostLift(dt: number, operatorView: boolean) {
     // your own beams/halos hide in operator view: you're sitting
     // behind the lamps and they only wash/flash the frame (David);
     // the real spotlight stays on and still lights the freight
-    // halos only when the camera can actually see the lamp faces:
-    // from behind (rear chase) the two additive sprites merged into
-    // one blinding white square over the operator (David)
-    const fwdX = -Math.sin(this.heading), fwdZ = -Math.cos(this.heading);
-    const camAhead = (this.camera.position.x - this.pos.x) * fwdX +
-      (this.camera.position.z - this.pos.z) * fwdZ > -0.5;
-    for (const fx of this.player.headlightFx) {
-      fx.visible = !operatorView &&
-        (fx.type !== "Sprite" || camAhead);
-    }
     const flash = operatorView
       ? 0.95 + Math.sin(this.elapsed * 4) * 0.35 : 0.35;
     for (const m of this.forkMats) {
@@ -3950,6 +4011,9 @@ export class Game {
       // a ghost truck casts no shadow; forks keep theirs
       g.mesh.castShadow = ghosted ? false : g.castShadow;
     }
+    // after the ghost loop so its opacity writes don't undo the
+    // directional headlight fade
+    this.updateHeadlightFx(operatorView);
   }
   toggleSeatbelt() {
     this.seatbelt = !this.seatbelt;
@@ -4058,7 +4122,10 @@ export class Game {
       // out to chase. C / V are the way out of the operator shot.
       if ((this.autoFpActive ||
            (this.cameraMode === 2 && this.gameMode === "dock" &&
-            this.mode === "drive"))) {
+            this.mode === "drive") ||
+           (this.cameraMode === 2 && this.gameMode === "hostler" &&
+            !this.hostler.onFoot))) {
+        // first-person head look: drag checks the mirrors (David)
         this.focusYaw = THREE.MathUtils.clamp(
           this.focusYaw - dx * 0.005, -1.4, 1.4);
         this.focusPitch = THREE.MathUtils.clamp(
@@ -4139,6 +4206,18 @@ export class Game {
   };
 
   /** Get off / back on the lift, OSHA-style: parked, forks down, no load. */
+  /** Put the walking camera straight behind the walker at once —
+   *  no lerp swing through the rig from wherever the cab/chase
+   *  camera was parked when he got out. */
+  private snapFootCam() {
+    const dist = THREE.MathUtils.clamp(this.camDist * 0.62, 3.4, 7.5);
+    const pitch = 0.42;
+    this.camPos.set(
+      this.footPos.x + Math.sin(this.footCamYaw) * dist * Math.cos(pitch),
+      this.footPos.y + 1.6 + dist * Math.sin(pitch),
+      this.footPos.z + Math.cos(this.footCamYaw) * dist * Math.cos(pitch),
+    );
+  }
   toggleMount() {
     if (!this.running || this.action) return;
     if (this.gameMode === "hostler") {
@@ -4171,8 +4250,16 @@ export class Game {
         );
         this.footHeading = h.heading;
         this.footCamYaw = h.heading;
+        this.cameraMode = 0; // walking cam, whatever the cab was in
+        this.camYaw = 0;
+        this.camPitch = 0.42;
+        this.focusYaw = 0;
+        this.focusPitch = 0;
+        this.hostlerManualT = 0;
+        this.footCamDragT = 0;
+        this.snapFootCam();
         this.walker.group.visible = true;
-        this.showToast("On foot — crank gear, glad hands, chocks with SPACE", false);
+        this.showToast("On foot — crank [SPACE] · glad hands [G] · chocks [X] · kingpin [K]", false);
       }
       this.emitHud();
       return;
@@ -4222,6 +4309,13 @@ export class Game {
     );
     this.footHeading = this.heading;
     this.footCamYaw = this.heading;
+    this.cameraMode = 0;
+    this.camYaw = 0;
+    this.camPitch = 0.42;
+    this.focusYaw = 0;
+    this.focusPitch = 0;
+    this.footCamDragT = 0;
+    this.snapFootCam();
     this.walker.group.visible = true;
     this.player.operator.visible = false;
     this.audio.clank();
@@ -4863,6 +4957,17 @@ export class Game {
       this.showToast("👁 Back to your own view", false);
     }
     this.emitHud();
+  }
+
+  /** One labelled hostler procedure option (glad/chock/kingpin/
+   *  crank) — same path for its key and its HUD button. */
+  pressHostlerOption(id: string) {
+    if (!this.running || this.coupleAnim || this.releaseAnim) return;
+    const opt = this.hostlerOptions().find((o) => o.id === id);
+    if (opt) {
+      opt.run();
+      this.emitHud();
+    }
   }
 
   pressAction() {
@@ -6415,6 +6520,52 @@ export class Game {
             p.z = b.minZ - r; // inside the box: step back out north
           }
         }
+      }
+      // semi + yard trailers are solid on foot (was: walk straight
+      // through the rig). Rect push-out in each vehicle's frame;
+      // procedure spots (crank/nose/chocks/release) sit just
+      // outside these rects, still inside their prompt radius.
+      // Circle-vs-rect with rounded corners: he slides along the
+      // rig instead of getting snapped around square corners, and
+      // the rects hug the bodywork so the crank / nose / chock /
+      // release spots are standable, not inside the collision
+      // (David: walking around felt weird — the old square rect
+      // shoved him out of every procedure spot).
+      const rectPush = (
+        cx: number, cz: number, heading: number,
+        halfW: number, minLz: number, maxLz: number,
+      ) => {
+        const c = Math.cos(heading);
+        const sn = Math.sin(heading);
+        const dx = p.x - cx;
+        const dz = p.z - cz;
+        let lx = dx * c - dz * sn;
+        let lz = dx * sn + dz * c;
+        const qx = THREE.MathUtils.clamp(lx, -halfW, halfW);
+        const qz = THREE.MathUtils.clamp(lz, minLz, maxLz);
+        const ex = lx - qx;
+        const ez = lz - qz;
+        const d2 = ex * ex + ez * ez;
+        if (d2 > 0.0001) {
+          if (d2 >= r * r) return;
+          const d = Math.sqrt(d2);
+          lx = qx + (ex / d) * r;
+          lz = qz + (ez / d) * r;
+        } else {
+          // centre inside the rect: out the nearest face, plus r
+          const px = halfW - Math.abs(lx);
+          const pz = Math.min(lz - minLz, maxLz - lz);
+          if (px < pz) lx = Math.sign(lx || 1) * (halfW + r);
+          else lz = (lz - minLz < maxLz - lz) ? minLz - r : maxLz + r;
+        }
+        p.x = cx + lx * c + lz * sn;
+        p.z = cz - lx * sn + lz * c;
+      };
+      const h = this.hostler;
+      rectPush(h.x, h.z, h.heading, 1.24, -4.55, 3.3);
+      for (const t of this.yardTrailers) {
+        if (!t.group.visible || t.spot === "offsite") continue;
+        rectPush(t.x, t.z, t.heading, 1.3, -t.halfLen + 0.05, t.halfLen - 0.02);
       }
       return;
     }
@@ -10259,11 +10410,11 @@ export class Game {
         }
         if (best > 9) coupleTarget = null;
       }
-      const wantBacking = !manual && !!t && h.speed < -0.12 ? 1 : 0;
-      const wantCouple = !manual && !!coupleTarget &&
+      const wantBacking = !manual && h.speed < -0.12 ? 1 : 0;
+      const wantCouple = !manual && !t && !!coupleTarget &&
         (h.speed < -0.05 ||
-          Math.hypot(h.x - coupleTarget.x, h.z - coupleTarget.z) < 7) ? 1 : 0;
-      const ease = 1 - Math.exp(-2.2 * dt);
+          Math.hypot(h.x - coupleTarget.x, h.z - coupleTarget.z) < 4.5) ? 1 : 0;
+      const ease = 1 - Math.exp(-3.4 * dt);
       this.backingBlend += (wantBacking - this.backingBlend) * ease;
       this.coupleBlend += (wantCouple - this.coupleBlend) * ease;
       const bb = this.backingBlend;
@@ -10285,15 +10436,35 @@ export class Game {
       let look = new THREE.Vector3(
         rigCx + fx * 4, RAMP.yardY + 1.4, rigCz + fz * 4);
       if (bb > 0.01 && t) {
+        // Backup camera (David): frame ONLY the area she's backing
+        // into — trailer rear + target spot, from a front-quarter
+        // relative to the TRAILER (tractor-relative framing swung
+        // the rear out of frame when jackknifed, and a far target
+        // dragged the look point off the trailer entirely).
         const tgt = job && h.coupled === this.yardTrailers[job.trailer]
           ? { x: job.x, z: job.z } : rear;
+        const tfx = -Math.sin(t.heading), tfz = -Math.cos(t.heading);
+        const trx = Math.cos(t.heading), trz = -Math.sin(t.heading);
+        const toTgt = Math.hypot(tgt.x - rear.x, tgt.z - rear.z);
+        const frameD = THREE.MathUtils.clamp(15 + toTgt * 0.55, 16, 30);
         const backPos = new THREE.Vector3(
-          rear.x + fx * 17 + rx * 10.5,
-          RAMP.yardY + 11.5,
-          rear.z + fz * 17 + rz * 10.5);
+          rear.x + tfx * frameD * 0.82 - trx * frameD * 0.52,
+          RAMP.yardY + frameD * 0.52,
+          rear.z + tfz * frameD * 0.82 - trz * frameD * 0.52);
+        const lookW = THREE.MathUtils.clamp(0.42 - toTgt * 0.008, 0.12, 0.42);
         const backLook = new THREE.Vector3(
-          rear.x * 0.55 + tgt.x * 0.45, RAMP.yardY + 1.2,
-          rear.z * 0.55 + tgt.z * 0.45);
+          rear.x * (1 - lookW) + tgt.x * lookW, RAMP.yardY + 1.1,
+          rear.z * (1 - lookW) + tgt.z * lookW);
+        desired.lerp(backPos, bb);
+        look.lerp(backLook, bb);
+      } else if (bb > 0.01 && !t && !coupleTarget) {
+        // bobtail reversing: front-quarter on the fifth wheel /
+        // rear of the tractor — where she's actually going
+        const backPos = new THREE.Vector3(
+          h.x + fx * 13 - rx * 8, RAMP.yardY + 8,
+          h.z + fz * 13 - rz * 8);
+        const backLook = new THREE.Vector3(
+          h.x - fx * 3.5, RAMP.yardY + 1.0, h.z - fz * 3.5);
         desired.lerp(backPos, bb);
         look.lerp(backLook, bb);
       }
@@ -10303,10 +10474,12 @@ export class Game {
           x: (fw.x + coupleTarget.x) / 2,
           z: (fw.z + coupleTarget.z) / 2,
         };
+        // driver-side view: fifth wheel sliding under the apron
+        // and the kingpin both in frame
         const couplePos = new THREE.Vector3(
-          mid.x + rx * 8.5 + fx * 3.5,
-          RAMP.yardY + 6.2,
-          mid.z + rz * 8.5 + fz * 3.5);
+          mid.x - rx * 8.5 + fx * 3.5,
+          RAMP.yardY + 5.6,
+          mid.z - rz * 8.5 + fz * 3.5);
         const coupleLook = new THREE.Vector3(mid.x, RAMP.yardY + 1.0, mid.z);
         desired.lerp(couplePos, cb);
         look.lerp(coupleLook, cb);
@@ -10454,26 +10627,49 @@ export class Game {
       this.autoFpOverride = false;
     }
     if (this.cameraMode === 2 && hostlerCam && !this.hostler.onFoot) {
-      // cab view: seated at the driver's head (left of centre, behind
-      // the wheel), over the hood; reversing checks down the left side
-      // of the trailer instead of through the van
+      // First-person cab (David: see the mirrors, back up in FP).
+      // Eye sits back at the driver's head with a wide lens so
+      // both mirror housings are in frame; reversing glances at
+      // the LEFT mirror (its live feed shows the trailer side +
+      // rear) instead of swinging the view through the cab back
+      // wall into the trailer nose. Drag = head look, check the
+      // right mirror yourself.
       const h = this.hostler;
       const fx = -Math.sin(h.heading);
       const fz = -Math.cos(h.heading);
       const rx = Math.cos(h.heading);
       const rz = -Math.sin(h.heading);
       const eye = new THREE.Vector3(
-        h.x + fx * 0.72 - rx * 0.48, RAMP.yardY + 2.5,
-        h.z + fz * 0.72 - rz * 0.48);
-      const look = h.speed < -0.15 && h.coupled
-        ? (() => {
-            const side = this.trailerPoint(h.coupled, -2.6, h.coupled.halfLen);
-            return new THREE.Vector3(side.x, RAMP.yardY + 1.5, side.z);
-          })()
-        : new THREE.Vector3(h.x + fx * 18, RAMP.yardY + 1.15, h.z + fz * 18);
+        h.x + fx * 0.42 - rx * 0.52, RAMP.yardY + 2.56,
+        h.z + fz * 0.42 - rz * 0.52);
+      const wantFov = portrait ? 78 : 68;
+      if (Math.abs(this.camera.fov - wantFov) > 0.1) {
+        this.camera.fov += (wantFov - this.camera.fov) *
+          Math.min(1, dt * 6);
+        this.camera.updateProjectionMatrix();
+      }
+      this.backingBlend +=
+        ((h.speed < -0.12 ? 1 : 0) - this.backingBlend) *
+        Math.min(1, dt * 3.2);
+      const bb = this.backingBlend;
+      // forward look over the hood; reversing look glances left
+      // at the mirror + down the trailer's left side
+      const fwdLook = new THREE.Vector3(
+        h.x + fx * 18 - rx * 0.4, RAMP.yardY + 1.5,
+        h.z + fz * 18 - rz * 0.4);
+      const mirrorLook = new THREE.Vector3(
+        h.x + fx * 4.2 - rx * 3.1, RAMP.yardY + 2.15,
+        h.z + fz * 4.2 - rz * 3.1);
+      const look = fwdLook.lerp(mirrorLook, bb);
+      if (this.focusYaw !== 0 || this.focusPitch !== 0) {
+        const dir = look.clone().sub(eye);
+        dir.applyAxisAngle(new THREE.Vector3(0, 1, 0), this.focusYaw);
+        dir.y += this.focusPitch * 6;
+        look.copy(eye).add(dir);
+      }
       this.camera.position.copy(eye);
       this.camPos.copy(eye);
-      this.camLook.lerp(look, 1 - Math.exp(-8 * dt));
+      this.camLook.lerp(look, 1 - Math.exp(-9 * dt));
       this.camera.lookAt(this.camLook);
       this.hostlerRig.operator.visible = false; // no head in the lens
       this.updateGhostLift(dt, false);
@@ -14126,7 +14322,8 @@ export class Game {
     if (!q || !vehicle) return;
     this.mirrorFrame += 1;
     const menuSlow = !this.running;
-    if (this.mirrorFrame % (menuSlow ? 6 : q.every) !== 0) return;
+    const cabFp = vehicle === "semi" && this.cameraMode === 2;
+    if (this.mirrorFrame % (menuSlow ? 6 : cabFp ? 1 : q.every) !== 0) return;
     const feeds = this.mirrorFeeds.filter((f) => f.vehicle === vehicle);
     if (feeds.length === 0) return;
     const feed = feeds[this.mirrorIdx % feeds.length];
@@ -14148,16 +14345,16 @@ export class Game {
     const heading = vehicle === "semi" ? this.hostler.heading : this.heading;
     const rear = { x: Math.sin(heading), z: Math.cos(heading) };
     const right = { x: Math.cos(heading), z: -Math.sin(heading) };
-    const out = vehicle === "semi" ? 0.3 : 0.38;
+    const out = vehicle === "semi" ? 0.13 : 0.38;
     const pos = new THREE.Vector3();
     feed.mesh.getWorldPosition(pos);
     pos.x += right.x * feed.side * 0.07 + rear.x * 0.04;
     pos.z += right.z * feed.side * 0.07 + rear.z * 0.04;
     feed.cam.position.copy(pos);
     const look = new THREE.Vector3(
-      pos.x + rear.x * Math.cos(out) + right.x * feed.side * Math.sin(out),
-      pos.y - 0.55,
-      pos.z + rear.z * Math.cos(out) + right.z * feed.side * Math.sin(out),
+      pos.x + (rear.x * Math.cos(out) + right.x * feed.side * Math.sin(out)) * 14,
+      pos.y - 2.4,
+      pos.z + (rear.z * Math.cos(out) + right.z * feed.side * Math.sin(out)) * 14,
     );
     feed.cam.lookAt(look);
     // hide HUD-world helpers + the glass itself for the mirror pass
@@ -14392,6 +14589,9 @@ export class Game {
       const chock = t.group.getObjectByName(name);
       if (chock) chock.visible = t.chocked;
     }
+    // stowed nose coils disappear once glad hands are hooked up
+    const coils = t.group.getObjectByName("gladCoils");
+    if (coils) coils.visible = !t.gladHands;
   }
   private hostlerJobLabel(): string {
     const job = this.hostlerJobs[this.hostler.jobIdx];
@@ -14436,7 +14636,9 @@ export class Game {
           ? `Connect glad hands + light cord at ${t.num}'s nose [SPACE]`
           : `Gear up — get out [${mount}] and hook glad hands + light cord on ${t.num}`;
       }
-      if (t.chocked) return `Pull the chocks on ${t.num} [SPACE by the rear wheels]`;
+      if (t.chocked) return h.onFoot
+        ? `Pull the wheel chocks on ${t.num} [SPACE at the rear wheels]`
+        : `Glad hands on — get out [${mount}], pull ${t.num}'s chocks at the rear wheels`;
       if (t.gearDown) return `Landing gear is still down on ${t.num} — crank it up before you roll`;
       // backing guidance: offset + angle in the target's frame
       const dx = t.x - job.x;
@@ -14449,18 +14651,20 @@ export class Game {
       const deg = Math.abs(THREE.MathUtils.radToDeg(dh));
       const off = Math.hypot(dx, dz);
       if (off < 0.55 && deg < 2.6) {
-        return `${t.num} is square at ${job.toLabel} ✓ — set brakes, get out [${mount}]: gear down, disconnect, chock`;
+        return h.onFoot
+          ? `${t.num} square ✓ — chock rear wheels, glad hands off at the nose, gear down at the crank, then pull the release (driver side)`
+          : `${t.num} is square at ${job.toLabel} ✓ — set brakes, get out [${mount}] to unhook: chocks, glad hands, gear, release`;
       }
       const side = Math.abs(lat) < 0.3 ? "centred" : lat > 0 ? `${lat.toFixed(1)}m right` : `${(-lat).toFixed(1)}m left`;
       return `Back ${t.num} into ${job.toLabel}: ${Math.abs(lon).toFixed(1)}m out, ${side}, ${deg.toFixed(0)}° crooked — slow, watch the swing`;
     }
     if (h.coupled) return `You're hooked to ${h.coupled.num} — dispatch wants ${t.num} in ${t.spot} → ${job.toLabel}`;
-    if (h.onFoot) return `On foot — crank / glad hands / chocks [SPACE], back in the cab [${mount}]`;
+    if (h.onFoot) return `On foot — crank [SPACE] · glad hands [G] · chocks [X] · kingpin [K], back in the cab [${mount}]`;
     const fw = this.fifthWheelPos();
     const kp = this.trailerKingpin(t);
     const kd = Math.hypot(fw.x - kp.x, fw.z - kp.z);
     if (kd < 9) {
-      return `Back under ${t.num}'s nose and hook up [SPACE] (${kd.toFixed(1)}m, ${t.weightLb.toLocaleString()} lb ${t.loadState})`;
+      return `Back under ${t.num}'s nose — she connects when the fifth wheel hits the kingpin (${kd.toFixed(1)}m, ${t.weightLb.toLocaleString()} lb ${t.loadState})`;
     }
     return `Dispatch: ${t.num} in ${t.spot} → ${job.toLabel} (${t.weightLb.toLocaleString()} lb, ${t.loadState}). Back under its nose and hook up`;
   }
@@ -14470,78 +14674,142 @@ export class Game {
     const s = Math.sin(t.heading);
     return { x: t.x + lx * c + lz * s, z: t.z - lx * s + lz * c };
   }
+  /** On-foot hostler procedure as FOUR separate labelled options
+   *  (David: one contextual prompt was confusing — glad hands,
+   *  chocks and the kingpin release each get their own option and
+   *  key). All four always show while coupled on foot; each says
+   *  where to stand, and pressing one from the wrong spot tells
+   *  him where to go instead of doing something else. */
+  private hostlerOptions(): Array<{
+    id: string; key: string; label: string; sub: string;
+    done: boolean; next: boolean; run: () => void;
+  }> {
+    const h = this.hostler;
+    const t = h.coupled;
+    if (!h.onFoot || !t || this.releaseAnim) return [];
+    const nose = this.trailerPoint(t, 0, -t.halfLen - 0.3);
+    const crank = this.trailerPoint(t, 1.45, t.pup ? -3.0 : -6.2);
+    const chockL = this.trailerPoint(t, -1.45, t.axle + 1.35);
+    const chockR = this.trailerPoint(t, 1.45, t.axle + 1.35);
+    const handle = this.trailerPoint(t, -1.5, -t.kingpin + 0.35);
+    const dist = (q: { x: number; z: number }) =>
+      Math.hypot(this.footPos.x - q.x, this.footPos.z - q.z);
+    const dNose = dist(nose);
+    const dCrank = dist(crank);
+    const dChock = Math.min(dist(chockL), dist(chockR));
+    const dHandle = dist(handle);
+    const goStand = (where: string) => this.showToast(
+      `Stand ${where} first, ${this.hostlerName()}.`, true);
+    // Simple checklist (David: wording + style): short plain
+    // steps, ✓ when done, the next step lit. Hooking runs
+    // gear-up -> glad-on -> chocks-out; dropping runs the other
+    // way and ends on the kingpin.
+    const dropping = !!t.dropPrep;
+    const done = dropping
+      ? { crank: t.gearDown, glad: !t.gladHands, chock: t.chocked,
+          kingpin: false }
+      : { crank: !t.gearDown, glad: t.gladHands, chock: !t.chocked,
+          kingpin: false };
+    const order = dropping
+      ? ["crank", "glad", "chock", "kingpin"]
+      : ["crank", "glad", "chock"];
+    const nextId = !t.tugTested && !dropping ? ""
+      : order.find((id) => !done[id as keyof typeof done]) ?? "";
+    const step = (id: keyof typeof done) =>
+      ({ done: done[id], next: nextId === id });
+    return [
+      {
+        id: "crank", key: "SPACE", ...step("crank"),
+        label: t.gearDown ? "Crank gear up" : "Crank gear down",
+        sub: !t.tugTested && t.gearDown
+          ? "tug test first" : "right-side crank",
+        run: () => {
+          if (dCrank > 3.4) { goStand("at the landing-gear crank, right side"); return; }
+          if (t.gearDown && !t.tugTested) {
+            this.showToast(
+              `Tug test first, ${this.hostlerName()} — prove the lock before the gear comes up.`,
+              true);
+            return;
+          }
+          t.gearDown = !t.gearDown;
+          t.dropPrep = t.gearDown && t.tugTested;
+          this.audio.crank();
+          this.syncTrailerVisual(t);
+          this.showToast(t.gearDown
+            ? `Gear down — ${t.num}'s weight is on her legs.`
+            : `Gear up. Glad hands next [G].`, false);
+          this.emitHud();
+        },
+      },
+      {
+        id: "glad", key: "G", ...step("glad"),
+        label: t.gladHands ? "Glad hands off" : "Glad hands on",
+        sub: "trailer nose",
+        run: () => {
+          if (dNose > 4.6) { goStand(`at ${t.num}'s nose, by the glad hands`); return; }
+          t.gladHands = !t.gladHands;
+          this.audio.clank();
+          this.audio.airBrake();
+          this.syncTrailerVisual(t);
+          this.showToast(t.gladHands
+            ? `Glad hands on. Pull chocks last [X].`
+            : `Glad hands off ${t.num}, lines stowed.`, false);
+          this.emitHud();
+        },
+      },
+      {
+        id: "chock", key: "X", ...step("chock"),
+        label: t.chocked ? "Pull chocks" : "Chock wheels",
+        sub: "rear wheels",
+        run: () => {
+          if (dChock > 3.6) { goStand(`at ${t.num}'s rear wheels`); return; }
+          if (t.chocked && (!t.gladHands || t.gearDown)) {
+            this.showToast(
+              `Chocks come out last — gear up, glad hands on first.`,
+              true);
+            return;
+          }
+          t.chocked = !t.chocked;
+          this.audio.clank();
+          this.syncTrailerVisual(t);
+          this.showToast(t.chocked
+            ? `${t.num} chocked at the tandems.`
+            : `Chocks pulled on ${t.num} — she's ready to roll.`, false);
+          this.emitHud();
+        },
+      },
+      {
+        id: "kingpin", key: "K", ...step("kingpin"),
+        label: "Pull kingpin",
+        sub: "driver side",
+        run: () => {
+          if (dHandle > 3.6) {
+            goStand("on the driver side, by the fifth-wheel release handle");
+            return;
+          }
+          const missing: string[] = [];
+          if (!t.gearDown) missing.push("gear down");
+          if (t.gladHands) missing.push("glad hands off");
+          if (!t.chocked) missing.push("chock wheels");
+          if (missing.length > 0) {
+            this.showToast(
+              `Not yet — ${missing.join(", ")} first.`,
+              true);
+            return;
+          }
+          this.releaseAnim = { t: 0 };
+        },
+      },
+    ];
+  }
   private hostlerAction(): { label: string; run: () => void } | null {
     const h = this.hostler;
     if (h.onFoot) {
-      // procedure zones around the coupled van
-      const targets = h.coupled ? [h.coupled] : this.yardTrailers;
-      let best: { label: string; run: () => void; d: number } | null = null;
-      const consider = (d: number, label: string, run: () => void) => {
-        if (d < 2.7 && (!best || d < best.d)) best = { label, run, d };
-      };
-      for (const t of targets) {
-        const nose = this.trailerPoint(t, 0, -t.halfLen);
-        const crank = this.trailerPoint(t, 1.35, t.pup ? -3.0 : -6.2);
-        const dNose = Math.hypot(this.footPos.x - nose.x, this.footPos.z - nose.z);
-        const dCrank = Math.hypot(this.footPos.x - crank.x, this.footPos.z - crank.z);
-        if (h.coupled === t) {
-          // ONE combined stop: hook-up (gear up + glad hands + pull
-          // chocks) or drop (gear down + disconnect + chock) — no
-          // separate prompts blocking each other. Works from the
-          // crank or the nose, whichever side you're on.
-          const dHook = Math.min(dCrank, dNose);
-          const hookupLeft = t.gearDown || !t.gladHands || t.chocked;
-          const dropLeft = !t.gearDown || t.gladHands || !t.chocked;
-          consider(dHook, hookupLeft
-            ? `Hook up ${t.num}: gear up + glad hands + chocks`
-            : `Drop ${t.num}: gear down + disconnect + chock`, () => {
-            if (hookupLeft) {
-              t.gearDown = false;
-              t.gladHands = true;
-              t.chocked = false;
-              this.audio.crank();
-              this.audio.clank();
-              this.audio.airBrake();
-              this.syncTrailerVisual(t);
-              this.showToast(
-                `${t.num} hooked: gear up, air + light cord on, chocks pulled — roll when ready.`,
-                false);
-            } else if (dropLeft) {
-              t.gearDown = true;
-              t.gladHands = false;
-              t.chocked = true;
-              this.audio.crank();
-              this.audio.clank();
-              this.syncTrailerVisual(t);
-              this.showToast(
-                `${t.num} dropped: gear down taking weight, lines stowed, chocked — pull the release.`,
-                false);
-            }
-          });
-        }
-      }
-      // fifth-wheel release (David): get out, reach under, pull
-      // the handle — only once gear is down / lines off / chocked
-      if (h.coupled && !this.releaseAnim) {
-        const t = h.coupled;
-        const handle = this.trailerPoint(t, -1.15, -t.kingpin + 0.35);
-        const dHandle = Math.hypot(
-          this.footPos.x - handle.x, this.footPos.z - handle.z);
-        const prepped = t.gearDown && !t.gladHands && t.chocked;
-        consider(dHandle, prepped
-          ? `Reach under — pull fifth-wheel release on ${t.num}`
-          : `Release handle — first gear down + disconnect + chock ${t.num}`,
-          () => {
-            if (!prepped) {
-              this.showToast(
-                `Not yet — gear down, glad hands off, chocks in, THEN pull the release.`,
-                true);
-              return;
-            }
-            this.releaseAnim = { t: 0 };
-          });
-      }
-      return best;
+      // SPACE on foot = the crank option only; glad hands [G],
+      // chocks [X] and kingpin release [K] are their own options
+      // (see hostlerOptions) so nothing is ambiguous.
+      const crank = this.hostlerOptions().find((o) => o.id === "crank");
+      return crank ? { label: crank.label, run: crank.run } : null;
     }
     // tug test stays available while creeping forward — gating it
     // on speed is exactly what made it "not work" (David)
@@ -14578,13 +14846,13 @@ export class Game {
           false),
       };
     }
-    // Hook up the old way (David): back under the nose, hit SPACE,
-    // watch it hook. Generous radius, any reasonable angle — no
-    // lining up on a guide, no slot to miss.
+    // Drive-in hook-up (David): back under the nose and she
+    // connects on the kingpin by herself (see updateHostler);
+    // this prompt is just the hint while lining up.
     const t = this.hookableTrailer(3.4);
     if (t) {
       return {
-        label: `Hook up to ${t.num}`,
+        label: `Back into ${t.num} — she connects on the kingpin`,
         run: () => this.startCouple(t),
       };
     }
@@ -14619,17 +14887,25 @@ export class Game {
     }
     return best;
   }
-  /** Start the hook-up animation: semi stops, jaws swing shut,
-   *  apron settles, trailer eases onto the fifth wheel, clunk. */
+  /** Drive-in hook-up (David: just drive into it and it
+   *  connects): backing under the nose starts the semi sliding back
+   *  under the apron — fifth wheel wedges under the nose, trailer
+   *  lifts a touch as the plate takes it, kingpin drops into the
+   *  jaws. The trailer stays where it sits. */
   private startCouple(t: YardTrailer) {
     const fw = this.fifthWheelPos();
     const kp = this.trailerKingpin(t);
+    const dx = kp.x - fw.x;
+    const dz = kp.z - fw.z;
     this.coupleAnim = {
-      t: 0, trailer: t, sx: t.x, sz: t.z,
-      dx: fw.x - kp.x, dz: fw.z - kp.z,
+      t: 0, dur: THREE.MathUtils.clamp(
+        0.8 + Math.hypot(dx, dz) * 0.45, 0.9, 2.2),
+      trailer: t, sx: this.hostler.x, sz: this.hostler.z, dx, dz,
     };
     this.hostler.speed = 0;
     this.audio.clank();
+    this.showToast(
+      `Sliding under ${t.num} — fifth wheel under the apron…`, false);
     this.emitHud();
   }
   /** Tug test passed: the lock held against the pull. Trailer
@@ -14672,6 +14948,7 @@ export class Game {
     this.tugAnchor = { x: h.x, z: h.z };
     t.gladHands = false;
     t.chocked = true;
+    t.dropPrep = false;
     const fromDoor = t.spot.startsWith("Door ")
       ? Number(t.spot.replace("Door ", "")) : 0;
     t.spot = "coupled";
@@ -14791,26 +15068,29 @@ export class Game {
     } else {
       rig.operator.visible = true;
       if (this.coupleAnim) {
-        // hook-up animation (David): jaws swing shut, apron settles
-        // onto the plate, trailer eases the last bit so the pin
-        // lands in the jaws, then the lock clunks (tug test is
-        // still its own SPACE step)
+        // manual slide-on (David): the SEMI backs under the apron,
+        // plate ramped down then levelling as it wedges under the
+        // nose, trailer lifting a touch onto the plate, jaws
+        // swinging shut on the kingpin at the end. Trailer stays.
         const ca = this.coupleAnim;
-        ca.t += dt / 1.1;
+        ca.t += dt / ca.dur;
         const k = Math.min(1, ca.t);
         const ease = k * k * (3 - 2 * k);
+        h.x = ca.sx + ca.dx * ease;
+        h.z = ca.sz + ca.dz * ease;
+        h.speed = -0.8 * Math.sin(k * Math.PI); // wheels/beeper read
+        const jawK = THREE.MathUtils.clamp((k - 0.68) / 0.32, 0, 1);
         for (const [nm, sd] of [["jawL", -1], ["jawR", 1]] as const) {
           const jaw = rig.fifthWheel.getObjectByName(nm);
-          if (jaw) jaw.rotation.y = sd * (-0.55 + ease * 0.49);
+          if (jaw) jaw.rotation.y = sd * (-0.55 + jawK * 0.49);
         }
-        ca.trailer.x = ca.sx + ca.dx * ease;
-        ca.trailer.z = ca.sz + ca.dz * ease;
         ca.trailer.group.position.set(
           ca.trailer.x,
-          RAMP.yardY + 0.06 * ease + Math.sin(ease * Math.PI) * 0.035,
+          RAMP.yardY + 0.06 * ease + Math.sin(ease * Math.PI) * 0.03,
           ca.trailer.z);
-        rig.fifthWheel.rotation.x = (1 - ease) * 0.14;
+        rig.fifthWheel.rotation.x = (1 - ease) * 0.16;
         if (ca.t >= 1) {
+          h.speed = 0;
           this.coupleAnim = null;
           this.finalizeCouple(ca.trailer);
         }
@@ -14927,31 +15207,53 @@ export class Game {
       h.z += -Math.cos(h.heading) * h.speed * dt;
       h.x = THREE.MathUtils.clamp(h.x, SITE.fenceW + 2, SITE.fenceE - 2);
       h.z = THREE.MathUtils.clamp(h.z, SITE.fenceN + 2, SITE.fenceS - 2);
-      // building + office are solid: push the semi out on the short axis
+      // Drive-in connect (David: no SPACE to hook up — just drive
+      // into it and it connects): backing under the nose, fifth
+      // wheel reaching the kingpin starts the slide-on by itself.
+      if (!h.coupled && !this.coupleAnim && h.speed < -0.1) {
+        const hookT = this.hookableTrailer(1.05);
+        if (hookT) this.startCouple(hookT);
+      }
+      // Building + office solid via tractor circles (cab / mid /
+      // fifth wheel), not the semi's centre with a fat pad: the
+      // centre test stopped a pup short of the door and called it
+      // "kissed the building" while the cab was still clear
+      // (David). Circles hug the truck, so she can spot a pup
+      // right up to the wall and slide along it.
       for (const b of [
         { minX: -42, maxX: 70, minZ: -26, maxZ: 26 },
         { minX: -42, maxX: -28, minZ: 26, maxZ: 38 },
       ]) {
-        const pad = 1.7;
-        if (h.x > b.minX - pad && h.x < b.maxX + pad &&
-            h.z > b.minZ - pad && h.z < b.maxZ + pad) {
-          const pushes = [
-            { d: h.x - (b.minX - pad), x: b.minX - pad, z: h.z },
-            { d: (b.maxX + pad) - h.x, x: b.maxX + pad, z: h.z },
-            { d: h.z - (b.minZ - pad), x: h.x, z: b.minZ - pad },
-            { d: (b.maxZ + pad) - h.z, x: h.x, z: b.maxZ + pad },
-          ].sort((a, c) => a.d - c.d);
-          const push = pushes[0];
-          if (push) {
-            h.x = push.x;
-            h.z = push.z;
+        for (const lz of [-3.4, -0.6, 2.9]) {
+          const cx = h.x + Math.sin(h.heading) * lz;
+          const cz = h.z + Math.cos(h.heading) * lz;
+          const r = 1.32;
+          const qx = THREE.MathUtils.clamp(cx, b.minX, b.maxX);
+          const qz = THREE.MathUtils.clamp(cz, b.minZ, b.maxZ);
+          const dx = cx - qx;
+          const dz = cz - qz;
+          const d2 = dx * dx + dz * dz;
+          if (d2 >= r * r) continue;
+          if (d2 > 0.0001) {
+            const d = Math.sqrt(d2);
+            h.x += (dx / d) * (r - d);
+            h.z += (dz / d) * (r - d);
+          } else {
+            // circle centre inside the box: out the nearest face
+            const pushes = [
+              { d: cx - b.minX, x: b.minX - r - cx, z: 0 },
+              { d: b.maxX - cx, x: b.maxX + r - cx, z: 0 },
+              { d: cz - b.minZ, x: 0, z: b.minZ - r - cz },
+              { d: b.maxZ - cz, x: 0, z: b.maxZ + r - cz },
+            ].sort((a, c) => a.d - c.d);
+            const push = pushes[0];
+            if (push) { h.x += push.x; h.z += push.z; }
           }
           if (Math.abs(h.speed) > 1.3) {
-            // building kiss: truck stops, no safety ding (David)
             this.audio.thud(true);
             this.showToast("Kissed the building — no harm, back her out", false);
           }
-          h.speed = 0;
+          h.speed *= 0.3; // scrub speed, still lets her slide/creep
         }
       }
       // parked trailers (static pups + uncoupled vans) are solid
@@ -15136,12 +15438,9 @@ export class Game {
             }
           }
         });
-        // backed right under the nose: hook it, with the
-        // animation — no slot to miss, no bump wall (David)
-        if (!h.coupled && !this.coupleAnim && h.speed < 0.4 &&
-            h.speed > -2.4 && this.hookableTrailer(1.6) === other) {
-          this.startCouple(other);
-        }
+        // NO auto-hookup (David): backing under the nose never
+        // hooks by itself — he stops and presses SPACE to slide
+        // the fifth wheel onto the kingpin himself.
       }
       // tug test: semi strains on the pin but the trailer stays
       // LOCKED where it sits — clamp travel from the couple point
@@ -15180,9 +15479,13 @@ export class Game {
         // van body vs building: stop before it clips the wall/doors
         const probe: YardTrailer = { ...t, x: newX, z: newZ, heading: newHeading };
         let hitsWall = false;
-        for (const lz of [-6, 0, 6, 7.9]) {
+        // probe points scaled to THIS trailer (the fixed 53'
+        // points sat metres behind a pup's rear and stopped her
+        // short of the door — David's invisible wall)
+        for (const lz of [-t.halfLen + 0.6, 0, t.halfLen - 1.2,
+                          t.halfLen - 0.05]) {
           const pt = this.trailerPoint(probe, 0, lz);
-          if (pt.x > -42.4 && pt.x < 70.4 && pt.z > -26.9 && pt.z < 26.9) {
+          if (pt.x > -42.25 && pt.x < 70.25 && pt.z > -26.25 && pt.z < 26.25) {
             hitsWall = true;
           }
         }
@@ -15348,7 +15651,10 @@ export class Game {
   private updateAiHostler(dt: number) {
     if (!this.aiHostlerOn) return;
     this.updateAiDispatch(dt);
-    if (this.aiDispatch) return; // busy hooking/towing a real job
+    // No hookup maneuvers (David): dispatch jobs run on a timer
+    // while he keeps working the loop — he never backs under a
+    // trailer, tows one through the building, or swings behind
+    // the docked vans.
     // AI David works the north apron loop in the semi so the yard
     // feels alive; a human hostler takes over (AI drops out).
     // He YIELDS (David): stops short for you and for road drivers,
@@ -15356,8 +15662,10 @@ export class Game {
     // the waypoint pursuit can't orbit/spin in circles.
     const a = this.aiHostlerState;
     a.t += dt;
+    // north-apron aisle only: in front of the docked north
+    // trailers (noses at z=-42), clear of the yard row (z=-72)
     const waypoints: Array<[number, number]> = [
-      [-58, -50], [52, -50], [84, -44], [84, -60], [-30, -62], [-68, -56],
+      [-58, -52], [52, -52], [84, -50], [84, -60], [-30, -60], [-68, -56],
     ];
     const base = waypoints[a.leg % waypoints.length] ?? [0, -52];
     const wp: [number, number] = [base[0] + a.jx, base[1] + a.jz];
@@ -15427,6 +15735,12 @@ export class Game {
     }
     a.x += -Math.sin(a.heading) * a.speed * dt;
     a.z += -Math.cos(a.heading) * a.speed * dt;
+    // hard keep-out (David: never through the building or behind
+    // the trailers): the loop stays in the north aisle whatever
+    // yielding/steering does — south of the yard row, north of
+    // the docked-trailer noses, inside the fence lines.
+    a.x = THREE.MathUtils.clamp(a.x, -72, 90);
+    a.z = THREE.MathUtils.clamp(a.z, -66, -47);
     this.aiHostlerRig.group.position.set(a.x, RAMP.yardY, a.z);
     this.aiHostlerRig.group.rotation.y = a.heading;
     const spin = (a.speed * dt) / 0.51;
@@ -15487,10 +15801,10 @@ export class Game {
    * hostler can hook it, dock interior hides. */
   /** Building roll-up doors (David): shutter rolls UP when a
    *  trailer is spotted/open, DOWN when empty, full, or no trailer. */
-  private shutterTarget(door: { def: { num: number; open: boolean } }) {
-    // ALL doors open so the hostler can see inside (David) —
-    // except a trailer waiting to be pulled, which blocks its door
-    return (this.doorFill.get(door.def.num) ?? "filled") === "full" ? 0 : 1;
+  private shutterTarget(_door: { def: { num: number; open: boolean } }) {
+    // ALL building semi doors open, always (David) — trailer at
+    // the door or not, the roll-up stays up so he can see in.
+    return 1;
   }
   private applyShutter(door: (typeof this.warehouse.doors)[number], t: number) {
     door.shutterPanel.position.y = 1.675 + t * 2.95;
@@ -15721,7 +16035,12 @@ export class Game {
     }
     this.emitHud();
   }
-  /** AI David works the queue when no human hostler is on. */
+  /** AI David works the queue when no human hostler is on.
+   *  No hookup maneuvers (David: they clearly can't) — the job
+   *  runs on a timer while he drives his north-apron loop, and
+   *  the trailer is spotted/pulled when it completes below. The
+   *  old scripted maneuver lerped in straight lines, flying
+   *  through the building and behind the docked trailers. */
   private updateAiDispatch(dt: number) {
     if (!this.aiHostlerOn || this.gameMode === "hostler") return;
     if (!this.aiDispatch) {
@@ -15730,19 +16049,9 @@ export class Game {
       job.status = "accepted";
       job.acceptedBy = "David (AI)";
       job.version += 1;
-      const van0 = job.trailerId >= 0
-        ? this.yardTrailers[job.trailerId] : undefined;
-      const def0 = DOORS.find((d) => d.num === job.doorNum);
       this.aiDispatch = {
         id: job.id, t: 0,
-        dur: Math.max(24, 16 + job.weightLb / 2600),
-        sx: this.aiHostlerState.x, sz: this.aiHostlerState.z,
-        sh: this.aiHostlerState.heading,
-        dx: job.kind === "pull"
-          ? (SITE.northRowX[this.emptyYardSpot()] ?? 35)
-          : (def0?.x ?? van0?.x ?? 0),
-        dz: job.kind === "pull" ? SITE.northRowZ
-          : HALL.south + 0.34 + (van0?.halfLen ?? 8.1),
+        dur: Math.max(18, 12 + job.weightLb / 3000),
       };
       this.events.onRadio?.(
         `David (AI hostler) accepted ${job.trailerNum}: ${job.fromLabel} → ${job.toLabel} (${job.full ? "FULL" : "EMPTY"} ${job.weightLb.toLocaleString()} lb)`);
@@ -15750,66 +16059,6 @@ export class Game {
       return;
     }
     this.aiDispatch.t += dt;
-    // He actually does the job (David): drive to the trailer, back
-    // under the kingpin, tow it to the destination, pull away —
-    // no teleporting vans in single player.
-    {
-      const ad = this.aiDispatch;
-      const job0 = this.dispatchQueue.find((j) => j.id === ad.id);
-      const van = job0 && job0.trailerId >= 0
-        ? this.yardTrailers[job0.trailerId] : undefined;
-      const a = this.aiHostlerState;
-      if (van) {
-        const k = Math.min(1, ad.t / ad.dur);
-        const smooth = (x: number) => x * x * (3 - 2 * x);
-        const vh = van.heading;
-        const hookX = van.x - Math.sin(vh) * (van.kingpin + SEMI.fifthWheelZ);
-        const hookZ = van.z - Math.cos(vh) * (van.kingpin + SEMI.fifthWheelZ);
-        const apprX = hookX - Math.sin(vh) * 9;
-        const apprZ = hookZ - Math.cos(vh) * 9;
-        const destHookX = ad.dx -
-          Math.sin(Math.PI) * (van.kingpin + SEMI.fifthWheelZ);
-        const destHookZ = ad.dz -
-          Math.cos(Math.PI) * (van.kingpin + SEMI.fifthWheelZ);
-        let px = a.x, pz = a.z, ph = a.heading;
-        const lerpA = (x0: number, x1: number, u: number) => {
-          let d = x1 - x0;
-          while (d > Math.PI) d -= Math.PI * 2;
-          while (d < -Math.PI) d += Math.PI * 2;
-          return x0 + d * u;
-        };
-        if (k < 0.35) { // drive to in front of the nose
-          const u = smooth(k / 0.35);
-          px = ad.sx + (apprX - ad.sx) * u;
-          pz = ad.sz + (apprZ - ad.sz) * u;
-          ph = lerpA(ad.sh, vh, u);
-        } else if (k < 0.5) { // back under the kingpin
-          const u = smooth((k - 0.35) / 0.15);
-          px = apprX + (hookX - apprX) * u;
-          pz = apprZ + (hookZ - apprZ) * u;
-          ph = vh;
-        } else if (k < 0.9) { // tow to destination
-          const u = smooth((k - 0.5) / 0.4);
-          px = hookX + (destHookX - hookX) * u;
-          pz = hookZ + (destHookZ - hookZ) * u;
-          ph = lerpA(vh, Math.PI, u);
-          van.heading = ph;
-          van.x = px + Math.sin(ph) * (SEMI.fifthWheelZ + van.kingpin);
-          van.z = pz + Math.cos(ph) * (SEMI.fifthWheelZ + van.kingpin);
-          van.group.position.set(van.x, RAMP.yardY + 0.06, van.z);
-          van.group.rotation.y = van.heading;
-          van.group.visible = true;
-        } else { // drop + pull clear
-          const u = smooth((k - 0.9) / 0.1);
-          px = destHookX - Math.sin(Math.PI) * 8 * u;
-          pz = destHookZ - Math.cos(Math.PI) * 8 * u;
-          ph = Math.PI;
-        }
-        a.x = px; a.z = pz; a.heading = ph; a.speed = 2;
-        this.aiHostlerRig.group.position.set(a.x, RAMP.yardY, a.z);
-        this.aiHostlerRig.group.rotation.y = a.heading;
-      }
-    }
     if (this.aiDispatch.t < this.aiDispatch.dur) return;
     const job = this.dispatchQueue.find(
       (j) => j.id === this.aiDispatch?.id);
@@ -16126,6 +16375,22 @@ export class Game {
     tr.heading += steer * dt;
     tr.x += -Math.sin(tr.heading) * tr.speed * dt;
     tr.z += -Math.cos(tr.heading) * tr.speed * dt;
+    // hard keep-out: road drivers route around the east end and
+    // never through the building or behind the docked trailers,
+    // whatever avoidance steering does. Push out to the nearest
+    // face of the building + docked-trailer footprint.
+    if (tr.x > BUILDING.west - 2 && tr.x < BUILDING.east + 2 &&
+        tr.z > HALL.north - 18 && tr.z < HALL.south + 18) {
+      const pushW = tr.x - (BUILDING.west - 2);
+      const pushE = (BUILDING.east + 2) - tr.x;
+      const pushN = tr.z - (HALL.north - 18);
+      const pushS = (HALL.south + 18) - tr.z;
+      const m = Math.min(pushW, pushE, pushN, pushS);
+      if (m === pushE) tr.x = BUILDING.east + 2;
+      else if (m === pushW) tr.x = BUILDING.west - 2;
+      else if (m === pushN) tr.z = HALL.north - 18;
+      else tr.z = HALL.south + 18;
+    }
     return false;
   }
   private trafficTrailerFollow(tr: (typeof this.traffic)[number]) {
@@ -16321,8 +16586,7 @@ export class Game {
             tr.phase = "pullUp";
             tr.reverse = false;
             tr.speed = 0;
-            this.showToast(
-              "Road driver missed his line — pulling up to reset", false);
+            // no toast (David: it just spams) — he resets quietly
             break;
           }
           if (fwZ <= kp.z + 0.1) {
@@ -16477,7 +16741,10 @@ export class Game {
     const c = this.carrying;
     const avail = this.running && !this.action && this.gameMode !== "hostler"
       ? this.availableAction() : null;
-    const hostlerAct = this.running && this.gameMode === "hostler"
+    const hostlerOpts = this.running && this.gameMode === "hostler"
+      ? this.hostlerOptions() : [];
+    const hostlerAct = this.running && this.gameMode === "hostler" &&
+        hostlerOpts.length === 0
       ? this.hostlerAction() : null;
     const nearStand = this.nearDockStand() && !avail && !this.action;
     const density = c
@@ -16661,6 +16928,9 @@ export class Game {
           : nearStand
             ? `📻 Change radio station — now ${this.radioLabel()}`
             : null,
+      hostlerOptions: hostlerOpts.map(
+        ({ id, key, label, sub, done, next }) =>
+          ({ id, key, label, sub, done, next })),
       actionProgress: this.action ? this.action.t / this.action.dur : 0,
       prompt: this.gameMode === "hostler"
         ? hostlerAct

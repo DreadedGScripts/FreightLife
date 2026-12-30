@@ -3393,9 +3393,10 @@ export function App() {
         </div>
       )}
 
-      {/* toast */}
+      {/* toast: green info bar at the TOP (David) — it was
+          sitting over the bottom controls/options */}
       {toastVisible && hud?.toast && phase === "playing" && (
-        <div key={hud.toast.id} className="toast-in pointer-events-none absolute inset-x-0 bottom-44 z-20 flex justify-center px-3 sm:bottom-40">
+        <div key={hud.toast.id} className="toast-in pointer-events-none absolute inset-x-0 top-28 z-20 flex justify-center px-3 sm:top-24">
           <div className={`plate-sm px-4 py-2 text-center text-sm font-semibold backdrop-blur-sm ${hud.toast.bad ? "bg-red-900/90 text-red-50" : "bg-emerald-900/90 text-emerald-50"}`}>
             {hud.toast.text}
           </div>
@@ -3573,6 +3574,39 @@ export function App() {
                   <span className="tnum w-9">{Math.round(radioVol * 100)}%</span>
                 </label>
               </div>
+            </div>
+          )}
+          {/* hostler procedure: separate labelled options, each
+              with its own key — glad hands / chocks / kingpin are
+              never one confused prompt (David) */}
+          {hud.hostlerOptions.length > 0 && (
+            <div className="mb-2 flex flex-wrap items-stretch justify-center gap-1.5 px-3">
+              {hud.hostlerOptions.map((opt, i) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-label={`${opt.label} — ${opt.sub}`}
+                  onClick={() => gameRef.current?.pressHostlerOption(opt.id)}
+                  className={`plate-sm px-3 py-1.5 text-left shadow-[0_6px_20px_rgba(0,0,0,0.5)] ${
+                    opt.next
+                      ? "bg-[#ff6200] active:bg-[#e05500]"
+                      : opt.done
+                        ? "bg-emerald-900/85 active:bg-emerald-800"
+                        : "bg-black/75 backdrop-blur-sm active:bg-black/60"
+                  }`}
+                >
+                  <span className="font-cond flex items-center gap-1.5 text-base leading-tight font-bold tracking-wide text-white">
+                    <span className={opt.done ? "text-emerald-300" : "text-white/50"}>
+                      {opt.done ? "✓" : `${i + 1}.`}
+                    </span>
+                    {opt.label}
+                    <Keycap k={opt.key} />
+                  </span>
+                  <span className="block pl-5 text-[10px] font-semibold tracking-wider text-white/60 uppercase">
+                    {opt.done ? "done" : opt.sub}
+                  </span>
+                </button>
+              ))}
             </div>
           )}
           {/* contextual action */}

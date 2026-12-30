@@ -27,6 +27,9 @@ export interface HostlerRig {
   releaseHandle: THREE.Group;
   /** Dash radio display — same station as the dock boombox. */
   setRadioDisplay: (genre: string, station: string) => void;
+  /** Headlight beam cones + halos; engine fades them by viewing
+   *  angle so they never shine backwards at the camera. */
+  headlightFx: THREE.Object3D[];
 }
 
 /** Semi geometry (metres, forward = -Z): steer axle z=-2.9, drive
@@ -259,13 +262,13 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
       new THREE.Vector3(sx * 1.2, 3.05, -1.02),
       new THREE.Vector3(sx * 1.58, 2.98, -1.14), 0.024, dark,
     ));
-    cab.add(rbox(0.08, 0.52, 0.3, MAT.blackPlastic, sx * 1.6, 2.72, -1.14, 0.03));
-    // live mirror glass facing the driver (normal to cab centre),
-    // kept unmerged; engine renders the trailer behind into it
+    cab.add(rbox(0.1, 0.64, 0.38, MAT.blackPlastic, sx * 1.58, 2.7, -1.14, 0.03));
+    // live mirror glass angled at the driver, big enough to read
+    // in first person (David); engine renders the trailer behind
     const mGlass = new THREE.Mesh(
-      new THREE.PlaneGeometry(0.24, 0.46), MAT.mirror.clone());
-    mGlass.position.set(sx * 1.555, 2.72, -1.14);
-    mGlass.rotation.y = sx < 0 ? Math.PI / 2 : -Math.PI / 2;
+      new THREE.PlaneGeometry(0.32, 0.58), MAT.mirror.clone());
+    mGlass.position.set(sx * 1.52, 2.7, -1.14);
+    mGlass.rotation.y = sx < 0 ? Math.PI / 2 - 0.22 : -Math.PI / 2 + 0.22;
     mGlass.userData.side = sx;
     mGlass.userData.fov = 58;
     cab.add(mGlass);
@@ -662,13 +665,18 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
     ...frontWheels, ...rearWheels, ...mirrors,
   ]));
   // headlight beams + halos + contact shadow (post-merge, transparent)
+  const headlightFx: THREE.Object3D[] = [];
   for (const sx of [-1, 1]) {
     const beam = headlightCone(8, 1.3, 0.02);
     beam.position.set(sx * 0.88, 1.32, -4.55);
+    beam.userData.baseOpacity = 0.02;
     g.add(beam);
+    headlightFx.push(beam);
     const halo = glowSprite(0.5, 0xffe2ae, 0.3);
     halo.position.set(sx * 0.88, 1.32, -4.6);
+    halo.userData.baseOpacity = 0.3;
     g.add(halo);
+    headlightFx.push(halo);
   }
   // pair with the trailers (David: semi looked too big): day cab
   // scaled to 93% — cab 2.4m wide under the 2.6m van, roof ~3.2m
@@ -680,6 +688,7 @@ export function buildHostler(look: CharacterLook, label: string): HostlerRig {
   return {
     group: g, fifthWheel, beacon, operator, frontWheels, rearWheels,
     steerWheel, mirrors, mirrorShareMats, releaseHandle, setRadioDisplay,
+    headlightFx,
   };
 }
 
@@ -702,6 +711,9 @@ export interface YardTrailer {
   gearT: number; // 0 = gear down, 1 = cranked up (animated)
   gladHands: boolean;
   chocked: boolean;
+  /** He cranked the gear back down = dropping, not hooking —
+   *  tells the option list which way the checklist runs. */
+  dropPrep?: boolean;
   wheels: THREE.Group[]; // tandem wheels — roll when the van moves
   spot: string; // where it currently sits ("Yard N3", "Door 28", "coupled")
   /** Gross trailer weight (lb) — varies per trailer (David);
@@ -919,13 +931,19 @@ export function buildYardTrailer(
   g.add(box(0.5, 0.09, 0.015, mat(0xff6200, 0.6), 0, 1.32, -hl - 0.02));
   g.add(ball(0.07, mat(0xc0272d, 0.5, 0.4), -0.35, 1.62, -hl - 0.04));
   g.add(ball(0.07, mat(0x2456a6, 0.5, 0.4), 0.35, 1.62, -hl - 0.04));
+  // stowed glad-hand coils on the nose — hidden once the lines
+  // are hooked up to the semi (syncTrailerVisual)
+  const gladCoils = new THREE.Group();
+  gladCoils.name = "gladCoils";
   for (const [hx, hc] of [[-0.35, 0xc0272d], [0.35, 0x2456a6], [0, 0x17181a]] as const) {
     const coil = new THREE.Mesh(
       new THREE.TorusGeometry(0.16, 0.028, 8, 20), mat(hc, 0.85),
     );
     coil.position.set(hx, 1.34, -hl - 0.06);
-    g.add(coil);
+    gladCoils.add(coil);
   }
+  g.add(gladCoils);
+  gearParts.push(gladCoils as unknown as THREE.Mesh);
   // nose marker lights + unit number
   for (const sx of [-1.1, -0.55, 0, 0.55, 1.1]) {
     g.add(ball(0.035, MAT.amberBeacon, sx, 4.02, -hl - 0.03));
