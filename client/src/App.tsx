@@ -1127,9 +1127,18 @@ export function App() {
   myPlayerIdRef.current = myPlayerId;
   roleRef.current = role;
   const [started, setStarted] = useState(false);
+  const [serverSlow, setServerSlow] = useState(false);
+  const [tutorial, setTutorial] = useState<
+    { mode: "dock" | "hostler"; step: number } | null>(null);
+  const tutorialDoneRef = useRef(false);
+  try {
+    if (localStorage.getItem("forklift-tutorial-done")) {
+      tutorialDoneRef.current = true;
+    }
+  } catch { /* noop */ }
   const [paused, setPaused] = useState(false);
   const [pauseTab, setPauseTab] = useState<
-    "game" | "graphics" | "audio" | "hotas">("game");
+    "game" | "howto" | "graphics" | "audio" | "hotas">("game");
   const lastModeRef = useRef<"dock" | "hostler">("dock");
   const [binds, setBinds] = useState<Keybinds>(loadBinds);
   const [bindingKey, setBindingKey] = useState<keyof Keybinds | null>(null);
@@ -1155,7 +1164,7 @@ export function App() {
     goalSel, minsSel, coopMode, weather, graphics,
     osha, autoFp, ghostLift, forkHl, reverseLook,
     voiceOn, voiceVol, radioStation, radioVol,
-    musicMuted,
+    musicMuted, tutorialDone: tutorialDoneRef.current,
     // muted is deliberately NOT saved: a one-off mute must never
     // come back as a permanently silent game (radio included)
   });
@@ -1229,6 +1238,11 @@ export function App() {
       game?.setLiftStyle(liftN, isAdminRef.current);
     }
     setRole(str(p.role, "dock") === "hostler" ? "hostler" : "dock");
+    if (p.tutorialDone === true) {
+      tutorialDoneRef.current = true;
+      try { localStorage.setItem("forklift-tutorial-done", "1"); }
+      catch { /* noop */ }
+    }
     setGoalSel(Math.min(40, Math.max(4, Math.round(num(p.goalSel, 14)))));
     setMinsSel(Math.min(30, Math.max(3, Math.round(num(p.minsSel, 12)))));
     setCoopMode(p.coopMode === "rc" ? "rc" : "shift");
@@ -1376,7 +1390,7 @@ export function App() {
     if (!force && (mutedRef.current || !voiceOnRef.current)) return;
     // Jon never cuts Brendon off mid-line (David: voice cuts out)
     const cur = barkAudioRef.current;
-    if (!force && who !== "Brendon" && cur && !cur.paused && !cur.ended) return;
+    if (!force && who !== "Brendon" && who !== "Damien" && cur && !cur.paused && !cur.ended) return;
     const clip = BARK_CLIPS[clipId] ?? BARK_CLIPS["voiceTest-0"];
     if (!clip) {
       setVoiceStatus("Voice clip missing from the build — banner still shows.");
@@ -1384,10 +1398,12 @@ export function App() {
     }
     const el = ensureVoiceEl();
     el.pause();
-    // one voice, exactly as recorded — never re-pitched
-    el.playbackRate = 1;
+    // Brendon exactly as recorded; Damien says the same lines
+    // deeper (David) — slowed with pitch following
+    const damien = who === "Damien";
+    el.playbackRate = damien ? 0.76 : 1;
     (el as HTMLAudioElement & { preservesPitch?: boolean })
-      .preservesPitch = true;
+      .preservesPitch = !damien;
     el.src = clip;
     // Brendon's supervisor voice comes from his character, loud
     // (David): the engine routes this element through a boosted
@@ -1396,7 +1412,7 @@ export function App() {
     // itself sits at full; unrouted (no audio context yet) the
     // element volume carries it like before.
     const routed = gameRef.current?.attachVoice(
-      el, who === "Brendon", voiceVolRef.current) ?? false;
+      el, who === "Brendon" || who === "Damien", voiceVolRef.current) ?? false;
     voiceRoutedRef.current = routed;
     el.volume = routed ? 1 : Math.max(0.05, voiceVolRef.current);
     el.currentTime = 0;
@@ -1462,6 +1478,13 @@ export function App() {
     queryFn: () => api.getPlayerLog({ logId: logIdRef.current }),
     refetchInterval: menuTab === "log" ? 8000 : 20000,
   });
+  // free hosting sleeps after idle: if the first server answers
+  // take ages (or error), say so instead of looking broken
+  useEffect(() => {
+    if (playerLog.data || shift.data) { setServerSlow(false); return; }
+    const t = window.setTimeout(() => setServerSlow(true), 9000);
+    return () => window.clearTimeout(t);
+  }, [playerLog.data, shift.data]);
   const sendPresence = (
     activity: LogActivity,
     opts?: { clockIn?: boolean; shiftStarted?: boolean },
@@ -1723,9 +1746,10 @@ export function App() {
           kind: "radio", text,
         }).catch(() => {});
       },
-      onBark: (_text, clipId) => {
-        // FedEx Brendon's AI voiceover only — no computer voice, ever.
-        playVoiceRef.current(clipId, "Brendon");
+      onBark: (_text, clipId, who) => {
+        // Supervisor voiceover only — Brendon, or Damien deeper
+        // when playing as Brendon. No computer voice, ever.
+        playVoiceRef.current(clipId, who ?? "Brendon");
       },
       onJon: (clipId) => {
         playVoiceRef.current(clipId, "Jon");
@@ -1871,7 +1895,7 @@ export function App() {
             (q) => q.playerId === p.playerId)] ?? 0,
       stamp: p.stamp,
     })));
-    // AI dockhands drop out as humans join; AI David only with no human hostler
+    // AI dockhands drop out as humans join; AI Walt only with no human hostler
     game.setAiCount(Math.max(0, 2 - others.length));
     const humanHostler = data.players.some(
       (p) => p.active && p.role === "hostler",
@@ -2210,6 +2234,15 @@ export function App() {
     game.setAiHostler(mode !== "hostler");
     if (!roomCode) game.setPartyDoors(false, []);
     game.startShift({ mode });
+    // done or skipped once = never again (profile + local)
+    if (!tutorialDoneRef.current) {
+      try {
+        if (localStorage.getItem("forklift-tutorial-done")) {
+          tutorialDoneRef.current = true;
+        }
+      } catch { /* noop */ }
+    }
+    if (!tutorialDoneRef.current) setTutorial({ mode, step: 0 });
     sendPresence(
       roomCode ? (`coop-${mode}` as LogActivity) : mode,
       { shiftStarted: true },
@@ -2386,12 +2419,8 @@ export function App() {
         .filter((p) => p.active)
         .map((p) => p.playerId === myPlayerId ? `${p.name} (you · ${p.role})` : `${p.name} (${p.role})`);
       if (!room.data.players.some((p) => p.active && p.role === "hostler")) {
-        const taken = new Set(room.data.players
-          .filter((p) => p.active).map((p) => p.character));
-        const aiHostler = ["david", "noah", "jeremy"]
-          .find((c) => !taken.has(c)) ?? "sam";
-        names.push(`${aiHostler === "sam" ? "Sam"
-          : aiHostler[0]?.toUpperCase() + aiHostler.slice(1)} (AI hostler)`);
+        // Walt is AI-only cast — never a playable character
+        names.push("Walt (AI hostler)");
       }
       const anyBrendon = character === "brendon" ||
         room.data.players.some((p) => p.active && p.character === "brendon");
@@ -2403,12 +2432,10 @@ export function App() {
       }
       return names;
     }
-    const aiHostlerName = character === "david" ? "Noah"
-      : character === "noah" ? "David" : "David";
     const names = new Set<string>([`${characterLabel} (you)`,
-      character === "marcus" ? "Noah (AI)" : "Marcus (AI)", "Sam (AI)",
+      character === "marcus" ? "Rico (AI)" : "Marcus (AI)", "Sam (AI)",
       // you're the hostler: no AI fill-in on the crew list
-      ...(hud?.hostler ? [] : [`${aiHostlerName} (AI hostler)`]),
+      ...(hud?.hostler ? [] : ["Walt (AI hostler)"]),
       ...(character === "bryant" ? [] : ["Bryant"]), "Chantelle",
       ...(character === "brock" ? [] : ["Driver Brock"]),
       ...(character === "brendon" ? ["Damien (supervisor)"] : ["Brendon", "Jon"])]);
@@ -2425,9 +2452,9 @@ export function App() {
       ? "playing"
       : "ended";
 
-  // menu song: autoplays hidden behind the menu. Browsers block
-  // sound until the first tap/keypress, so that first gesture —
-  // including the boot screen's tap-to-skip — starts it; it pauses
+  // menu song: autoplays hidden behind the menu — muted autoplay
+  // starts it rolling at load, unmuting at the first chance the
+  // browser allows; it pauses
   // the moment a shift starts so the dock radio takes over and
   // resumes back at the menu. Only a small mute button shows.
   const [musicPlaying, setMusicPlaying] = useState(false);
@@ -2447,22 +2474,52 @@ export function App() {
       menuSongRef.current = el;
     }
     const el = menuSongRef.current;
-    el.muted = muted || musicMuted;
     if (phase !== "menu") {
       el.pause();
       return;
     }
+    const wantMuted = muted || musicMuted;
+    // Autoplay as far as the browser allows (David): unmuted
+    // autoplay is blocked until the page has been interacted
+    // with, but MUTED autoplay is always allowed — so the song
+    // starts rolling silently the moment the page loads, then
+    // unmutes at the first chance: immediately where the browser
+    // permits it, otherwise on the very first tap/key anywhere
+    // (no hunting for the music button, no load delay).
     const tryPlay = () => {
+      if (wantMuted) {
+        el.muted = true;
+        if (el.paused) void el.play().catch(() => {});
+        return;
+      }
+      if (!el.paused && !el.muted) return; // already audible
+      el.muted = true;
+      void el.play().then(() => {
+        el.muted = false;
+        if (el.paused) { // browser re-blocked on unmute: keep rolling muted
+          el.muted = true;
+          void el.play().catch(() => {});
+        }
+      }).catch(() => {});
+    };
+    const onGesture = () => {
+      el.muted = wantMuted;
       if (el.paused) void el.play().catch(() => {});
     };
     tryPlay();
+    const retry = window.setInterval(tryPlay, 2000);
     // pointerdown alone doesn't count as activation in every
     // Android webview — cover the whole tap so one tap anywhere
-    // (boot skip included) is enough to get the song going.
+    // (boot skip included) is enough to get the song audible.
     const gestures = ["pointerdown", "pointerup", "touchend", "click", "keydown"] as const;
-    for (const g of gestures) window.addEventListener(g, tryPlay);
+    for (const g of gestures) window.addEventListener(g, onGesture);
+    window.addEventListener("focus", tryPlay);
+    document.addEventListener("visibilitychange", tryPlay);
     return () => {
-      for (const g of gestures) window.removeEventListener(g, tryPlay);
+      window.clearInterval(retry);
+      for (const g of gestures) window.removeEventListener(g, onGesture);
+      window.removeEventListener("focus", tryPlay);
+      document.removeEventListener("visibilitychange", tryPlay);
     };
   }, [phase, muted, musicMuted]);
 
@@ -2503,6 +2560,74 @@ export function App() {
     <div className="font-body relative h-[100dvh] w-full overflow-hidden bg-black text-[var(--text)] select-none">
       <canvas ref={canvasRef} className="absolute inset-0 h-full w-full" aria-label="3D cross-dock warehouse" />
 
+      {serverSlow && !playerLog.data && !shift.data && (
+        <div className="pointer-events-none absolute inset-x-0 top-16 z-40 flex justify-center px-3">
+          <div className="plate-sm bg-amber-500/95 px-4 py-2 text-center text-[13px] font-bold text-[#231300] shadow-[0_6px_24px_rgba(0,0,0,0.5)]">
+            ☕ Server's waking up — free hosting sleeps after idle, first
+            load can take ~a minute. Solo play works meanwhile.
+          </div>
+        </div>
+      )}
+      {tutorial && phase === "playing" && (() => {
+        const steps = tutorial.mode === "hostler"
+          ? [
+              ["🚛 You're the hostler", "Dispatch (top) names your trailer and where it goes. Get in the semi [E] and drive to it."],
+              ["🔗 Hooking up", "Back under the trailer nose — she connects on the kingpin by herself. Pull forward for the tug test."],
+              ["✅ The checklist", "Get out [E]: crank gear up [SPACE], glad hands on [G] at the nose, pull chocks [X] at the rear wheels. Next step is lit."],
+              ["🎯 Spot it square", "Back her into the painted stall lines at the door, then drop: gear down, glad hands off, chock, pull kingpin [K]."],
+            ]
+          : [
+              ["🏗 You're on the dock", "Break the inbound trailers (north), load YOUR outbound door (south) before cutoff. Your door is named up top."],
+              ["🍴 Picking freight", "Line the forks up with the green skid openings, lift, tilt back, travel low. Tap the lift key to inch."],
+              ["📏 Dimension + load", "Run freight through the dimensioner, scan the placard, then load your door — deck it, strap hazmat."],
+              ["🦺 Don't get written up", "Seatbelt [B], forks down when parked, watch for people. Brendon is watching. Esc = pause + how-to."],
+            ];
+        const step = steps[tutorial.step] ?? steps[0];
+        const last = tutorial.step >= steps.length - 1;
+        const finish = () => {
+          tutorialDoneRef.current = true;
+          try { localStorage.setItem("forklift-tutorial-done", "1"); }
+          catch { /* noop */ }
+          persistSettings(Date.now()); // profile: never show again
+          setTutorial(null);
+        };
+        return (
+          <div className="absolute inset-x-0 bottom-36 z-40 flex justify-center px-3 sm:bottom-32">
+            <div className="plate hud-panel panel-in w-full max-w-md px-4 py-3">
+              <div className="font-cond text-lg leading-tight font-extrabold tracking-wide text-white">
+                {step?.[0]}
+                <span className="ml-2 text-[11px] font-bold tracking-[0.2em] text-amber-300">
+                  {tutorial.step + 1}/{steps.length}
+                </span>
+              </div>
+              <p className="mt-1 text-[13px] leading-snug text-white/85">
+                {step?.[1]}
+              </p>
+              <div className="mt-2.5 flex gap-1.5">
+                <button
+                  type="button"
+                  aria-label={last ? "Finish tutorial" : "Next tutorial step"}
+                  onClick={() => last ? finish()
+                    : setTutorial({ ...tutorial, step: tutorial.step + 1 })}
+                  className="plate-sm flex-1 bg-[#ff6200] px-3 py-2 font-cond text-base font-bold text-white"
+                >
+                  {last ? "LET'S WORK ▸" : "NEXT ▸"}
+                </button>
+                {!last && (
+                  <button
+                    type="button"
+                    aria-label="Skip tutorial"
+                    onClick={finish}
+                    className="plate-sm bg-white/10 px-3 py-2 font-cond text-base font-bold text-white/80"
+                  >
+                    SKIP
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
       {paused && phase !== "menu" && (
         <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/70 p-3 backdrop-blur-sm sm:p-4">
           <div className="plate hud-panel panel-in flex max-h-[94dvh] w-full max-w-md flex-col overflow-hidden lg:max-w-3xl">
@@ -2529,6 +2654,7 @@ export function App() {
             <div className="mt-4 flex shrink-0 gap-1 px-5" role="tablist" aria-label="Pause menu sections">
               {([
                 ["game", "⚙ GAME"],
+                ["howto", "❓ HOW TO"],
                 ["graphics", "✨ GRAPHICS"],
                 ["audio", "🔊 AUDIO"],
                 ["hotas", "🎮 HOTAS"],
@@ -2618,6 +2744,45 @@ export function App() {
                         {label}
                       </button>
                     ))}
+                  </div>
+                </div>
+              )}
+              {pauseTab === "howto" && (
+                <div className="flex flex-col gap-2 text-[13px] leading-snug text-white">
+                  <div className="bg-white/5 px-3 py-2">
+                    <b className="text-amber-300">🏗 FORKLIFT</b> — WASD drive,
+                    lift/tilt/side-shift on your binds (Settings), SPACE works
+                    the contextual action (dock lock, decking, straps), E gets
+                    off/on, C camera, B seatbelt. Break inbound north, run
+                    freight through the dimensioner, load YOUR south door
+                    before cutoff. Scan placards, mind hazmat, deck heavy
+                    freight properly.
+                  </div>
+                  <div className="bg-white/5 px-3 py-2">
+                    <b className="text-amber-300">🚛 HOSTLER</b> — back under a
+                    trailer nose and she connects on the kingpin by herself.
+                    Tug test (pull forward), get out [E], then the checklist:
+                    crank gear [SPACE], glad hands [G], chocks [X], kingpin
+                    release [K] to drop. Spot trailers square in the painted
+                    stall lines at the doors. C cycles chase / yard / cab —
+                    mirrors work in first person, drag to look.
+                  </div>
+                  <div className="bg-white/5 px-3 py-2">
+                    <b className="text-amber-300">🚶 ON FOOT</b> — WASD walk,
+                    Shift run, drag to orbit the camera. Deck boards and
+                    bars are carried on foot; the boombox at Chantelle's
+                    stand changes the dock radio.
+                  </div>
+                  <div className="bg-white/5 px-3 py-2">
+                    <b className="text-amber-300">👥 CO-OP</b> — create a room,
+                    share the code. Everyone gets their own door; the hostler
+                    spots and pulls trailers for the crew. Team loads count
+                    toward the goal before the shift clock runs out.
+                  </div>
+                  <div className="bg-white/5 px-3 py-2">
+                    <b className="text-amber-300">🛸 RC FLYING</b> — Extras tab.
+                    HOTAS supported (Settings → HOTAS), K engine, C cockpit,
+                    M swap aircraft. Co-op RC rooms too.
                   </div>
                 </div>
               )}
@@ -3270,7 +3435,7 @@ export function App() {
           <div key={hud.bark.id} className="bark-in mx-2 mt-1.5 flex justify-center sm:mx-3">
             <div className="plate max-w-xl bg-amber-400 px-4 py-1.5 shadow-[0_6px_24px_rgba(0,0,0,0.55)]">
               <div className="font-cond text-[10px] font-bold tracking-[0.2em] text-[#7a2d00]">
-                FEDEX BRENDON
+                {hud.bark.who === "Damien" ? "SUPERVISOR DAMIEN" : "FEDEX BRENDON"}
               </div>
               <div className="font-cond text-lg leading-tight font-bold text-[#231300]">
                 “{hud.bark.text}”
@@ -3802,13 +3967,14 @@ export function App() {
                 <span className="text-amber-300">{Math.floor(loadPct)}%</span>
               </div>
               <p className="mt-3 text-[12.5px] leading-snug text-white/55">
-                {loadPct < 35
-                  ? "Dock tip: tap the lift key to inch the forks — hold to travel. Small taps make smooth pickups and set-downs."
-                  : loadPct < 65
-                    ? "Dock tip: skid highlights show while you're driving the lift — line the blades up with the green openings."
-                    : loadPct < 90
-                      ? "Dock tip: Brendon barks from wherever he's standing — turn toward him to hear where he is."
-                      : "Dock tip: Esc opens Graphics, Audio and Controls. Auto holds smooth frames on any GPU."}
+                {[
+                  "Dock tip: tap the lift key to inch the forks — hold to travel. Small taps make smooth pickups and set-downs.",
+                  "Dock tip: skid highlights show while you're driving the lift — line the blades up with the green openings.",
+                  "Hostler tip: just back under the trailer nose — she connects on the kingpin by herself. Then tug test, crank gear up, glad hands on, pull chocks.",
+                  "Hostler tip: unhooking is a checklist — gear down, glad hands off, chock wheels, then pull the kingpin on the driver side.",
+                  "Dock tip: Brendon barks from wherever he's standing — turn toward him to hear where he is.",
+                  "Crew tip: co-op is a room code — create one, share the code, everybody loads their own door. Esc opens Graphics, Audio and Controls.",
+                ][Math.min(5, Math.floor(loadPct / 17))] ?? ""}
               </p>
             </div>
             <div className="hazard mx-auto mt-7 h-2 w-[min(70vw,18rem)]" />
@@ -4040,6 +4206,19 @@ export function App() {
                       placeholder={`Name on the dock (default: ${characterLabel})`}
                       className="mt-3 w-full bg-white/10 px-3 py-2.5 text-base font-semibold text-white placeholder:text-[var(--dim)] focus:outline-2 focus:outline-[#ff6200]"
                     />
+                    <button
+                      type="button"
+                      aria-label="Open the garage to customize your lift and aircraft"
+                      onClick={() => setMenuTab("garage")}
+                      className="plate-sm mt-2 w-full bg-[#4d148c] px-5 py-2.5 text-left"
+                    >
+                      <span className="font-cond block text-[clamp(1rem,4.6vw,1.25rem)] leading-tight font-extrabold tracking-wide text-white">
+                        🎨 GARAGE — CUSTOMIZE
+                      </span>
+                      <span className="block text-[12px] font-semibold text-white/85">
+                        Paint, accessories and looks for your lift and every aircraft.
+                      </span>
+                    </button>
                     <button
                       type="button"
                       aria-label={`Start shift as ${characterLabel}`}
@@ -4291,7 +4470,7 @@ export function App() {
                           {coopUiMode !== "rc" &&
                             !room?.data?.players.some((p) => p.role === "hostler" && p.active) && (
                             <span className="bg-white/5 px-2.5 py-1.5 text-[12px] font-semibold text-[var(--dim)]">
-                              David (AI) · hostler — fills in until a human takes it
+                              Walt (AI) · hostler — fills in until a human takes it
                             </span>
                           )}
                         </div>
@@ -4393,19 +4572,19 @@ export function App() {
                       <div className="font-cond text-sm font-extrabold tracking-[0.2em] text-amber-300">
                         MORE
                       </div>
-                      <button
-                        type="button"
-                        aria-label="Open the garage to customize your lift and aircraft"
-                        onClick={() => setMenuTab("garage")}
-                        className="plate-sm mt-1.5 w-full bg-[#4d148c] px-4 py-3.5 text-left"
-                      >
+                      <div className="plate-sm mt-1.5 bg-white/5 px-4 py-3.5 text-left">
                         <span className="font-cond block text-lg leading-tight font-extrabold tracking-wide text-white">
-                          🎨 GARAGE — CUSTOMIZE
+                          🏆 CREDITS
                         </span>
-                        <span className="block text-[12px] font-semibold text-white/85">
-                          Paint, accessories and looks for your lift and every aircraft.
+                        <span className="mt-1 block text-[12px] leading-snug font-semibold text-white/85">
+                          FreightLife by DG-Scripts — David's cross-dock.
+                          Cast: David, Noah, Bryant, Marcus, Brendon, Damien,
+                          Chantelle, Jon, Driver Brock, Driver Jeremy, Walt, Ray, Tom, Rico.
+                          Supervisor voice: Brendon (Damien, deeper, when
+                          you're Brendon). Dock radio: Radio Paradise Rock
+                          and friends. Built with Muse. Build {BUILD_STAMP}.
                         </span>
-                      </button>
+                      </div>
                       <button
                         type="button"
                         aria-label="Open the crew log"

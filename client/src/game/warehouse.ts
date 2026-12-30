@@ -1816,39 +1816,16 @@ export function buildWarehouse(): WarehouseRig {
     }
     // no swing-door panels on the trailer sides (David: removed)
     for (const s of [-1, 1]) {
-      // mudflap + reflector
-      trailerGroup.add(box(0.5, 0.62, 0.04, MAT.rubber,
-        def.x + s * 1.05, 0.32, (wz + dir * 3.4)));
       // landing gear: housing + leg + foot, down on the apron
       const gearZ = wz + dir * (TRAILER.depth - 2.4);
       trailerGroup.add(box(0.2, 0.85, 0.2, MAT.darkSteel,
-        def.x + s * 1.02, -0.18, gearZ));
+        def.x + s * 1.02, -0.46, gearZ));
       trailerGroup.add(box(0.13, 0.95, 0.13, MAT.steel,
         def.x + s * 1.02, -0.78, gearZ));
       trailerGroup.add(box(0.4, 0.07, 0.4, MAT.darkSteel,
         def.x + s * 1.02, RAMP.yardY + 0.04, gearZ));
       trailerGroup.add(box(0.07, 0.07, 0.9, MAT.steel,
         def.x + s * 0.72, -0.35, gearZ - dir * 0.42));
-      trailerGroup.add(box(0.16, 0.08, 0.03, MAT.amberBeacon,
-        def.x + s * (TRAILER.width / 2 + 0.06), 0.55, (wz + dir * 0.4)));
-      // side marker lamps down the skirt (amber front, red rear)
-      // + reflective tape segments between them
-      for (const [off, lamp] of [
-        [2.2, MAT.redLamp], [6.5, MAT.amberBeacon],
-        [10.5, MAT.amberBeacon], [14.6, MAT.amberBeacon],
-      ] as const) {
-        trailerGroup.add(box(0.03, 0.07, 0.16, lamp,
-          def.x + s * (TRAILER.width / 2 + 0.07), 0.42, (wz + dir * off)));
-      }
-      for (const off of [4.2, 8.5, 12.6]) {
-        trailerGroup.add(box(0.025, 0.09, 0.7, MAT.whitePaint,
-          def.x + s * (TRAILER.width / 2 + 0.065), 0.42, (wz + dir * off)));
-      }
-      // mudflap logo plate
-      const flap = sign(["FL"], "#17181a", "#ff6200", 0.34, 0.3);
-      flap.position.set(def.x + s * 1.05, 0.34, (wz + dir * 3.43));
-      flap.rotation.y = dir > 0 ? 0 : Math.PI;
-      trailerGroup.add(flap);
     }
     // gear cross shaft + crank handle on the east leg
     const gearZ2 = wz + dir * (TRAILER.depth - 2.4);
@@ -1894,33 +1871,13 @@ export function buildWarehouse(): WarehouseRig {
     for (const s of [-1, 1]) {
       trailerGroup.add(box(0.14, TRAILER.height, 0.1, MAT.steel,
         def.x + s * (TRAILER.width / 2 + 0.04), TRAILER.height / 2, (wz + dir * 0.05)));
-      // rear light cluster: stop/turn/reverse in a black housing
-      trailerGroup.add(box(0.34, 0.2, 0.06, MAT.blackPlastic,
-        def.x + s * 1.36, 0.46, (wz - dir * 0.03)));
-      for (const [lx, lr, lm] of [
-        [1.46, 0.055, MAT.redLamp], [1.34, 0.045, MAT.amberBeacon],
-        [1.24, 0.04, MAT.headlamp],
-      ] as const) {
-        const lamp = cyl(lr, lr, 0.04, lm,
-          def.x + s * lx, 0.46, (wz - dir * 0.07), 12);
-        lamp.rotation.x = Math.PI / 2;
-        trailerGroup.add(lamp);
-      }
-      // roof-edge marker + hinge hardware on the rear frame
-      trailerGroup.add(ball(0.035, MAT.redLamp,
-        def.x + s * 1.42, TRAILER.height + 0.02, (wz - dir * 0.02)));
+      // hinge hardware on the rear frame (no rear lights/plate
+      // on building trailers — David: they showed in the door)
       for (const hy of [0.8, 1.9, 3.0]) {
         trailerGroup.add(box(0.09, 0.22, 0.07, MAT.darkSteel,
           def.x + s * (TRAILER.width / 2 + 0.06), hy, (wz + dir * 0.02)));
       }
     }
-    // license plate + underride guard bar
-    const plateSign = sign(["MI · FL-8842"], "#f2f0ea", "#23262b", 0.52, 0.17);
-    plateSign.position.set(def.x - 0.9, 0.62, (wz - dir * 0.06));
-    plateSign.rotation.y = dir > 0 ? Math.PI : 0;
-    trailerGroup.add(plateSign);
-    trailerGroup.add(box(2.5, 0.14, 0.08, MAT.darkSteel,
-      def.x, 0.3, (wz + dir * 0.32)));
     // decking support bars (hidden until a dockhand installs them):
     // crossbars on the logistic posts, three under the deck-board zone
     const barZ = [1.6, 3.4, 5.2, 7.0, 8.8, 10.6];
@@ -2378,6 +2335,12 @@ export interface PersonRig {
   elbowR: THREE.Group;
   kneeL: THREE.Group;
   kneeR: THREE.Group;
+  // wrist + ankle joints too (David: joints on everybody) —
+  // hand hangs from wristL/R, boot from ankleL/R
+  wristL: THREE.Group;
+  wristR: THREE.Group;
+  ankleL: THREE.Group;
+  ankleR: THREE.Group;
   head: THREE.Group;
   torso: THREE.Group;
   beerCan?: THREE.Group; // Bryant's can — engine keeps it upright
@@ -2584,7 +2547,9 @@ export function buildPerson(opts: PersonOptions): PersonRig {
 
   // arms: shoulder pivot -> upper sleeve -> ELBOW joint -> forearm
   // + glove/hand, so the forearm bends at a real elbow
-  function arm(side: -1 | 1): { pivot: THREE.Group; elbow: THREE.Group } {
+  function arm(side: -1 | 1): {
+    pivot: THREE.Group; elbow: THREE.Group; wrist: THREE.Group;
+  } {
     const pivot = new THREE.Group();
     pivot.position.set(side * (torsoW / 2 + 0.045), 1.38, 0);
     const upperR = heavy ? 0.082 * limbG : slim ? 0.052 : 0.066;
@@ -2611,22 +2576,26 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     // round the duffel handle; everyone else hangs relaxed.
     const gripping = (opts.budLight && side > 0) ||
       (opts.duffel && side < 0);
+    const wrist = new THREE.Group();
+    wrist.position.set(side * 0.01, -0.285, -0.022);
+    wrist.name = side < 0 ? "wristL" : "wristR";
+    elbow.add(wrist);
     const hand = buildHand(gloveMat, side, gripping ? 0.9 : 0.28,
       heavy ? 1.1 : slim ? 0.94 : 1);
-    hand.position.set(side * 0.01, -0.295, -0.025);
+    hand.position.set(0, -0.01, -0.003);
     hand.rotation.set(gripping ? -0.35 : 0.06, side * 0.18, side * 0.05);
     hand.name = side < 0 ? "handL" : "handR";
-    elbow.add(hand);
+    wrist.add(hand);
     if (opts.gloves !== undefined) {
       elbow.add(cyl(0.052, 0.056, 0.09, gloveMat, side * 0.01, -0.26, -0.02, 12));
       // reflective glove cuff band
       elbow.add(cyl(0.057, 0.057, 0.025, MAT.chrome, side * 0.01, -0.225, -0.02, 12));
     }
     group.add(pivot);
-    return { pivot, elbow };
+    return { pivot, elbow, wrist };
   }
-  const { pivot: armL, elbow: elbowL } = arm(-1);
-  const { pivot: armR, elbow: elbowR } = arm(1);
+  const { pivot: armL, elbow: elbowL, wrist: wristL } = arm(-1);
+  const { pivot: armR, elbow: elbowR, wrist: wristR } = arm(1);
   if (opts.jeremy) {
     // colourful tattoo sleeve down the right forearm (reference)
     const tatTex = canvasTex(128, 256, (g, w, h) => {
@@ -2678,7 +2647,7 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     // Bryant's Bud Light: blue can, silver top, white label band —
     // gripped in the right hand, slight tilt like he's mid-shift
     const can = new THREE.Group();
-    can.position.set(0.01, -0.36, -0.03);
+    can.position.set(0, -0.05, -0.01);
     beerCan = can;
     const labelTex = canvasTex(256, 256, (g, w, h) => {
       g.fillStyle = "#0b3d91"; g.fillRect(0, 0, w, h);
@@ -2697,13 +2666,13 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     can.add(cyl(0.027, 0.032, 0.012, MAT.chrome, 0, 0.062, 0, 20)); // silver top
     can.add(cyl(0.032, 0.028, 0.01, MAT.chrome, 0, -0.06, 0, 20)); // base rim
     can.add(box(0.014, 0.004, 0.026, MAT.chrome, 0, 0.07, 0.004)); // pull tab
-    elbowR.add(can);
+    wristR.add(can);
   }
   if (opts.duffel) {
     // battered duffel hanging from Bryant's left hand
     const bag = new THREE.Group();
     bag.name = "duffel";
-    bag.position.set(-0.01, -0.35, -0.02);
+    bag.position.set(0, -0.07, 0);
     const body = cyl(0.15, 0.15, 0.52, mat(0x5a5148, 0.98), 0, -0.18, 0, 16);
     body.rotation.x = Math.PI / 2;
     bag.add(body);
@@ -2721,12 +2690,14 @@ export function buildPerson(opts: PersonOptions): PersonRig {
       0.016, mat(0x33291e, 0.98),
     ));
     bag.add(box(0.16, 0.12, 0.02, mat(0x8a6a40, 0.98), 0.14, -0.18, 0));
-    elbowL.add(bag);
+    wristL.add(bag);
   }
 
   // legs: hip pivot -> thigh -> KNEE joint -> shin + boot, so the
   // shin bends back at a real knee (never forwards)
-  function leg(side: -1 | 1): { pivot: THREE.Group; knee: THREE.Group } {
+  function leg(side: -1 | 1): {
+    pivot: THREE.Group; knee: THREE.Group; ankle: THREE.Group;
+  } {
     const pivot = new THREE.Group();
     pivot.position.set(side * (heavy ? 0.17 * spread : 0.13), 0.8, 0);
     const thighR = heavy ? 0.108 * limbG : slim ? 0.068 : 0.086;
@@ -2761,12 +2732,16 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     }
     // full work boot planted flat: sole bottom exactly at the
     // leg pivot's ground line (pivot y=0.8, boot origin -0.8)
+    const ankle = new THREE.Group();
+    ankle.position.set(0, -0.3, 0.015);
+    ankle.name = side < 0 ? "ankleL" : "ankleR";
+    knee.add(ankle);
     const boot = buildBoot(shoeMat,
       { shaft: !!opts.jeremy, leather: !!opts.jeremy });
-    boot.position.set(0, -0.38, 0.015);
-    knee.add(boot);
+    boot.position.set(0, -0.08, 0);
+    ankle.add(boot);
     group.add(pivot);
-    return { pivot, knee };
+    return { pivot, knee, ankle };
   }
   // modeling swarm: personal kit — wristwatch, belt keyring,
   // phone in the back pocket, glove cuffs. Merged with the limbs.
@@ -2797,8 +2772,8 @@ export function buildPerson(opts: PersonOptions): PersonRig {
     torsoIn.add(rbox(0.085, 0.16, 0.018, MAT.blackPlastic,
       -torsoW * 0.26, 0.8, torsoD * 0.5, 0.008));
   }
-  const { pivot: legL, knee: kneeL } = leg(-1);
-  const { pivot: legR, knee: kneeR } = leg(1);
+  const { pivot: legL, knee: kneeL, ankle: ankleL } = leg(-1);
+  const { pivot: legR, knee: kneeR, ankle: ankleR } = leg(1);
   mergeStaticMeshes(head,
     new Set<THREE.Object3D>(
       (head.userData.lids as THREE.Object3D[] | undefined) ?? []));
@@ -2806,17 +2781,21 @@ export function buildPerson(opts: PersonOptions): PersonRig {
   // stay live groups (the can is counter-rotated upright)
   mergeStaticMeshes(armL, new Set([elbowL]));
   mergeStaticMeshes(armR, new Set([elbowR]));
-  mergeStaticMeshes(elbowL, new Set(
-    elbowL.children.filter((c) => c.name === "duffel")));
-  mergeStaticMeshes(elbowR, new Set(beerCan ? [beerCan] : []));
+  mergeStaticMeshes(elbowL, new Set([wristL]));
+  mergeStaticMeshes(elbowR, new Set([wristR]));
+  mergeStaticMeshes(wristL, new Set(
+    wristL.children.filter((c) => c.name === "duffel")));
+  mergeStaticMeshes(wristR, new Set(beerCan ? [beerCan] : []));
   mergeStaticMeshes(legL, new Set([kneeL]));
   mergeStaticMeshes(legR, new Set([kneeR]));
-  mergeStaticMeshes(kneeL);
-  mergeStaticMeshes(kneeR);
+  mergeStaticMeshes(kneeL, new Set([ankleL]));
+  mergeStaticMeshes(kneeR, new Set([ankleR]));
+  mergeStaticMeshes(ankleL);
+  mergeStaticMeshes(ankleR);
   mergeStaticMeshes(group, new Set<THREE.Object3D>([head, armL, armR, legL, legR, torso]));
   mergeStaticMeshes(torso);
   group.add(contactShadow(0.85, 0.85, 0.32));
-  return { group, legL, legR, armL, armR, elbowL, elbowR, kneeL, kneeR, head, torso, beerCan };
+  return { group, legL, legR, armL, armR, elbowL, elbowR, kneeL, kneeR, wristL, wristR, ankleL, ankleR, head, torso, beerCan };
 }
 
 export function animateWalk(p: PersonRig, phase: number, amount: number) {
@@ -2829,8 +2808,8 @@ export function animateWalk(p: PersonRig, phase: number, amount: number) {
   // elbows stay softly bent: arms ride a touch forward of straight
   p.armL.rotation.x = -s * 0.8 - 0.09 * amount;
   p.armR.rotation.x = s * 0.8 - 0.09 * amount;
-  p.armL.rotation.z = 0.06 + Math.sin(phase) * 0.03 * amount;
-  p.armR.rotation.z = -0.06 - Math.sin(phase) * 0.03 * amount;
+  p.armL.rotation.z = -0.09 - Math.sin(phase) * 0.03 * amount;
+  p.armR.rotation.z = 0.09 + Math.sin(phase) * 0.03 * amount;
   // elbows: forearm folds as its arm swings forward, relaxes back;
   // a resting bend stays even at amount 0 (idle/preview reset pose)
   p.elbowL.rotation.x = 0.2 + Math.max(0, -Math.sin(phase)) * 0.42 * amount;
@@ -2852,6 +2831,78 @@ export function animateWalk(p: PersonRig, phase: number, amount: number) {
   p.torso.position.x = Math.sin(phase) * 0.012 * amount; // weight shift
   p.head.rotation.x = Math.sin(phase * 2 + 0.6) * 0.02 * amount;
   p.head.rotation.z = Math.sin(phase) * 0.018 * amount;
+  p.head.rotation.y = -Math.sin(phase) * 0.045 * amount; // counter-turn
+  // ankles: heel-strike roll into flat, toe-off push at the back
+  const ankle = (ph: number) =>
+    (-0.16 * Math.sin(ph - 0.5) -
+      0.34 * Math.pow(Math.max(0, -Math.cos(ph)), 2)) * amount;
+  p.ankleL.rotation.x = ankle(phase);
+  p.ankleR.rotation.x = ankle(phase + Math.PI);
+  // wrists lag the arm swing, hands loose
+  p.wristL.rotation.x = 0.16 * Math.sin(phase - 0.9) * amount;
+  p.wristR.rotation.x = -0.16 * Math.sin(phase - 0.9) * amount;
+  p.wristL.rotation.z = 0.08 * Math.sin(phase - 0.6) * amount;
+  p.wristR.rotation.z = 0.08 * Math.sin(phase - 0.6) * amount;
+  // hips roll a touch with each step
+  p.legL.rotation.z = 0.02 + Math.sin(phase) * 0.015 * amount;
+  p.legR.rotation.z = -0.02 + Math.sin(phase) * 0.015 * amount;
+}
+
+/** Idle life (David): breathing, weight shifting foot to foot,
+ *  head looking around, arms hanging with a micro-sway — nobody
+ *  stands like a mannequin. weight blends from the current pose
+ *  so it can fade in under a walk or a held pose; arms/head can
+ *  be left to the caller's pose (vape rip, crossed arms). */
+export function animateIdle(
+  p: PersonRig, t: number, seed = 0, weight = 1,
+  opts: { arms?: boolean; head?: boolean } = {},
+) {
+  const w = Math.max(0, Math.min(1, weight));
+  if (w <= 0) return;
+  const mix = (cur: number, target: number) => cur + (target - cur) * w;
+  const breath = Math.sin(t * 1.55 + seed * 7.3);
+  const shift = Math.sin(t * 0.42 + seed * 3.1); // weight foot to foot
+  p.torso.position.y = mix(p.torso.position.y, 0.82 + breath * 0.006);
+  p.torso.position.x = mix(p.torso.position.x, shift * 0.018);
+  p.torso.rotation.z = mix(p.torso.rotation.z, shift * 0.022);
+  p.torso.rotation.x = mix(p.torso.rotation.x, 0.02 + breath * 0.012);
+  p.torso.rotation.y = mix(p.torso.rotation.y,
+    Math.sin(t * 0.3 + seed * 5.7) * 0.05);
+  if (opts.head !== false) {
+    // look around in slow glances, never a smooth robot pan
+    const glance = Math.sin(t * 0.53 + seed * 9.4) +
+      0.6 * Math.sin(t * 1.31 + seed * 4.2);
+    p.head.rotation.y = mix(p.head.rotation.y,
+      Math.tanh(glance * 1.4) * 0.42);
+    p.head.rotation.x = mix(p.head.rotation.x,
+      -0.03 + Math.sin(t * 0.71 + seed * 6.1) * 0.07);
+    p.head.rotation.z = mix(p.head.rotation.z,
+      Math.sin(t * 0.47 + seed * 2.9) * 0.035);
+  }
+  if (opts.arms !== false) {
+    const sway = Math.sin(t * 1.55 + seed * 7.3 - 0.7);
+    p.armL.rotation.x = mix(p.armL.rotation.x, -0.04 + sway * 0.025);
+    p.armR.rotation.x = mix(p.armR.rotation.x, -0.04 - sway * 0.025);
+    p.armL.rotation.z = mix(p.armL.rotation.z,
+      -0.1 + shift * 0.02 - breath * 0.008);
+    p.armR.rotation.z = mix(p.armR.rotation.z,
+      0.1 + shift * 0.02 + breath * 0.008);
+    p.elbowL.rotation.x = mix(p.elbowL.rotation.x,
+      0.24 + Math.sin(t * 0.9 + seed * 8.3) * 0.05);
+    p.elbowR.rotation.x = mix(p.elbowR.rotation.x,
+      0.24 + Math.cos(t * 0.83 + seed * 5.2) * 0.05);
+    p.wristL.rotation.x = mix(p.wristL.rotation.x,
+      Math.sin(t * 1.2 + seed * 3.7) * 0.07);
+    p.wristR.rotation.x = mix(p.wristR.rotation.x,
+      Math.cos(t * 1.13 + seed * 6.9) * 0.07);
+  }
+  // soft knees, one leg taking the weight, ankles micro-adjusting
+  p.legL.rotation.x = mix(p.legL.rotation.x, 0.03 + shift * 0.02);
+  p.legR.rotation.x = mix(p.legR.rotation.x, -0.03 + shift * 0.02);
+  p.kneeL.rotation.x = mix(p.kneeL.rotation.x, -0.07 - Math.max(0, shift) * 0.06);
+  p.kneeR.rotation.x = mix(p.kneeR.rotation.x, -0.07 - Math.max(0, -shift) * 0.06);
+  p.ankleL.rotation.x = mix(p.ankleL.rotation.x, breath * 0.02);
+  p.ankleR.rotation.x = mix(p.ankleR.rotation.x, -breath * 0.02);
 }
 
 /**
@@ -3786,6 +3837,26 @@ function buildTerminalSite(group: THREE.Group, airSolids: AirSolid[]) {
   // three east spots. Nothing else is painted — the apron stays open
   // for swinging a semi + 53'.
   const stallMat = mat(0xf5c518, 0.85);
+  // trailer lines at EVERY building door (David: the other
+  // trailers at the building had none) — side lines running out
+  // from the wall so backing to any door has a stall to aim at
+  for (const [doorXs, wallZ, dir] of [
+    [Array.from({ length: 18 }, (_, i) => -36 + i * 6), HALL.north, -1],
+    [Array.from({ length: 16 }, (_, i) => -24 + i * 6), HALL.south, 1],
+  ] as const) {
+    for (const dx of doorXs) {
+      for (const sx of [dx - 2.6, dx + 2.6]) {
+        const line = box(0.14, 0.015, 17.6, stallMat,
+          sx, yardY + 0.035, wallZ + dir * 8.8);
+        line.castShadow = false;
+        group.add(line);
+      }
+      const end = box(5.34, 0.015, 0.14, stallMat,
+        dx, yardY + 0.035, wallZ + dir * 17.6);
+      end.castShadow = false;
+      group.add(end);
+    }
+  }
   SITE.northRowX.forEach((cx, i) => {
     for (const sx of [cx - 2.6, cx + 2.6]) {
       const line = box(0.14, 0.015, 17.6, stallMat, sx, yardY + 0.035, SITE.northRowZ);

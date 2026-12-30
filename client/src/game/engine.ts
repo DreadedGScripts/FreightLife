@@ -33,6 +33,9 @@ import {
 export const CHARACTER_NAMES: Record<string, string> = {
   david: "David", noah: "Noah", bryant: "Bryant", marcus: "Marcus",
   brendon: "Brendon", brock: "Driver Brock", jeremy: "Driver Jeremy",
+  // AI-only cast (never in the picker): Walt hostles, Ray/Tom run
+  // the road, Rico covers Marcus's lift, Sam is the 2nd AI lift
+  walt: "Walt", ray: "Ray", tom: "Tom", rico: "Rico", sam: "Sam",
 };
 export const VEST_COLORS = [0xd7e021, 0xff6200, 0x2ecc71, 0x38b6ff, 0xff5fa2, 0xf5c518];
 export function characterLook(id: string, vestIdx: number): CharacterLook {
@@ -81,6 +84,46 @@ export function characterLook(id: string, vestIdx: number): CharacterLook {
         hairColor: 0x14100e, hairStyle: "short",
         beardColor: 0x14100e, beardLength: 0, jeremy: true,
         gloves: 0x2b2e33, shoes: 0x6e4a2a,
+      };
+    case "walt": // AI hostler: older, gray beard, faded cap
+      return {
+        vest, skin: 0xd9a678, shirt: 0x4a4238, pants: 0x33302c,
+        build: "normal", hat: "cap", hatColor: 0x59504a,
+        hairColor: 0x9a958c, hairStyle: "short",
+        beardColor: 0x9a958c, beardLength: 0.2, beardScruffy: true,
+        gloves: 0x2b2e33, shoes: 0x33302c,
+      };
+    case "ray": // road driver 1: tall, dark beard, beanie
+      return {
+        vest, skin: 0xc98e64, shirt: 0x1f3a2e, pants: 0x23262b,
+        build: "normal", hat: "beanie", hatColor: 0x17181a,
+        hairColor: 0x14100e, hairStyle: "short",
+        beardColor: 0x14100e, beardLength: 0.24,
+        gloves: 0x2b2e33, shoes: 0x1c1d20,
+      };
+    case "tom": // road driver 2: clean-shaven, hard hat
+      return {
+        vest, skin: 0xe8b48f, shirt: 0x37424e, pants: 0x2e3440,
+        build: "normal", hat: "hard", hatColor: 0xf5c518,
+        hairColor: 0x6b4a2a, hairStyle: "short",
+        beardColor: 0x6b4a2a, beardLength: 0,
+        gloves: 0x2b2e33, shoes: 0x1c1d20,
+      };
+    case "rico": // covers Marcus's lift when Marcus is picked
+      return {
+        vest, skin: 0xb07a4e, shirt: 0x59504a, pants: 0x2b2e33,
+        build: "normal", hat: "cap", hatColor: 0xc8102e,
+        hairColor: 0x14100e, hairStyle: "messy", hairLength: 0.18,
+        beardColor: 0x14100e, beardLength: 0.07,
+        gloves: 0x2b2e33, shoes: 0x1c1d20,
+      };
+    case "sam":
+      return {
+        vest, skin: 0xe0aa7e, shirt: 0x2e3440, pants: 0x3a3f45,
+        build: "normal", hat: "cap", hatColor: 0x2e5e3a,
+        hairColor: 0x3d2812, hairStyle: "short",
+        beardColor: 0x3d2812, beardLength: 0.05,
+        gloves: 0x2b2e33, shoes: 0x33302c,
       };
     case "david":
       return {
@@ -171,7 +214,7 @@ import {
   BOOMBOX_POS, BUILDING, CHANTELLE_HOME, CHANTELLE_PATH, CUSTOMER_SPOT, DECK_SLOTS,
   DOORS, DOCK_STAND,
   HALL, HAZMAT_PAD, RAIL_ZOFF, RAMP, REWORK, SAFE_ZONE, SCANNER,
-  SITE, SMOKE_SPOT, TRAP_DOOR, TRAILER, YARD, animateWalk, buildPerson,
+  SITE, SMOKE_SPOT, TRAP_DOOR, TRAILER, YARD, animateIdle, animateWalk, buildPerson,
   dropZoneFor,
   buildWarehouse, doorDir, doorHallZ, doorTrailerZ, doorWallZ, groundY,
   type AirSolid, type DoorDef, type DoorRig, type PersonRig, type WarehouseRig
@@ -263,7 +306,7 @@ export interface HudState {
     playing: boolean;
     nearStand: boolean; // on foot at the stand: station buttons show
   };
-  bark: { text: string; id: number } | null;
+  bark: { text: string; id: number; who: string } | null;
   toast: { text: string; id: number; bad: boolean } | null;
   tipRisk: number;
   score: number;
@@ -336,7 +379,7 @@ export interface PalletSyncProps {
 export interface GameEvents {
   onHud: (h: HudState) => void;
   onTeamLoad: (source: "me" | "ai") => void;
-  onBark: (text: string, clipId: string) => void;
+  onBark: (text: string, clipId: string, who?: string) => void;
   onJon: (clipId: string) => void;
   onPalletState?: (
     key: string, state: string, x: number, z: number, heading: number,
@@ -1712,7 +1755,7 @@ export class Game {
   private remoteYard: Array<{
     x: number; z: number; h: number; spot: string; gear?: number;
   }> | null = null;
-  private lastBarkSync: { id: number; text: string; clip: string } | null = null;
+  private lastBarkSync: { id: number; text: string; clip: string; who: string } | null = null;
   private seenBarkId = 0;
   private palletEmitT = new Map<number, { t: number; state: string }>();
   private doorStatus = new Map<number, string>();
@@ -2376,12 +2419,16 @@ export class Game {
     });
     // his vape (only out when he's furious) + the cloud he rips
     this.supVape = new THREE.Group();
+    // in the right hand at the wrist — follows the elbow fold to
+    // his mouth instead of floating off the shoulder pivot
+    this.supVape.position.set(0, -0.03, -0.035);
+    this.supVape.rotation.x = 0.5;
     this.supVape.add(box(0.045, 0.16, 0.045,
       new THREE.MeshStandardMaterial({ color: 0x22242a, roughness: 0.4, metalness: 0.6 }),
-      0, -0.68, -0.06));
-    this.supVape.add(box(0.03, 0.05, 0.03, MAT.chrome, 0, -0.58, -0.06));
+      0, 0, 0));
+    this.supVape.add(box(0.03, 0.05, 0.03, MAT.chrome, 0, 0.1, 0));
     this.supVape.visible = false;
-    this.supervisor.armR.add(this.supVape);
+    this.supervisor.wristR.add(this.supVape);
     this.supCloud = new THREE.Group();
     const cloudMat = new THREE.MeshStandardMaterial({
       color: 0xf2f4f6, transparent: true, opacity: 0.55, roughness: 1,
@@ -2401,9 +2448,9 @@ export class Game {
     // it was facing downwards). His patrol arm rides at rotation.x
     // 0.85, so the board counter-rotates -1.15 to sit at a reading
     // tilt in his left hand instead of tipping its face at the floor.
-    clipboard.position.set(0.005, -0.32, -0.08);
-    clipboard.rotation.x = -1.15;
-    this.supervisor.elbowL.add(clipboard);
+    clipboard.position.set(0, -0.03, -0.07);
+    clipboard.rotation.x = -0.95;
+    this.supervisor.wristL.add(clipboard);
     const supRadio = rbox(0.08, 0.17, 0.05, MAT.blackPlastic, 0.12, 0.5, -0.155, 0.015);
     this.supervisor.torso.add(supRadio);
     this.supervisor.torso.add(cyl(0.007, 0.01, 0.2, MAT.blackPlastic, 0.1, 0.68, -0.155, 8));
@@ -2553,17 +2600,17 @@ export class Game {
     this.chantelle.group.add(chantelleLabel);
     // clipboard in her left hand, cigarette in her right (out when smoking)
     const chClip = makeClipboard(0.26, 0.36);
-    chClip.position.set(-0.01, -0.42, -0.07);
-    chClip.rotation.x = -0.3;
-    this.chantelle.elbowL.add(chClip);
+    chClip.position.set(0, -0.05, -0.06);
+    chClip.rotation.x = -0.55;
+    this.chantelle.wristL.add(chClip);
     this.chantelleCig = new THREE.Group();
-    this.chantelleCig.position.set(0.01, -0.36, -0.05);
+    this.chantelleCig.position.set(0, -0.045, -0.02);
     const cig = cyl(0.008, 0.008, 0.09, MAT.whitePaint, 0, 0, -0.04, 8);
     cig.rotation.x = Math.PI / 2;
     this.chantelleCig.add(cig);
     this.chantelleCig.add(ball(0.011, mat(0xff6200, 0.4), 0, 0, -0.09));
     this.chantelleCig.visible = false;
-    this.chantelle.elbowR.add(this.chantelleCig);
+    this.chantelle.wristR.add(this.chantelleCig);
     this.chantelleSmoke = new THREE.Group();
     const smokeMat = new THREE.MeshStandardMaterial({
       color: 0xe8ecef, transparent: true, opacity: 0.42, roughness: 1,
@@ -4476,15 +4523,20 @@ export class Game {
     this.rcGateIdx = 0;
   }
   private setNpcVisible(v: boolean) {
-    this.supervisor.group.visible = v;
-    if (this.damienSupervisor) this.damienSupervisor.group.visible = v;
+    // never two of anyone (David: double Brendon playing as
+    // Brendon): supervisor is Brendon OR Damien, Bryant/Jon hide
+    // when the player is wearing them / Damien's on
+    this.supervisor.group.visible = v && !this.supIsDamien;
+    if (this.damienSupervisor) {
+      this.damienSupervisor.group.visible = v && this.supIsDamien;
+    }
     this.pedestrian.group.visible = false; // spawn logic owns this one
     for (const ai of this.ais) ai.rig.group.visible = v;
-    this.bryant.group.visible = v;
+    this.bryant.group.visible = v && this.characterId !== "bryant";
     this.chantelle.group.visible = v;
     this.chantelleCig.visible = false;
     this.chantelleSmoke.visible = false;
-    if (this.jon) this.jon.group.visible = v;
+    if (this.jon) this.jon.group.visible = v && !this.supIsDamien;
     if (this.brockLift) this.brockLift.group.visible = v && !this.brockSuppressed;
     if (this.brockPerson) this.brockPerson.group.visible = v && !this.brockSuppressed;
     if (this.brockProp) this.brockProp.visible = v;
@@ -4869,13 +4921,12 @@ export class Game {
    *  on the crew (and Marcus doubled the same way). Identity =
    *  first candidate nobody human is wearing; operator + tag swap
    *  in place. */
-  private aiHostlerId = "david";
+  private aiHostlerId = "walt";
   private aiMarcusId = "marcus";
   private refreshAiCrewIdentity() {
     const taken = new Set<string>([this.characterId]);
     for (const r of this.remotes.values()) taken.add(r.character);
-    const hostlerId = ["david", "noah", "jeremy"]
-      .find((c) => !taken.has(c)) ?? "sam";
+    const hostlerId = "walt"; // AI-only cast, always
     if (this.aiHostlerRig && hostlerId !== this.aiHostlerId) {
       this.aiHostlerId = hostlerId;
       const rig = this.aiHostlerRig;
@@ -4889,13 +4940,12 @@ export class Game {
       (rig as { operator: THREE.Group }).operator = op;
       for (const sp of rig.group.children.filter(
         (c) => c instanceof THREE.Sprite)) rig.group.remove(sp);
-      const label = hostlerId === "sam" ? "SAM (AI)"
-        : `${(CHARACTER_NAMES[hostlerId] ?? hostlerId).toUpperCase()} (AI)`;
+      const label = "WALT (AI)";
       const tag = nameSprite(label, "#ffd27f");
       tag.position.y = 4.15;
       rig.group.add(tag);
     }
-    const marcusId = taken.has("marcus") ? "noah" : "marcus";
+    const marcusId = taken.has("marcus") ? "rico" : "marcus";
     if (marcusId !== this.aiMarcusId && this.ais.length > 0) {
       const ai = this.ais[0];
       if (ai) {
@@ -5313,13 +5363,13 @@ export class Game {
       const st = this.doorState.get(door.def.num);
       const isTrap = this.isTrap(door.def.num);
       const isInbound = this.isInbound(door.def.num);
-      // inbound trailers arrive with a built deck inside; outbound start bare
+      // inbound trailers arrive bare inside (David: deck bar
+      // stuff was in the way unloading) — freight on the floor,
+      // decking is for outbound loading
       if (st) {
         st.lock = isTrap;
-        st.board = isInbound;
-        st.barList = isInbound
-          ? [1.6, 3.4, 5.2].map((zOff) => ({ zOff, height: TRAILER.deckY }))
-          : [];
+        st.board = false;
+        st.barList = [];
         st.deckY = TRAILER.deckY;
         st.deckZ = doorTrailerZ(door.def, 3.4);
       }
@@ -5360,12 +5410,8 @@ export class Game {
     // two more deep in the trailer behind the deck
     this.spawnPallet(door.x, HALL.north - 3.3,
       { fromInbound: doorNum, y: 0.08, maxHeight: 1.35 });
-    // deck freight spotted at the board's rear edge (board spans
-    // north-5.35..north-1.45): skid face flush with the edge so forks
-    // fully engage from the doorway without the mast hitting the
-    // board or the floor pallet underneath
-    this.spawnPallet(door.x, HALL.north - 1.85,
-      { fromInbound: doorNum, y: TRAILER.deckY + 0.08, maxHeight: 1.6 });
+    this.spawnPallet(door.x, HALL.north - 6.0,
+      { fromInbound: doorNum, y: 0.08, maxHeight: 1.6 });
     this.spawnPallet(door.x, HALL.north - 8.6,
       { fromInbound: doorNum, y: 0.08, maxHeight: 1.7 });
     this.spawnPallet(door.x, HALL.north - 11.8,
@@ -5653,15 +5699,15 @@ export class Game {
     const text = lines[idx] ?? lines[0] ?? "";
     // cooldown sized to the spoken line (~13 chars/sec + breath)
     this.barkCd = this.elapsed + Math.max(7, text.length / 13 + 1.5);
-    this.barkText = { text, id: Date.now() + Math.random() };
+    const who = this.supIsDamien ? "Damien" : "Brendon";
+    this.barkText = { text, id: Date.now() + Math.random(), who };
     this.lastBarkSync = {
-      id: this.barkText.id, text,
-      clip: this.supIsDamien ? "" : `${kind}-${idx}`,
+      id: this.barkText.id, text, clip: `${kind}-${idx}`, who,
     };
     if (this.supState.mode === "patrol") this.supState.pointT = 2.2;
-    // Damien supervises in text only — Brendon's recorded voice
-    // doesn't come out of Damien's mouth
-    if (!this.supIsDamien) this.events.onBark(text, `${kind}-${idx}`);
+    // Damien says Brendon's lines when you play as Brendon
+    // (David) — same clips, deeper voice in the App
+    this.events.onBark(text, `${kind}-${idx}`, who);
     this.emitHud();
   }
 
@@ -5685,15 +5731,16 @@ export class Game {
     const text =
       `${who}: ${lines[idx] ?? ""} Receiving on Doors ${inn} tonight, trap's ${this.trapDoorNum()} — break 'em north, load 'em south.${mine}${party}`;
     this.barkCd = this.elapsed + Math.max(9, text.length / 13 + 1.5);
-    this.barkText = { text, id: Date.now() + Math.random() };
+    this.barkText = {
+      text, id: Date.now() + Math.random(),
+      who: this.supIsDamien ? "Damien" : "Brendon",
+    };
     this.lastBarkSync = {
-      id: this.barkText.id, text,
-      clip: this.supIsDamien ? "" : `start-${idx}`,
+      id: this.barkText.id, text, clip: `start-${idx}`,
+      who: this.barkText.who,
     };
     if (this.supState.mode === "patrol") this.supState.pointT = 4;
-    if (!this.supIsDamien) {
-      this.events.onBark(text, `start-${idx}`);
-    }
+    this.events.onBark(text, `start-${idx}`, this.barkText.who);
     this.events.onRadio?.(text);
     this.emitHud();
   }
@@ -6475,7 +6522,11 @@ export class Game {
       this.footPos.z,
     );
     w.group.rotation.y = this.footHeading;
-    animateWalk(w, this.footPhase, Math.min(1, Math.abs(this.footSpeed) / 1.6));
+    const walkAmt = Math.min(1, Math.abs(this.footSpeed) / 1.6);
+    animateWalk(w, this.footPhase, walkAmt);
+    if (!carrying && walkAmt < 0.3) {
+      animateIdle(w, this.elapsed, 1, 1 - walkAmt / 0.3);
+    }
     if (carrying) {
       w.armL.rotation.x = 2.75;
       w.armR.rotation.x = 2.75;
@@ -6488,7 +6539,7 @@ export class Game {
       this.carriedBoard.rotation.y = this.footHeading;
       this.carriedBoard.rotation.x = 0.1;
       this.carriedBars.position.set(
-        this.footPos.x + fx * 0.18, this.footPos.y + 1.72, this.footPos.z + fz * 0.18,
+        this.footPos.x + fx * 0.18, this.footPos.y + 1.58, this.footPos.z + fz * 0.18,
       );
       this.carriedBars.rotation.y = this.footHeading;
       this.carriedBars.rotation.x = 0.06;
@@ -7632,21 +7683,19 @@ export class Game {
             (q.state === "staging" || q.state === "resting"),
         );
         const st = this.doorState.get(num);
-        if (!left && st && st.barList.length === 0 && !st.board) {
+        if (!left && st) {
           const t = (this.inboundTimers.get(num) ?? 22) - dt;
           if (t <= 0) {
             this.inboundTimers.delete(num);
-            st.board = true;
-            st.barList = [1.6, 3.4, 5.2].map(
-              (zOff) => ({ zOff, height: TRAILER.deckY }),
-            );
+            st.board = false;
+            st.barList = [];
             st.deckY = TRAILER.deckY;
             st.deckZ = HALL.north - 3.4; // inbound = north side
             const rig = this.warehouse.doors.find((d) => d.def.num === num);
             if (rig) this.refreshDeck(rig);
             this.spawnInbound(num);
             this.emitDoor(num, "unloading");
-            this.showToast(`Door ${num}: fresh inbound spotted — loaded, deck built. Break it down`, false);
+            this.showToast(`Door ${num}: fresh inbound spotted — loaded. Break it down`, false);
             this.bark("idle");
           } else {
             this.inboundTimers.set(num, t);
@@ -8572,8 +8621,9 @@ export class Game {
     label.position.y = 2.1;
     this.jon.group.add(label);
     const clipboard = makeClipboard(0.24, 0.32);
-    clipboard.position.set(0, -0.28, -0.06);
-    this.jon.armL.add(clipboard);
+    clipboard.position.set(0, -0.04, -0.06);
+    clipboard.rotation.x = -0.7;
+    this.jon.wristL.add(clipboard);
     this.jon.group.position.set(this.jonState.x, 0, this.jonState.z);
     this.scene.add(this.jon.group);
   }
@@ -8737,6 +8787,7 @@ export class Game {
       rig.head.rotation.y = sheeshing
         ? Math.sin(this.elapsed * 9) * 0.22 : 0;
       rig.torso.rotation.x = -0.04;
+      animateIdle(rig, this.elapsed, 4, 0.55, { arms: false, head: sheeshing });
     }
     this.brockSheesh.position.set(
       b.x, groundY(b.x, b.z) + 2.35, b.z);
@@ -8927,6 +8978,7 @@ export class Game {
         rig.head.rotation.x = -0.1;
         rig.head.rotation.z = Math.sin(c.phase * 0.8) * 0.05;
       }
+      animateIdle(rig, this.elapsed, 5, 0.5, { arms: false, head: false });
       this.chantelleCig.visible = false;
       this.chantelleSmoke.visible = false;
       if (c.t <= 0 && this.running) {
@@ -9167,8 +9219,8 @@ export class Game {
     const check = Math.max(0, Math.sin(js.phase * 0.45)) ** 3;
     jon.armL.rotation.x = 0.35 + check * 0.55; // clipboard up
     jon.armR.rotation.x = 0.08;
-    jon.armL.rotation.z = 0.08;
-    jon.armR.rotation.z = -0.08;
+    jon.armL.rotation.z = -0.09;
+    jon.armR.rotation.z = 0.09;
     jon.legL.rotation.x = 0.05;
     jon.legR.rotation.x = -0.05;
     jon.elbowL.rotation.x = 0.45 + check * 0.5;
@@ -9177,6 +9229,7 @@ export class Game {
     jon.kneeR.rotation.x = -0.08;
     jon.head.rotation.x = check * 0.28; // glances at the board
     jon.head.rotation.z = 0;
+    animateIdle(jon, this.elapsed, 7, 0.5, { arms: false, head: false });
   }
 
   private hitBrendon(fromX: number, fromZ: number, power: number) {
@@ -9277,6 +9330,7 @@ export class Game {
       sup.head.rotation.x = s.t < 1.1 ? 0.22 : -0.08;
       sup.legL.rotation.x = 0.12;
       sup.legR.rotation.x = -0.12;
+      animateIdle(sup, this.elapsed, 6, 0.6, { arms: false, head: false });
       const cloudT = (s.t - 1.05) / 1.5;
       if (cloudT > 0) {
         this.supCloud.visible = true;
@@ -10173,6 +10227,7 @@ export class Game {
       this.walker.group.position.set(this.pos.x - 2.6, 0, this.pos.z + 0.6);
       this.walker.group.rotation.y = this.previewSpin;
       animateWalk(this.walker, this.previewPhase, 0.12);
+      animateIdle(this.walker, this.elapsed, 2, 0.85);
       this.previewSignature(dt);
       // framed so lift + preview character sit right of the menu
       // panel (desktop) / above it (portrait), gentle sway; camera
@@ -10917,15 +10972,16 @@ export class Game {
       this.damienSupervisor.head.add(chain);
       const dWatch = new THREE.Mesh(
         new THREE.TorusGeometry(0.048, 0.016, 8, 18), MAT.blackPlastic);
-      dWatch.position.set(-0.035, -0.64, -0.01);
+      dWatch.position.set(-0.035, -0.26, -0.01);
       dWatch.rotation.x = Math.PI / 2;
-      this.damienSupervisor.armL.add(dWatch);
+      this.damienSupervisor.elbowL.add(dWatch);
       const label = nameSprite("SUPERVISOR DAMIEN", "#ffb020");
       label.position.y = 2.1;
       this.damienSupervisor.group.add(label);
       const clipboard = makeClipboard(0.24, 0.32);
-      clipboard.position.set(0, -0.28, -0.06);
-      this.damienSupervisor.armL.add(clipboard);
+      clipboard.position.set(0, -0.04, -0.06);
+      clipboard.rotation.x = -0.85;
+      this.damienSupervisor.wristL.add(clipboard);
       this.scene.add(this.damienSupervisor.group);
     }
     if (this.supervisor) this.supervisor.group.visible = !this.supIsDamien;
@@ -13604,10 +13660,13 @@ export class Game {
           Array<{ zOff: number; height: number }>;
         if (Array.isArray(bars)) st.barList = bars;
       } catch { /* keep local bars */ }
-    } else if (d.bars && st.barList.length === 0) {
-      st.barList = [1.6, 3.4, 5.2].map((zOff) => ({ zOff, height: TRAILER.deckY }));
+    } else {
+      // barsJson is the only source of truth. The legacy `bars`
+      // flag on old server rows used to synthesize three deck
+      // bars into EVERY building trailer on sync (David: bars
+      // in all the trailers) — no json, no bars.
+      st.barList = [];
     }
-    if (!d.bars && !d.barsJson) st.barList = [];
     st.board = d.board;
     this.refreshDeck(door);
     this.doorStatus.set(d.doorNum, d.status);
@@ -13955,12 +14014,12 @@ export class Game {
         this.emitHud();
       }
     }
-    const bark = (w as { bark?: { id: number; text: string; clip: string } | null }).bark;
+    const bark = (w as { bark?: { id: number; text: string; clip: string; who?: string } | null }).bark;
     if (bark && bark.id !== this.seenBarkId &&
         bark.id !== this.lastBarkSync?.id) {
       this.seenBarkId = bark.id;
-      this.barkText = { text: bark.text, id: bark.id };
-      if (bark.clip) this.events.onBark(bark.text, bark.clip);
+      this.barkText = { text: bark.text, id: bark.id, who: bark.who ?? "Brendon" };
+      if (bark.clip) this.events.onBark(bark.text, bark.clip, bark.who);
       this.emitHud();
     }
     this.applyRemoteCustomer(
@@ -14379,7 +14438,8 @@ export class Game {
     this.hostlerRig = buildHostler(davidLook, "DAVID");
     this.hostlerRig.group.visible = false;
     this.scene.add(this.hostlerRig.group);
-    this.aiHostlerRig = buildHostler(davidLook, "DAVID (AI)");
+    this.aiHostlerRig = buildHostler(
+      characterLook("walt", 1), "WALT (AI)");
     this.aiHostlerRig.group.visible = false;
     this.scene.add(this.aiHostlerRig.group);
     this.setupTraffic();
@@ -15195,9 +15255,12 @@ export class Game {
       h.prevSpeed = h.speed;
       const prev = { x: h.x, z: h.z, heading: h.heading };
       // tug test strain: pulling forward against the locked trailer
-      if (t && !t.tugTested && input.drive > 0.25) {
-        this.tugStrain += dt * 0.55 * input.drive;
-        if (this.tugStrain >= 0.32) this.completeTugTest(t);
+      if (t && !t.tugTested && input.drive > 0.1) {
+        // pups tug exactly like long vans (David: pup tug test
+        // wasn't completing) — any real forward pull strains the
+        // pin and passes in under a second of holding it
+        this.tugStrain += dt * (0.45 + 0.75 * Math.abs(input.drive));
+        if (this.tugStrain >= 0.34) this.completeTugTest(t);
       }
       // front-wheel steering: press right (steer>0) = turn right.
       // Heading decreases turning right in this frame (forward is
@@ -15655,7 +15718,7 @@ export class Game {
     // while he keeps working the loop — he never backs under a
     // trailer, tows one through the building, or swings behind
     // the docked vans.
-    // AI David works the north apron loop in the semi so the yard
+    // AI Walt works the north apron loop in the semi so the yard
     // feels alive; a human hostler takes over (AI drops out).
     // He YIELDS (David): stops short for you and for road drivers,
     // steers around only while rolling, and slows into turns so
@@ -15856,7 +15919,7 @@ export class Game {
   // trailer -> job queues with trailer/door/full-empty/weight/
   // yard spot -> hostler accepts (or skips) -> completion clears
   // it for everyone and queues a fresh empty for the door. Synced
-  // through worldState merge; AI David works it with no human.
+  // through worldState merge; AI Walt works it with no human.
   private rollTrailerWeight(t: YardTrailer, buildingPull: boolean) {
     // building pulls: majority EMPTY, sometimes FULL (David)
     const full = buildingPull ? rnd() < 0.32 : rnd() < 0.45;
@@ -16024,7 +16087,8 @@ export class Game {
     if (job.kind === "pull" && job.doorNum) {
       const van = this.yardTrailers.find((t) =>
         !t.coupled && t.spot.startsWith("Yard") &&
-        t.id !== job.trailerId);
+        t.id !== job.trailerId &&
+        !this.trailerBusyForAi(t, "", true));
       this.enqueueDispatch({
         kind: "spot", trailerId: van?.id ?? -1,
         trailerNum: van?.num ?? "next empty",
@@ -16035,26 +16099,77 @@ export class Game {
     }
     this.emitHud();
   }
-  /** AI David works the queue when no human hostler is on.
+  /** AI Walt works the queue when no human hostler is on.
    *  No hookup maneuvers (David: they clearly can't) — the job
    *  runs on a timer while he drives his north-apron loop, and
    *  the trailer is spotted/pulled when it completes below. The
    *  old scripted maneuver lerped in straight lines, flying
    *  through the building and behind the docked trailers. */
+  /** A human has this trailer: coupled to their semi, on their
+   * job list, accepted by them on dispatch, or they (or a remote
+   * teammate) are physically on/in/beside it — working the door,
+   * backing under it, doing the procedure. AI never takes it
+   * (David: an AI took his trailer and teleported him). */
+  private playerClaimsTrailer(t: YardTrailer): boolean {
+    if (this.hostler.coupled === t) return true;
+    if (this.hostlerJobs.slice(this.hostler.jobIdx)
+      .some((j) => j.trailer === t.id)) return true;
+    if (this.dispatchQueue.some((j) =>
+      j.trailerId === t.id && j.status === "accepted" &&
+      j.acceptedBy && !j.acceptedBy.includes("(AI)"))) return true;
+    const c = Math.cos(t.heading), sn = Math.sin(t.heading);
+    const near = (x: number, z: number) => {
+      const dx = x - t.x, dz = z - t.z;
+      const lx = dx * c - dz * sn;
+      const lz = dx * sn + dz * c;
+      return Math.abs(lx) < 3.4 && Math.abs(lz) < t.halfLen + 3.2;
+    };
+    const spot = this.playerSpot();
+    if (near(spot.x, spot.z)) return true;
+    // coupled semi's trailer body counts too (playerSpot is cab)
+    if (this.hostler.coupled &&
+        near(this.hostler.coupled.x, this.hostler.coupled.z)) {
+      return true;
+    }
+    for (const r of this.remotes.values()) {
+      if (near(r.target.x, r.target.z)) return true;
+    }
+    return false;
+  }
+  /** Trailer is spoken for — by a human, Walt's current job, a
+   * road driver, or another dispatch job. AI picks something
+   * else; two drivers never work the same trailer. */
+  private trailerBusyForAi(
+    t: YardTrailer, exceptJobId = "", blockQueued = false,
+  ): boolean {
+    if (t.coupled) return true; // hooked to somebody already
+    if (this.playerClaimsTrailer(t)) return true;
+    if (this.traffic.some((tr) => tr.active && tr.trailer === t)) {
+      return true;
+    }
+    return this.dispatchQueue.some((j) =>
+      j.id !== exceptJobId && j.trailerId === t.id &&
+      (j.status === "accepted" ||
+        (blockQueued && j.status === "queued")));
+  }
   private updateAiDispatch(dt: number) {
     if (!this.aiHostlerOn || this.gameMode === "hostler") return;
     if (!this.aiDispatch) {
-      const job = this.dispatchQueue.find((j) => j.status === "queued");
+      const job = this.dispatchQueue.find((j) =>
+        j.status === "queued" &&
+        (j.trailerId < 0 || !this.yardTrailers[j.trailerId] ||
+          !this.trailerBusyForAi(
+            this.yardTrailers[j.trailerId]!, j.id)));
       if (!job) return;
       job.status = "accepted";
-      job.acceptedBy = "David (AI)";
+      job.acceptedBy = "Walt (AI)";
       job.version += 1;
       this.aiDispatch = {
         id: job.id, t: 0,
         dur: Math.max(18, 12 + job.weightLb / 3000),
       };
       this.events.onRadio?.(
-        `David (AI hostler) accepted ${job.trailerNum}: ${job.fromLabel} → ${job.toLabel} (${job.full ? "FULL" : "EMPTY"} ${job.weightLb.toLocaleString()} lb)`);
+        `Walt (AI hostler) accepted ${job.trailerNum}: ${job.fromLabel} → ${job.toLabel} (${job.full ? "FULL" : "EMPTY"} ${job.weightLb.toLocaleString()} lb)`);
       this.emitHud();
       return;
     }
@@ -16066,6 +16181,17 @@ export class Game {
     if (!job) return;
     const van = job.trailerId >= 0
       ? this.yardTrailers[job.trailerId] : undefined;
+    if (van && this.trailerBusyForAi(van, job.id)) {
+      // a human claimed it while Walt was "working" — hand the
+      // job back untouched instead of teleporting their trailer
+      job.status = "queued";
+      job.acceptedBy = "";
+      job.version += 1;
+      this.events.onRadio?.(
+        `Walt (AI hostler): leaving ${job.trailerNum} — you're on it`);
+      this.emitHud();
+      return;
+    }
     if (job.kind === "pull") {
       if (van) {
         const s = this.emptyYardSpot();
@@ -16182,8 +16308,8 @@ export class Game {
   private setupTraffic() {
     for (let i = 0; i < 2; i++) {
       const rig = buildHostler(
-        characterLook(i === 0 ? "marcus" : "sam", i + 1),
-        i === 0 ? "ROAD DRIVER" : "ROAD DRIVER 2");
+        characterLook(i === 0 ? "ray" : "tom", i + 1),
+        i === 0 ? "RAY (ROAD)" : "TOM (ROAD)");
       rig.group.visible = false;
       this.scene.add(rig.group);
       this.traffic.push({
@@ -16210,7 +16336,8 @@ export class Game {
     const takeable = this.yardTrailers.filter((t) =>
       t.spot.startsWith("Yard") && !t.coupled &&
       t.id !== job?.trailer &&
-      !(this.partyHostler && committed.has(t.id)));
+      !(this.partyHostler && committed.has(t.id)) &&
+      !this.trailerBusyForAi(t, "", true));
     // drop one back if any are out; else hook one if the yard has
     // spares (always leave the hostler something to work with)
     if (offsite.length > 0 && (takeable.length <= 2 || rnd() < 0.7)) {
@@ -16472,6 +16599,18 @@ export class Game {
     }
     for (const tr of this.traffic) {
       if (!tr.active) continue;
+      if (tr.kind === "pickup" && tr.trailer &&
+          !tr.trailer.coupled &&
+          !["exitEast", "exitSouth", "exitWest", "gate"]
+            .includes(tr.phase) &&
+          this.playerClaimsTrailer(tr.trailer)) {
+        this.events.onRadio?.(
+          `Road driver: leaving ${tr.trailer.num} — hostler's on it`);
+        tr.trailer = null;
+        tr.reverse = false;
+        tr.speed = 0;
+        tr.phase = "exitEast";
+      }
       const spotX = SITE.northRowX[tr.spotIdx] ?? 35;
       // stuck watchdog: if a driving phase makes no progress for
       // 7s (blocked, orbiting, wedged), reset to the aisle setup

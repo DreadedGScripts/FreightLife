@@ -2,7 +2,7 @@
 // for the yard job: back trailers squarely into dock doors and yard
 // spots with the real coupling procedure — kingpin, tug test, crank
 // landing gear, glad hands + light cord, chocks.
-// A human drives David first; AI David only fills in when nobody does.
+// A human drives David first; AI Walt only fills in when nobody does.
 import * as THREE from "three";
 import {
   MAT, ball, boltRow, box, buildOperator, fenderShell, canvasTex, contactShadow, cyl, glowSprite,

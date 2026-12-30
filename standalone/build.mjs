@@ -4,7 +4,7 @@
 import tailwind from "bun-plugin-tailwind";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { execSync } from "node:child_process";
 
 const root = join(fileURLToPath(new URL(".", import.meta.url)), "..");
@@ -89,4 +89,7 @@ if (!result.success) {
   for (const log of result.logs) console.error(log);
   process.exit(1);
 }
+// share image at a stable URL for og:image / twitter:image
+copyFileSync(join(root, "client/src/assets/share.webp"),
+  join(root, "client/dist/share.webp"));
 console.log(`FreightLife client built: ${result.outputs.length} files`);
