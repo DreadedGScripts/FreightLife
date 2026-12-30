@@ -5,8 +5,29 @@ import tailwind from "bun-plugin-tailwind";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execSync } from "node:child_process";
 
 const root = join(fileURLToPath(new URL(".", import.meta.url)), "..");
+
+// Build stamp for Settings ("<date> · <short commit>"), injected as
+// __FREIGHTLIFE_BUILD__ so the live site names the exact deployed
+// push. Render sets RENDER_GIT_COMMIT at build time; fall back to
+// the local checkout's HEAD, then to the date alone.
+function buildStamp() {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Detroit",
+    year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(new Date());
+  const part = (t) => parts.find((p) => p.type === t)?.value ?? "";
+  const date = `${part("year")}-${part("month")}-${part("day")}`;
+  let commit = (process.env.RENDER_GIT_COMMIT || "").trim();
+  if (!commit) {
+    try {
+      commit = execSync("git rev-parse HEAD", { cwd: root, encoding: "utf8" }).trim();
+    } catch { commit = ""; }
+  }
+  return commit ? `${date} · ${commit.slice(0, 7)}` : date;
+}
 
 // Binary assets (Brendon model + voice barks) ship in the repo as
 // base64 text (*.b64) so the whole package is UTF-8; decode them
@@ -57,7 +78,10 @@ const result = await Bun.build({
   outdir: join(root, "client/dist"),
   minify: true,
   target: "browser",
-  define: { "process.env.NODE_ENV": '"production"' },
+  define: {
+    "process.env.NODE_ENV": '"production"',
+    __FREIGHTLIFE_BUILD__: JSON.stringify(buildStamp()),
+  },
   plugins: [shimPlugin, tailwind],
 });
 

@@ -12,6 +12,19 @@ import {
   type GraphicsMode, type HotasSettings, type HudState, type Keybinds,
 } from "./game/engine";
 
+// Build stamp shown at the top of Settings so David can tell
+// exactly which build is live. The standalone/Render build injects
+// "<date> · <short commit>" via a Bun define (standalone/build.mjs),
+// so the live site always names the deployed push; the Muse build
+// falls back to the hand-bumped date below. Bump BUILD_VERSION on
+// every edit.
+declare const __FREIGHTLIFE_BUILD__: string | undefined;
+const BUILD_VERSION = "v43";
+const BUILD_STAMP =
+  typeof __FREIGHTLIFE_BUILD__ === "string" && __FREIGHTLIFE_BUILD__
+    ? `${__FREIGHTLIFE_BUILD__} · ${BUILD_VERSION}`
+    : `2026-12-29 · ${BUILD_VERSION}`;
+
 const AIRCRAFT_BUTTONS: Array<{
   id: AircraftKind; label: string; bg: string; blurb: string;
 }> = [
@@ -4472,6 +4485,9 @@ export function App() {
                   <div className="flex flex-col gap-1.5 lg:grid lg:grid-cols-2 lg:items-start lg:gap-3">
                     <div className="bg-emerald-900/40 px-3 py-2 text-[12px] font-semibold text-emerald-200">
                       💾 Settings save automatically.
+                      <div className="tnum mt-0.5 text-[11px] font-normal text-emerald-200/70">
+                        Build {BUILD_STAMP}
+                      </div>
                     </div>
                     <div className="bg-white/5 px-3 py-2">
                       <div className="flex items-center gap-3">
