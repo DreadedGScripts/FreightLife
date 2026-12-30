@@ -1607,6 +1607,13 @@ export class Game {
   private autoFp = true;
   private autoFpActive = false;
   private autoFpOverride = false;
+  // override is per-approach only (David: approach angle EVERY
+  // time) — it dies when the skid changes, he backs clear, picks
+  // the load up, gets off/on, or a few seconds pass. Before, one
+  // drag/C press suppressed the approach cam for every later skid.
+  private autoFpOverridePallet: number | null = null;
+  private autoFpOverrideT = 0;
+  private autoFpHintDone = false;
   // ghost lift in operator view (David: whole truck at 20% opacity,
   // forks stay solid so blades/tips read against floor and skid) —
   // cloned materials, player truck only, operator stays solid
@@ -1950,7 +1957,7 @@ export class Game {
     z: number; waitT: number; loadedPallet: Pallet | null;
     color: number; look: object; // synced so every screen matches
   } | null = null;
-  private customerTimer = 18; // first customer shortly into the shift
+  private customerTimer = 170; // will-call is RARE (David)
   private customerSeq = 0;
   private hudT = 0;
   private fpsEma = 60;
@@ -2855,9 +2862,21 @@ export class Game {
     // typing in a text field (friend's room code, name) must never
     // be eaten by game keybinds (David couldn't type a code)
     const t = e.target as HTMLElement | null;
-    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" ||
-        t.tagName === "SELECT" || t.isContentEditable)) return;
-    const k = e.key.toLowerCase();
+    // only real text entry eats keys — a focused HUD button or the
+    // radio volume slider must never swallow SPACE (David: spacebar
+    // did nothing; a focused button could also re-fire on space and
+    // pull the kingpin release by itself)
+    const inputType = t?.tagName === "INPUT"
+      ? ((t as HTMLInputElement).type || "text") : "";
+    if (t && ((t.tagName === "INPUT" &&
+        !["range", "checkbox", "radio", "button"].includes(inputType)) ||
+        t.tagName === "TEXTAREA" || t.tagName === "SELECT" ||
+        t.isContentEditable)) return;
+    const k = e.code === "Space" ? " " : e.key.toLowerCase();
+    if ((k === " " || k === "enter") && t?.tagName === "BUTTON") {
+      e.preventDefault();
+      t.blur();
+    }
     const bound = Object.values(this.binds);
     if (["arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(k) ||
         bound.includes(k)) {
@@ -2922,7 +2941,10 @@ export class Game {
     }
   };
   private onKeyUp = (e: KeyboardEvent) => {
-    this.keys.delete(e.key.toLowerCase());
+    // spacebar button activation fires on keyUP — cancel it so a
+    // focused HUD button can never click itself (release pulled!)
+    if (e.code === "Space") e.preventDefault();
+    this.keys.delete(e.code === "Space" ? " " : e.key.toLowerCase());
   };
 
   // ------------------------------------------------------------ public API
@@ -3589,7 +3611,7 @@ export class Game {
     if (this.autoFpActive) {
       // manual override: leave first-person for this pick
       this.autoFpActive = false;
-      this.autoFpOverride = true;
+      this.setAutoFpOverride();
     }
     // on the forklift: Chase / Three-quarter / Operator (David:
     // "allow for 3 quater method on the forklift") — no Dock view,
@@ -3606,6 +3628,17 @@ export class Game {
   setAutoFirstPerson(on: boolean) {
     this.autoFp = on;
     if (!on) this.autoFpActive = false;
+  }
+  private setAutoFpOverride() {
+    this.autoFpOverride = true;
+    this.autoFpOverridePallet = this.forkEngagement()?.pallet.id ?? null;
+    this.autoFpOverrideT = 6;
+  }
+  private clearAutoFp() {
+    this.autoFpActive = false;
+    this.autoFpOverride = false;
+    this.autoFpOverridePallet = null;
+    this.autoFpOverrideT = 0;
   }
   setGhostLift(on: boolean) {
     this.ghostLift = on;
@@ -4070,13 +4103,21 @@ export class Game {
   }
 
   setKeybinds(binds: Keybinds) {
-    this.binds = { ...binds };
+    // SPACE/ENTER are the interact key — never a rebind target, or
+    // spacebar stops working everywhere (David)
+    const clean = { ...binds };
+    (Object.keys(clean) as Array<keyof Keybinds>).forEach((key) => {
+      if (clean[key] === " " || clean[key] === "enter" || !clean[key]) {
+        clean[key] = DEFAULT_BINDS[key];
+      }
+    });
+    this.binds = clean;
   }
 
   resetCamera() {
     if (this.autoFpActive) {
       this.autoFpActive = false;
-      this.autoFpOverride = true;
+      this.setAutoFpOverride();
     }
     this.camYaw = 0;
     this.camPitch = this.gameMode === "hostler" ? 0.38 : 0.42;
@@ -4185,7 +4226,7 @@ export class Game {
         } else if (this.mode === "drive") {
           // mouse wins on the lift: orbiting by hand suppresses the
           // auto approach camera and reverse look-back for this move
-          this.autoFpOverride = true;
+          this.setAutoFpOverride();
           if (this.speed < -0.1) this.reverseOverride = true;
         }
       }
@@ -4275,6 +4316,7 @@ export class Game {
           return;
         }
         h.onFoot = false;
+        this.clearAutoFp();
         this.mode = "drive";
         this.cameraMode = 0; // semi chase, following the truck
         this.hostlerCamHeading = h.heading;
@@ -4287,6 +4329,8 @@ export class Game {
           return;
         }
         h.onFoot = true;
+        this.clearAutoFp();
+        h.speed = 0; // parking brake set — she doesn't creep off the pin
         this.hostlerRig.operator.visible = false;
         this.audio.airBrake();
         // step down beside the cab door (left side of the semi)
@@ -4322,6 +4366,7 @@ export class Game {
         return;
       }
       this.mode = "drive";
+      this.clearAutoFp();
       this.walker.group.visible = false;
       this.player.operator.visible = true;
       this.seatbelt = true;
@@ -4349,6 +4394,7 @@ export class Game {
       return;
     }
     this.mode = "foot";
+    this.clearAutoFp();
     this.speed = 0;
     const right = new THREE.Vector2(-Math.cos(this.heading), Math.sin(this.heading));
     this.footPos.set(
@@ -4398,6 +4444,7 @@ export class Game {
     else if (opts?.shiftMins) this.timeLeft = opts.shiftMins * 60;
     this.shiftTotalSecs = Math.max(60, this.timeLeft);
     this.running = true;
+    this.aiParkedForMenu = false;
     this.ended = "";
     this.droneMode = false;
     this.clearLocalPilot();
@@ -5028,6 +5075,14 @@ export class Game {
       if (act) {
         act.run();
         this.emitHud();
+      } else if (!this.hostler.onFoot && this.hostler.coupled) {
+        this.showToast(
+          `Stop, get out [${this.binds.mount.toUpperCase()}], work the checklist — gear, glad hands, chocks.`,
+          false);
+      } else if (!this.hostler.onFoot) {
+        this.showToast(
+          "Back under a trailer nose — she connects on the kingpin by herself.",
+          false);
       }
       return;
     }
@@ -5037,6 +5092,22 @@ export class Game {
       if (this.nearDockStand()) {
         this.cycleRadioStation();
         this.emitHud();
+        return;
+      }
+      // never a dead spacebar: near an unlocked door, say where
+      const px = this.mode === "foot" ? this.footPos.x : this.pos.x;
+      const pz = this.mode === "foot" ? this.footPos.z : this.pos.z;
+      for (const door of this.warehouse.doors) {
+        if (!door.def.open || this.isTrap(door.def.num)) continue;
+        if (door.def.side === "south" && door.def.num !== this.myDoor) continue;
+        const st = this.doorState.get(door.def.num);
+        if (!st || st.lock) continue;
+        if (Math.hypot(px - door.def.x, pz - doorHallZ(door.def, 2.2)) < 9) {
+          this.showToast(
+            `Door ${door.def.num} lock: stop square in front of the trailer, inside the dock, then SPACE.`,
+            true);
+          return;
+        }
       }
       return;
     }
@@ -5049,6 +5120,8 @@ export class Game {
       : avail.kind === "board" || avail.kind === "removeBoard" ? 2.4
       : avail.kind === "strap" || avail.kind === "unstrap" ? 2.6 : 1.2;
     this.action = { ...avail, t: 0, dur };
+    // parking brake: creep must not cancel the lock mid-engage
+    if (this.mode === "drive") this.speed = 0;
     this.audio.clank();
   }
 
@@ -5078,9 +5151,14 @@ export class Game {
         const nearRack = Math.hypot(
           this.footPos.x - door.barRack.x, this.footPos.z - door.barRack.z,
         ) < 2.1;
-        const nearLock = Math.hypot(
-          this.footPos.x - (door.def.x + 2.15), this.footPos.z - doorHallZ(door.def, 1.2),
-        ) < 2.0;
+        const nearLock = Math.min(
+          Math.hypot(this.footPos.x - (door.def.x + 2.15),
+            this.footPos.z - doorHallZ(door.def, 1.2)),
+          Math.hypot(this.footPos.x - (door.def.x - 2.15),
+            this.footPos.z - doorHallZ(door.def, 1.2)),
+          Math.hypot(this.footPos.x - door.def.x,
+            this.footPos.z - doorHallZ(door.def, 1.6)),
+        ) < 2.8;
         if (!st.lock && nearLock) return { kind: "lock", door };
         // hazmat straps: unstrap inbound before pulling, strap outbound in
         const hazHere = this.pallets.find(
@@ -5146,8 +5224,8 @@ export class Game {
       if (!st || st.lock) continue;
       const dx = this.pos.x - door.def.x;
       const dz = this.pos.z - doorHallZ(door.def, 2.2);
-      const nearFront = Math.hypot(dx, dz) < 5.2 &&
-        (this.pos.z - doorWallZ(door.def)) * doorDir(door.def) < 1;
+      const nearFront = Math.hypot(dx, dz) < 6.8 &&
+        (this.pos.z - doorWallZ(door.def)) * doorDir(door.def) < 3.2;
       if (nearFront) return { kind: "lock", door };
     }
     return null;
@@ -5254,7 +5332,7 @@ export class Game {
       this.scene.remove(this.customer.person.group);
       this.customer = null;
     }
-    this.customerTimer = 20;
+    this.customerTimer = rr(140, 210); // rare: first call well into the shift
     // Crew lineup near the dock wall (David): every lift parked in a
     // row facing the dock, operators on foot beside them, shift clock
     // starts for everyone at the same moment after the countdown.
@@ -5362,7 +5440,6 @@ export class Game {
     for (const door of this.warehouse.doors) {
       const st = this.doorState.get(door.def.num);
       const isTrap = this.isTrap(door.def.num);
-      const isInbound = this.isInbound(door.def.num);
       // inbound trailers arrive bare inside (David: deck bar
       // stuff was in the way unloading) — freight on the floor,
       // decking is for outbound loading
@@ -5379,15 +5456,11 @@ export class Game {
       lampMat.color.set(isTrap ? 0x117733 : 0xaa1111);
       lampMat.emissive.set(isTrap ? 0x22cc66 : 0xdd2222);
     }
-    const slots = [...STAGING_SLOTS].sort(() => rnd() - 0.5);
-    const stagingCount = 5 + Math.floor(rnd() * 4); // 5-8, random
-    for (let i = 0; i < stagingCount; i++) {
-      const slot = slots[i];
-      if (slot) {
-        this.spawnPallet(slot[0], slot[1],
-          i === 0 ? { forceKind: "long" } : {});
-      }
-    }
+    // Dock floor stays CLEAR (David): no staging skids to hit or
+    // get stuck on — freight lives in the trailers. The only skid
+    // out on the dock is the customer's will-call pallet.
+    const wcSlot = pick(STAGING_SLOTS);
+    this.spawnPallet(wcSlot[0], wcSlot[1], { forceWillCall: true });
     // freight waiting in the trap trailer to be unloaded and sorted
     const trapDoor = DOORS.find((d) => this.isTrap(d.num));
     if (trapDoor) {
@@ -5565,7 +5638,8 @@ export class Game {
     group.visible = true;
     if (dest === WILL_CALL) {
       // actually mark it (toast always claimed it was marked)
-      const tag = nameSprite("WILL CALL", "#ffb020");
+      const tag = nameSprite("WILL CALL · CUSTOMER PICKUP", "#ffb020");
+      tag.scale.set(2.1, 0.42, 1);
       tag.position.y = height + 0.55;
       group.add(tag);
       const ring = new THREE.Mesh(
@@ -5644,7 +5718,10 @@ export class Game {
       const start = pts[phase % pts.length] ?? new THREE.Vector3();
       return {
         rig, name, route: pts, leg: (phase + 1) % pts.length,
-        pos: start.clone(), heading: 0, speed: 0, pauseT: 0,
+        pos: start.clone(),
+        // leg 4 = backing out of the trailer, nose still in
+        heading: (phase + 1) % pts.length === 4 ? Math.PI : 0,
+        speed: 0, pauseT: 0,
         palletProp, carryingLeg: true, claimDoor: 0,
         loadCooldown: rr(20, 40), honkCd: 0, tipT: 0, tipDir: 1,
         cruise: rr(2.1, 2.9),
@@ -6129,7 +6206,7 @@ export class Game {
         this.updateBrock(adt);
         this.updateChantelle(adt);
         this.updateJon(adt);
-        this.updateAi(adt);
+        this.parkAiForMenu();
         this.updatePedestrian(adt);
         this.updateHonkScatter(adt);
       }
@@ -6553,10 +6630,26 @@ export class Game {
       // David on foot in the yard: whole apron, building + office solid
       p.x = THREE.MathUtils.clamp(p.x, SITE.fenceW + 2, SITE.fenceE - 2);
       p.z = THREE.MathUtils.clamp(p.z, SITE.fenceN + 2, SITE.fenceS - 2);
-      for (const b of [
+      const solidBoxes = [
         { minX: -42, maxX: 70, minZ: -26, maxZ: 26 },
         { minX: -42, maxX: -28, minZ: 26, maxZ: 38 },
-      ]) {
+        // employee parking lot: semis don't cut through the cars
+        { minX: -88, maxX: -58, minZ: 59.5, maxZ: 76.5 },
+      ];
+      // trailers spotted at the building doors are solid too —
+      // no driving through a docked van (David). Hidden when the
+      // door is empty/full, so spotting and pulling stay open.
+      for (const door of this.warehouse.doors) {
+        if (!door.trailerGroup.visible) continue;
+        const wz = doorWallZ(door.def);
+        const dir = doorDir(door.def);
+        solidBoxes.push({
+          minX: door.def.x - 1.5, maxX: door.def.x + 1.5,
+          minZ: Math.min(wz, wz + dir * TRAILER.depth),
+          maxZ: Math.max(wz, wz + dir * TRAILER.depth),
+        });
+      }
+      for (const b of solidBoxes) {
         const cx = THREE.MathUtils.clamp(p.x, b.minX, b.maxX);
         const cz = THREE.MathUtils.clamp(p.z, b.minZ, b.maxZ);
         const dx = p.x - cx;
@@ -6790,7 +6883,7 @@ export class Game {
 
   private updateCustomer(dt: number) {
     if (!this.customer) {
-      if (this.syncAuthority && this.running && this.timeLeft > 40) {
+      if (this.syncAuthority && this.running && this.timeLeft > 120) {
         this.customerTimer -= dt;
         if (this.customerTimer <= 0) this.spawnCustomer();
       }
@@ -6850,7 +6943,7 @@ export class Game {
           this.pallets = this.pallets.filter((q) => q !== c.loadedPallet);
         }
         this.customer = null;
-        this.customerTimer = rr(34, 52);
+        this.customerTimer = rr(260, 380); // rare: minutes between calls
         return;
       }
     }
@@ -7710,21 +7803,17 @@ export class Game {
       const t = (this.respawnQueue[i] ?? 0) - dt;
       if (t <= 0) {
         this.respawnQueue.splice(i, 1);
-        const free = STAGING_SLOTS.filter(
-          ([sx, sz]) => !this.pallets.some(
-            (p) => p.state === "staging" &&
-              Math.hypot(p.group.position.x - sx, p.group.position.z - sz) < 2.4,
-          ),
-        );
+        // replacement freight arrives in the trap trailer, never
+        // staged loose on the dock floor (David: dock stays clear)
         const trapDoor = DOORS.find((d) => this.isTrap(d.num));
         const trapCount = this.pallets.filter(
           (q) => q.fromTrap && q.state === "staging",
         ).length;
-        if (trapDoor && trapCount < 2 && rnd() < 0.45) {
-          this.spawnPallet(trapDoor.x, HALL.north - rr(3.2, 6.4), { fromTrap: true });
+        if (trapDoor && trapCount < 3) {
+          this.spawnPallet(trapDoor.x, HALL.north - 3.4 - trapCount * 2.9,
+            { fromTrap: true });
         } else {
-          const slot = free.length ? pick(free) : pick(STAGING_SLOTS);
-          this.spawnPallet(slot[0], slot[1]);
+          this.respawnQueue.push(25); // trap full — try again later
         }
       } else {
         this.respawnQueue[i] = t;
@@ -8212,7 +8301,7 @@ export class Game {
     for (const p of this.pallets) {
       if (p.state !== "staging" && p.state !== "resting") continue;
       if (p.group.position.y > 0.6) continue;
-      if (!p.group.visible) continue;
+      if (!p.group.visible || !p.group.parent) continue;
       if (eng && eng.pallet === p && eng.depth > 0) continue;
       const dx = this.pos.x - p.group.position.x;
       const dz = this.pos.z - p.group.position.z;
@@ -8222,14 +8311,15 @@ export class Game {
       const sin = Math.sin(-rot);
       const lx = dx * cos - dz * sin;
       const lz = dx * sin + dz * cos;
-      const halfX = Math.min(0.85, (p.dimsIn[0] ?? 48) / 39.37 / 2 + 0.04);
-      const halfZ = Math.min(1.7, (p.dimsIn[1] ?? 40) / 39.37 / 2 + 0.04);
+      // collider = the skid you can SEE, no invisible margin
+      const halfX = Math.min(0.72, (p.dimsIn[0] ?? 48) / 39.37 / 2);
+      const halfZ = Math.min(1.55, (p.dimsIn[1] ?? 40) / 39.37 / 2);
       const qx = THREE.MathUtils.clamp(lx, -halfX, halfX);
       const qz = THREE.MathUtils.clamp(lz, -halfZ, halfZ);
       const ex = lx - qx;
       const ez = lz - qz;
       const dist = Math.hypot(ex, ez);
-      const truckR = 0.58;
+      const truckR = 0.5;
       if (dist < truckR) {
         // normal from skid surface toward the truck, world frame
         let nlx = ex;
@@ -8422,6 +8512,29 @@ export class Game {
     }
   }
 
+  private aiParkedForMenu = false;
+  /** Menu backdrop: Marcus/Sam park at their staging ends, clear
+   * of the character preview — no driving through the menu, no
+   * avoidance-orbit 360s around the staged lift (David). */
+  private parkAiForMenu() {
+    if (this.aiParkedForMenu) return;
+    this.aiParkedForMenu = true;
+    const spots: Array<[number, number, number]> = [
+      [-20, 11, Math.PI / 2], [20, 11, -Math.PI / 2],
+    ];
+    this.ais.forEach((ai, i) => {
+      const [x, z, h] = spots[i] ?? [0, 11, 0];
+      ai.pos.set(x, 0, z);
+      ai.heading = h;
+      ai.speed = 0;
+      ai.carryingLeg = false;
+      ai.palletProp.visible = false;
+      ai.leg = 1;
+      ai.rig.group.position.copy(ai.pos);
+      ai.rig.group.rotation.set(0, h, 0);
+      ai.rig.beaconLight.intensity = 0;
+    });
+  }
   private updateAi(dt: number) {
     this.claimTimer -= dt;
     if (this.claimTimer <= 0) {
@@ -8528,7 +8641,12 @@ export class Game {
           const tx = ai.pos.x - t.x;
           const tz = ai.pos.z - t.z;
           const td = Math.hypot(tx, tz);
-          if (td > 0.01 && td < t.r) {
+          // only bend for someone ahead — bending for a threat
+          // behind/sideways is what spun them in 360s
+          const ahead = td > 0.01 &&
+            (-Math.sin(ai.heading)) * (-tx / td) +
+            (-Math.cos(ai.heading)) * (-tz / td) > 0.15;
+          if (ahead && td < t.r && dist > 2.4) {
             const w = (1 - td / t.r) * 2.4;
             avoidX += (tx / td) * w;
             avoidZ += (tz / td) * w;
@@ -8553,10 +8671,17 @@ export class Game {
             ai.pos.z += ((ai.pos.z - o.pos.z) / od) * (2.7 - od) * 0.5;
           }
         }
-        const desired = yieldTo
-          ? Math.atan2(-(ai.pos.x - yieldTo.x), -(ai.pos.z - yieldTo.z)) +
-            Math.PI / 2 // pull aside, perpendicular to him
-          : Math.atan2(-(dx + avoidX * 3), -(dz + avoidZ * 3));
+        // leg 4: REVERSE out of the trailer (David) — nose stays
+        // pointed into the van, truck backs straight out to the
+        // door front, then pushes forward to staging on leg 5.
+        // No more turning around inside the trailer.
+        const reversing = ai.leg === 4;
+        const desired = reversing
+          ? Math.atan2(-dx, -dz) + Math.PI
+          : yieldTo
+            ? Math.atan2(-(ai.pos.x - yieldTo.x), -(ai.pos.z - yieldTo.z)) +
+              Math.PI / 2 // pull aside, perpendicular to him
+            : Math.atan2(-(dx + avoidX * 3), -(dz + avoidZ * 3));
         let diff = desired - ai.heading;
         while (diff > Math.PI) diff -= Math.PI * 2;
         while (diff < -Math.PI) diff += Math.PI * 2;
@@ -8574,11 +8699,14 @@ export class Game {
           ? Math.hypot(yieldTo.x - ai.pos.x, yieldTo.z - ai.pos.z) : 99;
         const targetSpeed = blocked || yieldDist < 5.2 ? 0
           : ai.cruise * curve * arrive * nearPlayer *
-            (yieldTo ? 0.45 : 1);
+            (yieldTo && !reversing ? 0.45 : 1) *
+            (reversing ? 0.55 : 1) * // backing out: slow + straight
+            (Math.abs(diff) > 2.2 ? 0.12 : 1); // creep, don't orbit
         ai.speed += THREE.MathUtils.clamp(
           targetSpeed - ai.speed, -dt * 2.2, dt * 1.35);
-        ai.pos.x += -Math.sin(ai.heading) * ai.speed * dt;
-        ai.pos.z += -Math.cos(ai.heading) * ai.speed * dt;
+        const dirSign = reversing ? -1 : 1;
+        ai.pos.x += -Math.sin(ai.heading) * ai.speed * dirSign * dt;
+        ai.pos.z += -Math.cos(ai.heading) * ai.speed * dirSign * dt;
       }
       // visuals
       ai.rig.group.position.copy(ai.pos);
@@ -8587,7 +8715,7 @@ export class Game {
       ai.rig.carriage.position.y +=
         (CARRIAGE_BASE_Y + forkTarget - ai.rig.carriage.position.y) * Math.min(1, dt * 3);
       ai.rig.mast.rotation.x = 0.1;
-      for (const w of ai.rig.frontWheels) w.rotation.x -= (ai.speed * dt) / 0.34;
+      for (const w of ai.rig.frontWheels) w.rotation.x -= ((ai.leg === 4 ? -ai.speed : ai.speed) * dt) / 0.34;
       const beaconOn = (this.elapsed * 1.6 + (ai.name === "MARCUS" ? 0.5 : 0)) % 1 < 0.14;
       ai.rig.beaconLight.intensity = beaconOn ? 18 : 0;
       ai.palletProp.visible = ai.carryingLeg;
@@ -9945,7 +10073,7 @@ export class Game {
           target: best.group.position.clone(),
         };
       }
-      return { text: "Wait for the next pallet to hit staging", target: null };
+      return { text: "Next freight comes in the trap/inbound trailers — dock floor stays clear", target: null };
     }
     if (!c.scanned) {
       return {
@@ -10413,9 +10541,9 @@ export class Game {
         this.keys.has("arrowup") || this.keys.has("arrowdown")) {
       if (this.autoFpActive) {
         this.autoFpActive = false;
-        this.autoFpOverride = true;
+        this.setAutoFpOverride();
       } else if (this.autoFp) {
-        this.autoFpOverride = true;
+        this.setAutoFpOverride();
       }
       if (this.gameMode === "hostler") this.hostlerManualT = 4;
       else if (this.speed < -0.25) this.reverseOverride = true;
@@ -10629,27 +10757,41 @@ export class Game {
     // Reverts when backing away/withdrawn or after the load is placed
     // and he backs clear; C / drag / reset override for that approach.
     if (this.autoFp && this.running && !onFoot && !hostlerCam &&
-        this.cameraMode !== 3 && this.cameraMode !== 5) {
+        this.cameraMode !== 3 && this.cameraMode !== 4) {
       const eng = this.carrying ? null : this.forkEngagement();
+      // per-approach override expiry: new skid / backed clear /
+      // load on / timer out all re-arm the approach angle
+      if (this.autoFpOverride) {
+        this.autoFpOverrideT -= dt;
+        if (this.carrying || !eng || eng.depth < -2.4 ||
+            this.autoFpOverrideT <= 0 ||
+            (this.autoFpOverridePallet !== null &&
+              eng.pallet.id !== this.autoFpOverridePallet)) {
+          this.autoFpOverride = false;
+          this.autoFpOverridePallet = null;
+        }
+      }
       // Lineup view kicks in while APPROACHING a skid face — lined up
       // or not. Misaligned is exactly when you need to see both fork
       // tips against both openings. Forks roughly at skid height,
       // facing the entry face, closing in (or already tapping it).
-      const facingSkid = !!eng && Math.abs(eng.yawOff) < 0.62 &&
-        Math.abs(eng.lat) < 0.85 && eng.blocked !== "side" &&
-        eng.blocked !== "high";
-      const approaching = facingSkid && eng.depth >= -2.9 &&
-        (this.speed > 0.08 || eng.depth > -0.35);
+      const facingSkid = !!eng && Math.abs(eng.yawOff) < 0.75 &&
+        Math.abs(eng.lat) < 1.1 && eng.blocked !== "side";
+      const approaching = facingSkid && eng.depth >= -3.0 &&
+        (this.speed > 0.05 || eng.depth > -0.35);
       if (approaching && !this.autoFpActive && !this.autoFpOverride) {
         this.autoFpActive = true;
         this.focusYaw = 0;
         this.focusPitch = 0;
         this.focusZoom = 0;
         this.alignedToastDone = false;
-        this.showToast(
-          "Loading focus — forks + highlighted openings. Drag to look around, wheel zooms; C exits to chase.",
-          false,
-        );
+        if (!this.autoFpHintDone) {
+          this.autoFpHintDone = true;
+          this.showToast(
+            "Loading focus — forks + highlighted openings. Drag to look around, wheel zooms; C exits to chase.",
+            false,
+          );
+        }
       }
       if (this.autoFpActive && eng) {
         const aligned = eng.bladesIn >= 2 && eng.blocked !== "stringer" &&
@@ -10676,10 +10818,8 @@ export class Game {
            eng.depth < -3.1)) {
         this.autoFpActive = false;
       }
-      if (!eng || eng.depth < -3.1) this.autoFpOverride = false;
     } else if (onFoot) {
-      this.autoFpActive = false;
-      this.autoFpOverride = false;
+      this.clearAutoFp();
     }
     if (this.cameraMode === 2 && hostlerCam && !this.hostler.onFoot) {
       // First-person cab (David: see the mirrors, back up in FP).
@@ -13813,14 +13953,16 @@ export class Game {
 
   doorBoard(): Array<{ num: number; status: string }> {
     return OPEN_DOORS.map((d) => {
-      const st = this.doorState.get(d.num);
       const role = this.isInbound(d.num) ? "INBOUND"
         : this.isTrap(d.num) ? "TRAP"
         : d.side === "south" ? "OUTBOUND" : "CLOSED";
-      let status = `${role} · ` + (this.doorStatus.get(d.num) ??
-        (this.isInbound(d.num) || this.isTrap(d.num) ? "unloading"
-          : d.side !== "south" ? "no trailer"
-          : st?.lock ? "loading" : "waiting on hostler"));
+      const fill = this.doorFill.get(d.num);
+      let status = `${role} · ` + (
+        this.isInbound(d.num) || this.isTrap(d.num) ? "unloading"
+        : d.side !== "south" ? "no trailer"
+        : fill === "empty" ? "waiting on hostler — no trailer"
+        : fill === "full" ? "full — hostler pull it"
+        : "loading");
       const who = d.side === "south" ? this.doorOwnerName(d.num) : "";
       if (who) status += ` · ${who}`;
       return { num: d.num, status };
@@ -14784,7 +14926,7 @@ export class Game {
         sub: !t.tugTested && t.gearDown
           ? "tug test first" : "right-side crank",
         run: () => {
-          if (dCrank > 3.4) { goStand("at the landing-gear crank, right side"); return; }
+          if (dCrank > 4.4) { goStand("at the landing-gear crank, right side"); return; }
           if (t.gearDown && !t.tugTested) {
             this.showToast(
               `Tug test first, ${this.hostlerName()} — prove the lock before the gear comes up.`,
@@ -14792,7 +14934,8 @@ export class Game {
             return;
           }
           t.gearDown = !t.gearDown;
-          t.dropPrep = t.gearDown && t.tugTested;
+          t.dropPrep = t.gearDown && t.tugTested && !!t.rolledReady;
+          this.markRolledReady(t);
           this.audio.crank();
           this.syncTrailerVisual(t);
           this.showToast(t.gearDown
@@ -14808,6 +14951,7 @@ export class Game {
         run: () => {
           if (dNose > 4.6) { goStand(`at ${t.num}'s nose, by the glad hands`); return; }
           t.gladHands = !t.gladHands;
+          this.markRolledReady(t);
           this.audio.clank();
           this.audio.airBrake();
           this.syncTrailerVisual(t);
@@ -14830,6 +14974,7 @@ export class Game {
             return;
           }
           t.chocked = !t.chocked;
+          this.markRolledReady(t);
           this.audio.clank();
           this.syncTrailerVisual(t);
           this.showToast(t.chocked
@@ -14841,10 +14986,23 @@ export class Game {
       {
         id: "kingpin", key: "K", ...step("kingpin"),
         label: "Pull kingpin",
-        sub: "driver side",
+        sub: dropping ? "driver side"
+          : !t.tugTested ? "locked — tug test first"
+          : !t.rolledReady ? "locked — finish hook-up first"
+          : "locked — drop prep first",
         run: () => {
           if (dHandle > 3.6) {
             goStand("on the driver side, by the fifth-wheel release handle");
+            return;
+          }
+          if (!t.tugTested || !t.rolledReady || !t.dropPrep) {
+            this.showToast(
+              !t.tugTested
+                ? `Release stays locked — tug test first, ${this.hostlerName()}. Prove the lock.`
+                : !t.rolledReady
+                  ? `Release stays locked — finish hooking up first: gear up, glad hands on, chocks out.`
+                  : `Not dropping yet — crank the gear down first, then glad hands off and chock.`,
+              true);
             return;
           }
           const missing: string[] = [];
@@ -14861,6 +15019,13 @@ export class Game {
         },
       },
     ];
+  }
+  /** Full hook-up done once — only then can a later gear-down
+   *  start drop prep and eventually unlock the kingpin release. */
+  private markRolledReady(t: YardTrailer) {
+    if (t.tugTested && !t.gearDown && t.gladHands && !t.chocked) {
+      t.rolledReady = true;
+    }
   }
   private hostlerAction(): { label: string; run: () => void } | null {
     const h = this.hostler;
@@ -15006,9 +15171,11 @@ export class Game {
     t.tugTested = false;
     this.tugStrain = 0;
     this.tugAnchor = { x: h.x, z: h.z };
+    t.gearDown = true;
     t.gladHands = false;
     t.chocked = true;
     t.dropPrep = false;
+    t.rolledReady = false;
     const fromDoor = t.spot.startsWith("Door ")
       ? Number(t.spot.replace("Door ", "")) : 0;
     t.spot = "coupled";
@@ -15045,6 +15212,8 @@ export class Game {
     t.gladHands = false;
     t.gearDown = true;
     t.chocked = true;
+    t.dropPrep = false;
+    t.rolledReady = false;
     h.coupled = null;
     t.group.position.y = RAMP.yardY;
     this.syncTrailerVisual(t);
@@ -15314,7 +15483,13 @@ export class Game {
           }
           if (Math.abs(h.speed) > 1.3) {
             this.audio.thud(true);
-            this.showToast("Kissed the building — no harm, back her out", false);
+            this.showToast(
+              b.maxZ - b.minZ > 30
+                ? "Kissed the building — no harm, back her out"
+                : b.minX < -80
+                  ? "Employee parking — semis stay out of the cars"
+                  : "That's a docked trailer — she's solid, back out",
+              false);
           }
           h.speed *= 0.3; // scrub speed, still lets her slide/creep
         }
@@ -16990,7 +17165,7 @@ export class Game {
         while (rel > Math.PI) rel -= Math.PI * 2;
         while (rel < -Math.PI) rel += Math.PI * 2;
         return {
-          label: c.dest === 99 ? "WILL CALL" : `DOOR ${c.dest}`,
+          label: c.dest === 99 ? "WILL CALL · CUSTOMER" : `DOOR ${c.dest}`,
           distM: Math.round(distM),
           bearingDeg: Math.round(THREE.MathUtils.radToDeg(rel)),
         };

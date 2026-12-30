@@ -714,6 +714,11 @@ export interface YardTrailer {
   /** He cranked the gear back down = dropping, not hooking —
    *  tells the option list which way the checklist runs. */
   dropPrep?: boolean;
+  /** Full hook-up finished once (tug passed, gear up, glad on,
+   *  chocks out). The kingpin release stays locked until this is
+   *  true AND he cranks the gear back down to drop — so getting
+   *  out right after the tug test can never pull the release. */
+  rolledReady?: boolean;
   wheels: THREE.Group[]; // tandem wheels — roll when the van moves
   spot: string; // where it currently sits ("Yard N3", "Door 28", "coupled")
   /** Gross trailer weight (lb) — varies per trailer (David);

@@ -99,10 +99,22 @@ const BIND_LABELS: Array<{ key: keyof Keybinds; label: string }> = [
   { key: "resetCraft", label: "Reset aircraft (damage/stuck)" },
 ];
 
+function sanitizeBinds(partial: Partial<Keybinds>): Keybinds {
+  // SPACE/ENTER are interact — a saved bind on space kills the
+  // spacebar everywhere (David), so it always falls back
+  const out = { ...DEFAULT_BINDS, ...partial };
+  (Object.keys(out) as Array<keyof Keybinds>).forEach((key) => {
+    if (out[key] === " " || out[key] === "enter" || !out[key]) {
+      out[key] = DEFAULT_BINDS[key];
+    }
+  });
+  return out;
+}
+
 function loadBinds(): Keybinds {
   try {
     const raw = localStorage.getItem("forklift-keybinds");
-    if (raw) return { ...DEFAULT_BINDS, ...(JSON.parse(raw) as Partial<Keybinds>) };
+    if (raw) return sanitizeBinds(JSON.parse(raw) as Partial<Keybinds>);
   } catch { /* fresh binds */ }
   return { ...DEFAULT_BINDS };
 }
@@ -1213,7 +1225,7 @@ export function App() {
       game?.setCustomization(next);
     }
     if (p.binds && typeof p.binds === "object") {
-      setBinds({ ...DEFAULT_BINDS, ...(p.binds as Partial<Keybinds>) });
+      setBinds(sanitizeBinds(p.binds as Partial<Keybinds>));
     }
     setName(str(p.name, ""));
     const ch = str(p.character, "david");
@@ -1651,8 +1663,8 @@ export function App() {
     const onKey = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
-      const k = e.key.toLowerCase();
-      if (k !== "escape") {
+      const k = e.code === "Space" ? " " : e.key.toLowerCase();
+      if (k !== "escape" && k !== " " && k !== "enter") {
         setBinds((prev) => ({ ...prev, [bindingKey]: k }));
       }
       setBindingKey(null);
@@ -3467,7 +3479,7 @@ export function App() {
                 )}
                 <div className="mt-1 flex gap-1.5">
                   <span className="bg-[#4d148c] px-1.5 py-0.5 text-[11px] font-bold text-white">
-                    {hud.carrying.dest === 99 ? "WILL CALL" : `DOOR ${hud.carrying.dest}`}
+                    {hud.carrying.dest === 99 ? "WILL CALL · CUSTOMER PICKUP" : `DOOR ${hud.carrying.dest}`}
                   </span>
                   {hud.carrying.deck && (
                     <span className="bg-[#ff6200] px-1.5 py-0.5 text-[11px] font-bold text-white">
@@ -3751,7 +3763,7 @@ export function App() {
                   key={opt.id}
                   type="button"
                   aria-label={`${opt.label} — ${opt.sub}`}
-                  onClick={() => gameRef.current?.pressHostlerOption(opt.id)}
+                  onClick={(e) => { e.currentTarget.blur(); gameRef.current?.pressHostlerOption(opt.id); }}
                   className={`plate-sm px-3 py-1.5 text-left shadow-[0_6px_20px_rgba(0,0,0,0.5)] ${
                     opt.next
                       ? "bg-[#ff6200] active:bg-[#e05500]"
@@ -3780,7 +3792,7 @@ export function App() {
               <button
                 type="button"
                 aria-label={hud.actionLabel}
-                onClick={() => gameRef.current?.pressAction()}
+                onClick={(e) => { e.currentTarget.blur(); gameRef.current?.pressAction(); }}
                 className="plate relative overflow-hidden bg-[#ff6200] px-6 py-3 shadow-[0_6px_20px_rgba(0,0,0,0.5)] active:bg-[#e05500]"
               >
                 {hud.actionProgress > 0 && (

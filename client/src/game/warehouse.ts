@@ -115,8 +115,7 @@ export function groundY(x: number, z?: number): number {
   // office block + employee parking (SW corner pocket) sit at dock
   // level; the south apron between them is yard level like the rest
   if (z !== undefined &&
-      ((z > 25.5 && z < 38.5 && x > -42.5 && x < -27) ||
-       (z > 59 && z < 77 && x > -81.5 && x < -42.5))) return 0;
+      (z > 25.5 && z < 38.5 && x > -42.5 && x < -27)) return 0;
   if (z === undefined) {
     // ramp slope helper (called with x only for the wedge profile)
     if (x >= RAMP.xTop) return 0;
@@ -2127,33 +2126,8 @@ export function buildWarehouse(): WarehouseRig {
   // south wall stays clean: door signs only (David: cluttered).
   // The FREIGHTLIFE banner + NO RIDERS sign overlapped them.
 
-  // pallet stacks, stretch wrapper, cones, barrels
-  for (const [px, pz] of [[-24, -21], [24, -21], [12, -21], [-36, -21], [39.5, -8], [39.5, 6]] as const) {
-    const stackH = 6 + Math.floor(rnd() * 6);
-    const stack = box(1.22, stackH * 0.145, 1.02, new THREE.MeshStandardMaterial({
-      map: canvasTex(128, 256, (g, w, h) => {
-        g.fillStyle = "#a8835c";
-        g.fillRect(0, 0, w, h);
-        for (let y = 0; y < h; y += 18) {
-          g.fillStyle = "rgba(52,36,18,0.85)";
-          g.fillRect(0, y, w, 5);
-          g.fillStyle = "rgba(255,238,205,0.25)";
-          g.fillRect(0, y + 6, w, 4);
-        }
-      }, [1, 2]),
-      roughness: 0.92,
-    }), px, (stackH * 0.145) / 2, pz);
-    stack.rotation.y = (hash01(px * 7 + pz) - 0.5) * 0.06;
-    group.add(stack);
-    // top pallet reads as slats, not a slab
-    for (let sl = 0; sl < 5; sl++) {
-      const slat = rbox(1.22, 0.025, 0.14, MAT.wood,
-        px, stackH * 0.145 + 0.013, pz - 0.42 + sl * 0.21, 0.008);
-      slat.rotation.y = stack.rotation.y;
-      group.add(slat);
-    }
-    colliders.push({ minX: px - 0.8, maxX: px + 0.8, minZ: pz - 0.7, maxZ: pz + 0.7, top: stackH * 0.145 });
-  }
+  // stretch wrapper, cones (pallet stacks removed — David:
+  // no skids sitting on the dock to hit)
   const wrapper = new THREE.Group();
   wrapper.position.set(37.5, 0, 12);
   wrapper.add(cyl(0.95, 1.05, 0.16, MAT.steel, 0, 0.08, 0, 28));
@@ -3679,9 +3653,9 @@ function yardTractor(
   group.add(t);
 }
 
-function parkedCar(group: THREE.Group, x: number, z: number, rotY: number, color: number) {
+function parkedCar(group: THREE.Group, x: number, z: number, rotY: number, color: number, y = -0.02) {
   const c = new THREE.Group();
-  c.position.set(x, -0.02, z);
+  c.position.set(x, y, z);
   c.rotation.y = rotY;
   const paint = mat(color, 0.32, 0.35);
   const wagon = hash01(x * 3.7 + z) > 0.62; // some wagons in the lot
@@ -4120,25 +4094,82 @@ function buildTerminalSite(group: THREE.Group, airSolids: AirSolid[]) {
   yardTractor(group, 96, 68, -Math.PI / 2, 0x37424e, airSolids);
   yardTractor(group, -80, -70, Math.PI / 2, 0xe9e7e2, airSolids);
 
-  // ---- employee parking by the office (southwest), light poles
-  const lot = box(38, 0.07, 17, mat(0x3a3d42, 0.95), -62, -0.045, 68);
+  // ---- employee parking: a real lot west of the gate drive.
+  // The old pad was a raised square slab sitting in the road
+  // drivers' route (gate x=-52) — they drove through the cars.
+  // Now: flush asphalt at yard level, clear of the drive, curb
+  // border with an entrance gap, two stall rows nose-out to a
+  // centre aisle, wheel stops, islands and a sign.
+  const lotX0 = -88, lotX1 = -58, lotZ0 = 59.5, lotZ1 = 76.5;
+  const lotCx = (lotX0 + lotX1) / 2, lotCz = (lotZ0 + lotZ1) / 2;
+  const lot = box(lotX1 - lotX0, 0.06, lotZ1 - lotZ0,
+    mat(0x33363b, 0.95), lotCx, yardY + 0.03, lotCz);
   lot.castShadow = false;
+  lot.receiveShadow = true;
   group.add(lot);
-  const lotFill = box(38, -yardY, 17, mat(0x55585c, 0.95), -62, yardY / 2 - 0.08, 68);
-  lotFill.castShadow = false;
-  group.add(lotFill);
+  // centre aisle paint + direction arrows
+  group.add(box(lotX1 - lotX0 - 2, 0.012, 0.14, MAT.yellowPaint,
+    lotCx, yardY + 0.07, lotCz));
+  for (const ax of [-80, -68]) {
+    const arrow = box(1.6, 0.012, 0.4, MAT.whitePaint,
+      ax, yardY + 0.07, lotCz - 1.6);
+    group.add(arrow);
+    const head = box(0.7, 0.012, 0.9, MAT.whitePaint,
+      ax + 1.1, yardY + 0.07, lotCz - 1.6);
+    head.rotation.y = Math.PI / 4;
+    group.add(head);
+  }
+  // curbs: perimeter with an entrance gap on the east side
+  const curbMat = mat(0x8a8d90, 0.9);
+  const curb = (w: number, d: number, x: number, z: number) => {
+    const c = box(w, 0.16, d, curbMat, x, yardY + 0.08, z);
+    c.castShadow = false;
+    group.add(c);
+  };
+  curb(lotX1 - lotX0, 0.24, lotCx, lotZ0);
+  curb(lotX1 - lotX0, 0.24, lotCx, lotZ1);
+  curb(0.24, lotZ1 - lotZ0, lotX0, lotCz);
+  curb(0.24, 5.5, lotX1, lotZ0 + 2.75); // east, north of entrance
+  curb(0.24, 5.5, lotX1, lotZ1 - 2.75); // east, south of entrance
+  // entrance apron tying the lot to the gate drive
+  const lotApron = box(7, 0.05, 6, mat(0x3a3d42, 0.95),
+    lotX1 + 3.5, yardY + 0.025, lotCz);
+  lotApron.castShadow = false;
+  group.add(lotApron);
   const carColors = [0x8c2f26, 0x2456a6, 0xd8d5cd, 0x23262b, 0x5a6b7a, 0x2e6b46, 0x7a3b12, 0xe9e7e2];
   let carIdx = 0;
-  for (const rowZ of [63.3, 72.1]) {
-    for (let x = -78; x <= -47; x += 2.9) {
-      group.add(box(0.12, 0.015, 5.4, MAT.whitePaint, x - 1.45, 0.005, rowZ));
+  for (const rowZ of [63.3, 72.7]) {
+    const noseNorth = rowZ < lotCz;
+    for (let x = -85.5; x <= -61; x += 2.9) {
+      group.add(box(0.12, 0.015, 5.4, MAT.whitePaint,
+        x - 1.45, yardY + 0.065, rowZ));
+      // wheel stop at the head of each stall
+      group.add(box(1.5, 0.13, 0.16, curbMat, x,
+        yardY + 0.1, rowZ + (noseNorth ? -2.45 : 2.45)));
       if (hash01(x * rowZ) < 0.3) continue;
-      parkedCar(group, x, rowZ, rowZ < 40 ? 0 : Math.PI,
-        carColors[carIdx++ % carColors.length] as number);
-      solid(x - 0.95, x + 0.95, 0, 1.45, rowZ - 2.3, rowZ + 2.3, "a parked car");
+      parkedCar(group, x, rowZ, noseNorth ? 0 : Math.PI,
+        carColors[carIdx++ % carColors.length] as number, yardY + 0.06);
+      solid(x - 0.95, x + 0.95, yardY, yardY + 1.45,
+        rowZ - 2.3, rowZ + 2.3, "a parked car");
     }
   }
-  for (const [lx, lz] of [[-78, 60], [-62, 60], [-46, 60], [-78, 76], [-46, 76],
+  // landscaped islands at the aisle ends
+  for (const ix of [lotX0 + 1.6, lotX1 - 1.6]) {
+    group.add(rbox(2.4, 0.22, 3.2, mat(0x2e4a2a, 0.95),
+      ix, yardY + 0.11, lotCz, 0.08));
+    group.add(cyl(0.09, 0.13, 1.6, mat(0x4a3826, 0.9),
+      ix, yardY + 0.9, lotCz, 8));
+    group.add(ball(0.95, mat(0x33582e, 0.9), ix, yardY + 2.1, lotCz));
+    solid(ix - 1.2, ix + 1.2, yardY, yardY + 2.6,
+      lotCz - 1.6, lotCz + 1.6, "a parking island");
+  }
+  const lotSign = sign(["EMPLOYEE", "PARKING"], "#1f4e79", "#ffffff", 2.2, 1.0);
+  lotSign.position.set(lotX1 + 1.2, yardY + 2.2, lotCz - 4.2);
+  lotSign.rotation.y = Math.PI / 2;
+  group.add(lotSign);
+  group.add(cyl(0.05, 0.05, 2.2, MAT.steel,
+    lotX1 + 1.2, yardY + 1.1, lotCz - 4.2, 8));
+  for (const [lx, lz] of [[-86, 60.5], [-73, 60.5], [-60, 60.5], [-86, 75.5], [-60, 75.5],
     [-44, -62], [30, -62], [68, -62], [88, -20], [88, 16], [-78, -8]] as const) {
     group.add(cyl(0.07, 0.1, 7.4, MAT.darkSteel, lx, yardY + 3.7, lz, 10));
     solid(lx - 0.14, lx + 0.14, yardY, yardY + 7.55, lz - 0.14, lz + 0.14, "a light pole");
